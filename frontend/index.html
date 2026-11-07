@@ -80,20 +80,25 @@
         </div>
 
         <!-- 外部连接状态指示 -->
-        <div class="hidden lg:flex items-center space-x-3 px-3 py-1 rounded-full bg-slate-100 dark:bg-slate-800/60 text-[11px] text-slate-600 dark:text-slate-300">
+        <div id="topStatusBar" class="hidden lg:flex items-center space-x-3 px-3 py-1 rounded-full bg-slate-100 dark:bg-slate-800/60 text-[11px] text-slate-600 dark:text-slate-300">
           <div class="flex items-center space-x-1.5" title="CloudDrive2 挂载点正常">
             <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
             <span>CD2 云盘</span>
           </div>
           <span class="text-slate-300 dark:text-slate-700">•</span>
-          <div class="flex items-center space-x-1.5" title="MoviePilot v2.15.6 正常">
+          <div class="flex items-center space-x-1.5" title="MoviePilot 正常">
             <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
-            <span>MP v2.15.6</span>
+            <span>MP</span>
           </div>
           <span class="text-slate-300 dark:text-slate-700">•</span>
-          <div class="flex items-center space-x-1.5" title="TMDB 元数据通道就绪">
+          <div class="flex items-center space-x-1.5" title="TMDB 正常">
             <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
             <span>TMDB</span>
+          </div>
+          <span class="text-slate-300 dark:text-slate-700">•</span>
+          <div class="flex items-center space-x-1.5" title="豆瓣 正常">
+            <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+            <span>豆瓣</span>
           </div>
         </div>
       </div>
@@ -685,19 +690,24 @@
     async function checkHealth() {
       try {
         const data = await api('/api/system/health');
-        const container = document.querySelector('[title*="CloudDrive2"]')?.parentElement?.parentElement;
+        const container = document.getElementById('topStatusBar') || document.querySelector('[title*="CloudDrive2"]')?.parentElement?.parentElement;
         if (!container) return;
         const services = data.services || {};
         const items = [
           { key: 'cd2', label: 'CD2 云盘' },
           { key: 'moviepilot', label: 'MP' },
           { key: 'tmdb', label: 'TMDB' },
+          { key: 'douban', label: '豆瓣' },
         ];
         container.innerHTML = items.map(s => {
           const val = services[s.key] || 'unknown';
           const online = val.startsWith('online') || val === 'configured';
           const color = online ? 'bg-emerald-500' : (val === 'not_configured' ? 'bg-slate-400' : 'bg-red-500');
-          const shortLabel = val.startsWith('online') ? val.replace('online', '').replace(/[()]/g,'').trim() : '';
+          let shortLabel = '';
+          if (s.key === 'moviepilot' && val.includes('(v')) {
+            const m = val.match(/\(v([^)]+)\)/);
+            if (m) shortLabel = 'v' + m[1];
+          }
           return `
             <div class="flex items-center space-x-1.5" title="${s.label}: ${val}">
               <span class="w-2 h-2 rounded-full ${color}"></span>
@@ -709,7 +719,6 @@
       }
     }
 
-    // ── 4. 时间格式化 ────────────────────────────────────────
     function relativeTime(isoStr) {
       if (!isoStr) return '';
       const d = new Date(isoStr);
