@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.moviepilot import MoviePilotClient
 from app.config import get_settings
+from app.database import get_db
 from app.schemas.common import StatusResponse
 
 router = APIRouter()
@@ -154,3 +156,27 @@ async def list_active_downloads() -> list[dict]:
         raise HTTPException(status_code=502, detail=f"获取下载列表失败: {e}")
     finally:
         await mp.close()
+
+
+
+# ---------- 智能补缺下载 ----------
+
+class _GapFillRequest(BaseModel):
+    season_record_ids: list[str]
+
+
+@router.post("/download-gap-fill")
+async def download_gap_fill(
+    body: _GapFillRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """针对选中的季度记录，自动从 MoviePilot 搜索做种≥2的最佳资源并推送下载。"""
+    _check_mp_configured()
+    if not body.season_record_ids:
+        return {"ok": False, "message": "未选择任何需要补缺的剧集季度"}
+
+    from app.services.download_service import execute_gap_fill_download
+    try:
+        return await execute_gap_fill_download(body.season_record_ids, db)
+    except Exception as e:
+        return {"ok": False, "message": f"补缺推送异常: {str(e)[:200]}", "errors": [str(e)]}

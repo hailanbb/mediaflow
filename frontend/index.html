@@ -1114,7 +1114,7 @@
               </div>
             </div>
             <div class="flex items-center space-x-2 flex-shrink-0 self-end sm:self-center">
-              <button onclick="handleSingleAction('${item.actionType}', '${item.show} - ${item.season}')" class="px-3 py-1.5 rounded-lg ${actionBtnClass} text-xs font-semibold shadow-sm transition flex items-center gap-1.5">
+              <button onclick="handleSingleAction('${item.actionType}', '${item.show} - ${item.season}', '${item.id}')" class="px-3 py-1.5 rounded-lg ${actionBtnClass} text-xs font-semibold shadow-sm transition flex items-center gap-1.5">
                 <i class="fa-solid ${actionIcon} text-xs"></i>
                 <span>${item.actionText}</span>
               </button>
@@ -1149,22 +1149,33 @@
       }
     }
 
-    function handleSingleAction(type, name) {
-      if (type === 'archive') { openModal('archiveModal'); document.getElementById('archiveModalTitle').textContent = `单季归档预检确认: ${name}`; }
-      else if (type.startsWith('review')) { openModal('reviewModal'); document.getElementById('reviewModalTitle').textContent = `复核清理确认: ${name}`; }
-      else if (type.startsWith('download')) { openModal('downloadModal'); document.getElementById('downloadModalTitle').textContent = `补缺/修复确认: ${name}`; }
+    let currentActionRecordId = null;
+
+    function handleSingleAction(type, name, recordId) {
+      currentActionRecordId = recordId;
+      if (type === 'archive') {
+        openModal('archiveModal');
+        document.getElementById('archiveModalTitle').textContent = `单季归档预检确认: ${name}`;
+      } else if (type.startsWith('review') || type === 'clean') {
+        openModal('reviewModal');
+        document.getElementById('reviewModalTitle').textContent = `复核清理确认: ${name}`;
+      } else if (type.startsWith('download')) {
+        openModal('downloadModal');
+        document.getElementById('downloadModalTitle').textContent = `补缺/修复确认: ${name}`;
+      }
     }
 
-    function executeBatchArchive() { openModal('archiveModal'); }
-    function executeBatchReview() { openModal('reviewModal'); }
-    function executeBatchDownload() { openModal('downloadModal'); }
+    function executeBatchArchive() { currentActionRecordId = null; openModal('archiveModal'); }
+    function executeBatchReview() { currentActionRecordId = null; openModal('reviewModal'); }
+    function executeBatchDownload() { currentActionRecordId = null; openModal('downloadModal'); }
 
     function openModal(id) { document.getElementById(id).classList.remove('hidden'); }
     function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
 
     async function confirmArchiveDone() {
       closeModal('archiveModal');
-      const ids = [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
+      const ids = currentActionRecordId ? [currentActionRecordId] : [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
+      if (ids.length === 0) { alert('未选择任何剧季'); return; }
       try {
         const result = await api('/api/archive/execute', { method: 'POST', body: JSON.stringify({ season_record_ids: ids }) });
         alert(result.message || '归档执行成功！');
@@ -1174,9 +1185,11 @@
         if (currentTaskId) selectTask(currentTaskId);
       } catch (e) { alert(`归档失败: ${e.message}`); }
     }
+
     async function confirmReviewDone() {
       closeModal('reviewModal');
-      const ids = [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
+      const ids = currentActionRecordId ? [currentActionRecordId] : [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
+      if (ids.length === 0) { alert('未选择任何剧季'); return; }
       try {
         const result = await api('/api/archive/clean', { method: 'POST', body: JSON.stringify({ season_record_ids: ids }) });
         alert(result.message || '清理成功！');
@@ -1186,9 +1199,36 @@
         if (currentTaskId) selectTask(currentTaskId);
       } catch (e) { alert(`清理失败: ${e.message}`); }
     }
+
     async function confirmDownloadDone() {
       closeModal('downloadModal');
-      alert('任务已推送到 MoviePilot！');
+      const ids = currentActionRecordId ? [currentActionRecordId] : [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
+      if (ids.length === 0) { alert('未选择任何需要补缺的剧集'); return; }
+
+      try {
+        const result = await api('/api/moviepilot/download-gap-fill', {
+          method: 'POST',
+          body: JSON.stringify({ season_record_ids: ids })
+        });
+
+        if (result.ok) {
+          let detailMsg = result.message;
+          if (result.submitted && result.submitted.length > 0) {
+            const listStr = result.submitted.map(s => `• [${s.site}] ${s.title} (做种: ${s.seeds})`).join('\n');
+            detailMsg += `\n\n已成功提交至 MoviePilot 下载队列：\n${listStr}`;
+          }
+          alert(detailMsg);
+        } else {
+          alert(`推送提醒: ${result.message || '未能成功提交下载'}`);
+        }
+
+        const task = taskList.find(t => t.id === currentTaskId);
+        if (task) task._seasonsLoaded = false;
+        await loadTasks();
+        if (currentTaskId) selectTask(currentTaskId);
+      } catch (e) {
+        alert(`推送补缺失败: ${e.message}`);
+      }
     }
 
     // ── 11. 目录浏览器（真实 CD2 API）────────────────────────
