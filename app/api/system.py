@@ -134,3 +134,26 @@ async def list_directories(path: str = Query(..., description="要浏览的目�
         }
     except Exception as e:
         return {"path": path, "folders": [], "error": str(e)[:200]}
+
+
+
+@router.get("/logs")
+async def get_recent_logs(lines: int = Query(default=100, ge=10, le=1000)) -> dict:
+    """读取最近的运行日志（支持前端即时查看或运维排查）。"""
+    from pathlib import Path
+    settings = get_settings()
+    log_file = Path(settings.data_dir) / "logs" / "mediaflow.log"
+    if not log_file.exists():
+        return {"total_lines": 0, "lines": []}
+
+    try:
+        with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+            all_lines = f.readlines()
+            recent = all_lines[-lines:]
+        return {
+            "total_lines": len(all_lines),
+            "returned_lines": len(recent),
+            "lines": [l.rstrip("\r\n") for l in recent],
+        }
+    except Exception as e:
+        return {"total_lines": 0, "returned_lines": 0, "lines": [], "error": str(e)}

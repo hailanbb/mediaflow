@@ -11,19 +11,49 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from pathlib import Path
+from logging.handlers import RotatingFileHandler
+
 from app.config import get_settings
 from app.database import init_db
 from app.api.router import api_router
 
-# ── 日志配置 ──────────────────────────────────────────────
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)-5s [%(name)s] %(message)s",
-    datefmt="%H:%M:%S",
+settings = get_settings()
+
+# ── 日志持久化配置（控制台 + 文件双写）────────────────────────
+log_dir = Path(settings.data_dir) / "logs"
+log_dir.mkdir(parents=True, exist_ok=True)
+log_file = log_dir / "mediaflow.log"
+
+formatter = logging.Formatter(
+    fmt="%(asctime)s %(levelname)-5s [%(name)s] %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
-# 降低第三方库噪音
+
+console_handler = logging.StreamHandler()
+console_handler.setFormatter(formatter)
+
+# 轮转文件处理器：单文件最大 10MB，保留 5 个备份，UTF-8 编码
+file_handler = RotatingFileHandler(
+    log_file,
+    maxBytes=10 * 1024 * 1024,
+    backupCount=5,
+    encoding="utf-8",
+)
+file_handler.setFormatter(formatter)
+
+root_logger = logging.getLogger()
+root_logger.setLevel(logging.DEBUG if settings.debug else logging.INFO)
+root_logger.handlers.clear()
+root_logger.addHandler(console_handler)
+root_logger.addHandler(file_handler)
+
+# 降低外部高频网络库与底层驱动噪音
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+logging.getLogger("aiosqlite").setLevel(logging.WARNING)
+logging.getLogger("sqlalchemy.engine").setLevel(logging.INFO if settings.debug else logging.WARNING)
 
 
 @asynccontextmanager
@@ -32,8 +62,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await init_db()
     yield
 
-
-settings = get_settings()
 
 app = FastAPI(
     title=settings.app_name,
