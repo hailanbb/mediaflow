@@ -72,7 +72,7 @@
           <div>
             <div class="flex items-center gap-2">
               <span class="text-base font-bold tracking-tight text-slate-900 dark:text-white">MediaFlow</span>
-              <span class="text-[11px] px-2 py-0.5 rounded-full font-medium bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800/60">v1.3</span>
+              <span class="text-[11px] px-2 py-0.5 rounded-full font-medium bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800/60">v2.0</span>
             </div>
             <!-- 完善后的命名 -->
             <p class="text-[11px] text-slate-500 dark:text-slate-400">智能媒体库整理与归档工作台</p>
@@ -228,8 +228,51 @@
             </div>
           </div>
 
-          <!-- 四大核心结果分类卡片 (点击即时钻取) -->
-          <div class="grid grid-cols-2 sm:grid-cols-4 gap-3.5 mt-5">
+          <!-- 初检实时监控看板（当任务处于 running / paused 时常驻呈现） -->
+          <div id="liveInspectionBanner" class="hidden rounded-2xl p-4 bg-gradient-to-r from-indigo-50/90 via-purple-50/70 to-pink-50/90 dark:from-indigo-950/60 dark:via-purple-950/40 dark:to-pink-950/60 border border-indigo-200/80 dark:border-indigo-800 shadow-sm space-y-3 transition-all duration-300 my-4">
+            <div class="flex items-center justify-between">
+              <div class="flex items-center space-x-2.5 min-w-0">
+                <span class="w-2.5 h-2.5 rounded-full bg-amber-500 animate-pulse shrink-0" id="liveBannerPulse"></span>
+                <span class="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5 truncate" id="liveBannerStatusText">
+                  <i class="fa-solid fa-satellite-dish text-indigo-500 text-xs"></i>
+                  <span>初检多任务并行加速分析中...</span>
+                </span>
+                <span class="text-[11px] px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-900 text-indigo-700 dark:text-indigo-300 font-mono font-semibold shrink-0" id="liveBannerCountText">[0/0]</span>
+              </div>
+              
+              <div class="flex items-center space-x-2 shrink-0">
+                <span class="text-base font-extrabold text-indigo-600 dark:text-indigo-400 font-mono mr-1" id="liveBannerPercent">1%</span>
+                <button onclick="triggerPauseCurrentTask()" id="liveBannerPauseBtn" class="px-2.5 py-1 rounded-lg bg-amber-100 hover:bg-amber-200 dark:bg-amber-950 text-amber-700 dark:text-amber-300 text-xs font-semibold flex items-center gap-1 transition">
+                  <i class="fa-solid fa-pause text-[10px]" id="liveBannerPauseIcon"></i>
+                  <span id="liveBannerPauseText">暂停</span>
+                </button>
+                <button onclick="triggerStopCurrentTask()" class="px-2.5 py-1 rounded-lg bg-red-100 hover:bg-red-200 dark:bg-red-950 text-red-600 dark:text-red-400 text-xs font-semibold flex items-center gap-1 transition">
+                  <i class="fa-solid fa-stop text-[10px]"></i>
+                  <span>停止</span>
+                </button>
+                <button onclick="openInspectProgressModal(document.getElementById('currentTaskTitle').textContent)" class="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-indigo-600 hover:bg-white dark:hover:bg-slate-800 text-xs transition" title="放大为沉浸式进度面板">
+                  <i class="fa-solid fa-expand"></i>
+                </button>
+              </div>
+            </div>
+
+            <!-- 流光全景进度条 -->
+            <div class="w-full bg-slate-200/80 dark:bg-slate-800 rounded-full h-2.5 overflow-hidden p-0.5 border border-indigo-100 dark:border-indigo-900">
+              <div id="liveBannerProgressBar" class="bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 h-full rounded-full transition-all duration-300 ease-out" style="width: 1%"></div>
+            </div>
+
+            <!-- 当前探测剧集与并发说明 -->
+            <div class="flex items-center justify-between text-xs text-slate-600 dark:text-slate-300">
+              <div class="flex items-center space-x-1.5 truncate">
+                <i class="fa-solid fa-film text-indigo-400 text-[10px] shrink-0"></i>
+                <span class="truncate font-medium text-slate-700 dark:text-slate-200" id="liveBannerCurrentShow">正在探测目录与匹配 TMDB...</span>
+              </div>
+              <span class="text-[11px] text-indigo-500 dark:text-indigo-400 shrink-0 font-mono font-medium ml-2">⚡ 3 协程多任务加速</span>
+            </div>
+          </div>
+
+          <!-- 五大核心结果分类卡片 (点击即时钻取) -->
+          <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-5">
             
             <div onclick="filterResultCategory('archive')" id="cat-card-archive" class="cursor-pointer rounded-xl p-3.5 border-2 border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30 transition relative group">
               <div class="flex items-center justify-between text-xs font-medium text-emerald-800 dark:text-emerald-300 mb-1">
@@ -245,8 +288,17 @@
                 <span>待复核清理</span>
                 <i class="fa-solid fa-broom text-amber-500"></i>
               </div>
-              <div class="text-2xl font-bold text-amber-600 dark:text-amber-400" id="catCountReview">1 <span class="text-xs font-normal">处需清理</span></div>
+              <div class="text-2xl font-bold text-amber-600 dark:text-amber-400" id="catCountReview">0 <span class="text-xs font-normal">处需清理</span></div>
               <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">去重/纠偏处置 ➔</p>
+            </div>
+
+            <div onclick="filterResultCategory('anomaly')" id="cat-card-anomaly" class="cursor-pointer rounded-xl p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-rose-400 transition relative group">
+              <div class="flex items-center justify-between text-xs font-medium text-rose-700 dark:text-rose-400 mb-1">
+                <span>异常剧集</span>
+                <i class="fa-solid fa-triangle-exclamation text-rose-500"></i>
+              </div>
+              <div class="text-2xl font-bold text-rose-600 dark:text-rose-400" id="catCountAnomaly">0 <span class="text-xs font-normal">季异常</span></div>
+              <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">集数失真/归档已有/未知 ➔</p>
             </div>
 
             <div onclick="filterResultCategory('download')" id="cat-card-download" class="cursor-pointer rounded-xl p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-blue-400 transition relative group">
@@ -302,72 +354,52 @@
       <!-- ================= 视图 B：MoviePilot 订阅清理 (剧集 / 电影) ================= -->
       <div id="mpSubscriptionsView" class="hidden space-y-6">
         <div class="app-card rounded-2xl p-5 space-y-4">
-          <div class="flex items-center justify-between">
-            <div>
-              <h2 class="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <i class="fa-solid fa-tags text-indigo-500"></i>
-                MoviePilot 订阅清理管理
-              </h2>
-              <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">识别已全季播完入库或放弃追更的订阅，一键退订以降低定时轮询负载</p>
+          <!-- 媒体类型大 Tab 切换：电视剧 vs 电影 -->
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
+            <div class="flex items-center space-x-2 bg-slate-100 dark:bg-slate-800 p-1 rounded-xl">
+              <button onclick="switchMediaTab('tv')" id="mediaTabTv" class="flex items-center gap-2 px-4 py-1.5 rounded-lg text-xs font-bold transition bg-white dark:bg-slate-700 text-indigo-600 dark:text-white shadow-sm">
+                <i class="fa-solid fa-tv text-xs"></i>
+                <span>📺 电视剧订阅治理 (<span id="subCountTvBadge">0</span>)</span>
+              </button>
+              <button onclick="switchMediaTab('movie')" id="mediaTabMovie" class="flex items-center gap-2 px-4 py-1.5 rounded-lg text-xs font-bold transition text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white">
+                <i class="fa-solid fa-film text-xs"></i>
+                <span>🎬 电影订阅治理 (<span id="subCountMovieBadge">0</span>)</span>
+              </button>
             </div>
-            <!-- 剧集 / 电影分类过滤 -->
-            <div class="flex items-center bg-slate-100 dark:bg-slate-800 rounded-lg p-1 text-xs">
-              <button onclick="switchSubFilter('all')" id="sub-filter-all" class="px-3 py-1 rounded-md bg-white dark:bg-slate-700 shadow-sm font-semibold text-indigo-600 dark:text-white">全部 (8)</button>
-              <button onclick="switchSubFilter('tv')" id="sub-filter-tv" class="px-3 py-1 rounded-md text-slate-600 dark:text-slate-300">电视剧 (5)</button>
-              <button onclick="switchSubFilter('movie')" id="sub-filter-movie" class="px-3 py-1 rounded-md text-slate-600 dark:text-slate-300">电影 (3)</button>
+            <div class="flex items-center text-[11px] text-slate-500 dark:text-slate-400">
+              <i class="fa-solid fa-shield-halved text-emerald-500 mr-1.5 text-xs"></i>
+              <span id="mediaTabPolicyDesc">多集追更与季播交付管理：识别全季已齐完结、虚标停滞短剧与中途断更项，锁定连载更新</span>
             </div>
           </div>
 
-          <!-- 快捷操作条 -->
-          <div class="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
-            <span class="text-slate-500">发现 <b class="text-amber-500">3</b> 个订阅已全部播完入库，建议清理</span>
-            <button onclick="executeBatchCleanSubs()" class="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold transition flex items-center gap-1.5 shadow-sm">
-              <i class="fa-solid fa-broom"></i>
-              <span>一键清理已完结订阅 (3项)</span>
-            </button>
+          <!-- 规则置信度过滤器与操作条 -->
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+            <!-- 动态注入的过滤器按钮容器 -->
+            <div id="subFilterBtnContainer" class="flex items-center bg-slate-100 dark:bg-slate-800 rounded-lg p-1 text-xs flex-wrap gap-1">
+              <!-- JS 根据当前是 TV 还是 Movie 动态渲染对应过滤器 -->
+            </div>
+
+            <div class="flex items-center space-x-2 flex-shrink-0">
+              <button onclick="loadSubscriptions()" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition text-xs flex items-center gap-1.5">
+                <i class="fa-solid fa-rotate-right text-xs"></i>
+                <span>刷新</span>
+              </button>
+              <button onclick="openSmartCleanModal()" id="batchCleanSubsBtn" class="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-emerald-600 to-amber-600 hover:from-emerald-700 hover:to-amber-700 text-white font-semibold transition flex items-center gap-1.5 shadow-sm text-xs">
+                <i class="fa-solid fa-wand-magic-sparkles text-xs"></i>
+                <span id="batchCleanSubsText">智能清理助手</span>
+              </button>
+            </div>
           </div>
 
-          <!-- 订阅项目清单 -->
-          <div class="space-y-2.5 pt-1" id="subListContainer">
-            <!-- 订阅项 1 (已完结电视剧) -->
-            <div class="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 flex items-center justify-between text-xs">
-              <div class="flex items-center space-x-3">
-                <span class="px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 font-mono text-[10px]">电视剧</span>
-                <div>
-                  <div class="font-bold text-slate-900 dark:text-white">漫长的季节 (2023) - Season 1</div>
-                  <div class="text-slate-400 text-[11px] mt-0.5">状态: 全 12 集已齐并归档 • 订阅已无新增集数</div>
-                </div>
-              </div>
-              <button onclick="alert('已退订 [漫长的季节]，释放定时搜索任务')" class="px-2.5 py-1 rounded-md bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 hover:bg-amber-200 text-[11px] font-semibold transition">
-                退订此剧
-              </button>
-            </div>
+          <!-- 搜索框 -->
+          <div class="relative max-w-md pt-1">
+            <i class="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs mt-0.5"></i>
+            <input type="text" id="subSearchInput" oninput="filterSubList()" placeholder="在当前订阅分类中搜索剧名、年份、TMDB ID..." class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg pl-8 pr-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 placeholder-slate-400 focus:outline-none focus:border-indigo-500 transition">
+          </div>
 
-            <!-- 订阅项 2 (连载电视剧) -->
-            <div class="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between text-xs">
-              <div class="flex items-center space-x-3">
-                <span class="px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 font-mono text-[10px]">电视剧</span>
-                <div>
-                  <div class="font-bold text-slate-900 dark:text-white">流人 (Slow Horses) - Season 4</div>
-                  <div class="text-slate-400 text-[11px] mt-0.5">状态: 连载中 (更新至 E04/06) • 正常监控中</div>
-                </div>
-              </div>
-              <span class="text-blue-500 font-medium text-[11px]">正常追更中</span>
-            </div>
-
-            <!-- 订阅项 3 (已下载电影) -->
-            <div class="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-900/40 flex items-center justify-between text-xs">
-              <div class="flex items-center space-x-3">
-                <span class="px-2 py-0.5 rounded bg-purple-50 dark:bg-purple-950/70 text-purple-600 dark:text-purple-400 font-mono text-[10px]">电影</span>
-                <div>
-                  <div class="font-bold text-slate-900 dark:text-white">沙丘2 (Dune: Part Two) (2024)</div>
-                  <div class="text-slate-400 text-[11px] mt-0.5">状态: 4K Remux 已成功入库 • 订阅完成</div>
-                </div>
-              </div>
-              <button onclick="alert('已清理电影订阅 [沙丘2]')" class="px-2.5 py-1 rounded-md bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 hover:bg-amber-200 text-[11px] font-semibold transition">
-                清理订阅
-              </button>
-            </div>
+          <!-- 真实订阅动态渲染容器 -->
+          <div class="space-y-2 max-h-[600px] overflow-y-auto pr-1" id="subListContainer">
+            <!-- 动态生成 -->
           </div>
         </div>
       </div>
@@ -381,35 +413,17 @@
                 <i class="fa-solid fa-wrench text-indigo-500"></i>
                 MoviePilot 媒体整理修复队列
               </h2>
-              <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">探测下载完成但因命名冲突、网盘锁死或整理历史中断的文件，一键触发定向重试</p>
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">实时连接 MoviePilot，探测下载已完成但因文件锁死、刮削失败或历史中断的任务，一键触发定向修复</p>
             </div>
-            <button onclick="alert('正在向 MoviePilot /api/v1/transfer/queue 发送刷新探针...')" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 transition">
-              <i class="fa-solid fa-rotate-right mr-1"></i> 刷新队列
+            <button onclick="loadTransferQueue()" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition flex items-center gap-1.5">
+              <i class="fa-solid fa-rotate-right text-xs"></i>
+              <span>刷新队列</span>
             </button>
           </div>
 
-          <!-- 卡滞任务清单 -->
-          <div class="space-y-3 pt-2">
-            <div class="p-4 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/60 dark:bg-amber-950/20 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
-              <div class="space-y-1">
-                <div class="flex items-center gap-2">
-                  <span class="font-bold text-slate-900 dark:text-white">迷宫饭 (Dungeon Meshi) - S01E12.mkv</span>
-                  <span class="px-2 py-0.2 rounded bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-300 font-mono text-[10px]">Transfer Stuck</span>
-                </div>
-                <div class="text-slate-500 dark:text-slate-400 font-mono text-[11px]">
-                  下载源: /downloads/Dungeon.Meshi.S01E12.1080p.mkv (下载已100%完成)
-                </div>
-                <div class="text-amber-700 dark:text-amber-400 text-[11px]">
-                  卡滞原因: 历史软链接存在同名排他锁，导致 MoviePilot 停止自动整理
-                </div>
-              </div>
-
-              <div class="flex items-center space-x-2">
-                <button onclick="alert('已解除 MP 排他锁，并向 /api/v1/transfer/manual 提交定向重发！无需重新下载。')" class="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold shadow-sm transition">
-                  <i class="fa-solid fa-play mr-1"></i> 一键整理修复
-                </button>
-              </div>
-            </div>
+          <!-- 真实队列动态渲染容器 -->
+          <div class="space-y-3 pt-1" id="transferQueueContainer">
+            <!-- 动态生成 -->
           </div>
         </div>
       </div>
@@ -422,40 +436,27 @@
               <i class="fa-solid fa-cloud-arrow-down text-indigo-500"></i>
               MoviePilot 资源站搜索与下载
             </h2>
-            <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">直接通过 MP 站点索引检索资源，严格按「做种数≥2、中文优先、容量最优」排重下载</p>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">直接通过 MoviePilot 索引站点实时检索真实种子，严格按「做种数≥2、中文优先、容量最优」排重优选</p>
           </div>
 
           <!-- 检索框 -->
           <div class="flex gap-2">
-            <input type="text" id="resourceKeyword" placeholder="输入剧名、TMDB ID 或 种子关键词 (如: 漫长的季节 S01)..." class="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500">
-            <button onclick="searchTorrentDemo()" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition">
-              <i class="fa-solid fa-magnifying-glass mr-1"></i> 搜索资源
+            <input type="text" id="resourceKeyword" onkeydown="if(event.key==='Enter') executeResourceSearch()" placeholder="输入剧名、电影名、TMDB ID 或 种子关键词 (回车直接搜索)..." class="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500 transition">
+            <button onclick="executeResourceSearch()" id="searchResourceBtn" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition flex items-center gap-1.5 shadow-sm shadow-indigo-600/20">
+              <i class="fa-solid fa-magnifying-glass text-xs"></i>
+              <span>搜索资源</span>
             </button>
           </div>
 
-          <!-- 搜索结果演示 -->
-          <div class="space-y-2 pt-2" id="searchResultList">
-            <div class="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between text-xs">
-              <div class="space-y-1">
-                <div class="flex items-center gap-2">
-                  <span class="font-bold text-slate-900 dark:text-white">[PT] 漫长的季节.The.Long.Season.2023.Complete.4K.WEB-DL.H265.AAC</span>
-                  <span class="px-2 py-0.2 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 text-[10px]">整季包</span>
-                  <span class="px-2 py-0.2 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-300 text-[10px]">官译中字</span>
-                </div>
-                <div class="text-slate-400 text-[11px] flex gap-4">
-                  <span>体积: 28.5 GB</span>
-                  <span class="text-emerald-500 font-semibold">做种数: 48 (高健康度)</span>
-                  <span>站点: HDHome</span>
-                </div>
-              </div>
-              <button onclick="alert('已向 MoviePilot 提交下载任务，排重锁已生效！')" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold transition">
-                一键推送下载
-              </button>
+          <!-- 真实搜索结果容器 -->
+          <div class="space-y-2 pt-1 max-h-[620px] overflow-y-auto pr-1" id="searchResultList">
+            <div class="p-8 text-center text-slate-400">
+              <i class="fa-solid fa-magnifying-glass text-2xl mb-2 text-slate-300 dark:text-slate-700 block"></i>
+              <p class="text-xs">在上方输入剧集或电影名称，回车即可实时检索 PT 站点优质做种资源</p>
             </div>
           </div>
         </div>
       </div>
-
     </main>
 
   </div>
@@ -583,13 +584,191 @@
         </div>
         <button onclick="closeModal('archiveModal')" class="text-slate-400 hover:text-slate-600"><i class="fa-solid fa-xmark"></i></button>
       </div>
-      <div class="text-xs space-y-2 p-3 rounded-lg bg-slate-50 dark:bg-slate-950 font-mono text-slate-600 dark:text-slate-400">
-        <div>• 增量搬移所选季的视频文件至目标归档库</div>
-        <div>• 原件保留留源: tvshow.nfo 及剧根公共海报不移动</div>
+      <div class="text-xs space-y-2 p-3.5 rounded-lg bg-emerald-50/50 dark:bg-emerald-950/20 font-mono text-slate-600 dark:text-slate-400 border border-emerald-100 dark:border-emerald-900/40">
+        <div class="text-emerald-700 dark:text-emerald-400 font-bold">✓ 搬移所选季的完整目录与视频文件至目标归档库</div>
+        <div>• 削刮资产同步: tvshow.nfo 及剧根封面图完整移入归档库</div>
+        <div>• 源端彻底清理: 若源剧集已无其他季度，将彻底清除源端剧集目录，绝无残留</div>
       </div>
       <div class="flex justify-end gap-2 pt-2">
-        <button onclick="closeModal('archiveModal')" class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs">取消</button>
-        <button onclick="confirmArchiveDone()" class="px-4 py-1.5 rounded-lg bg-emerald-600 text-white text-xs font-bold">确认归档</button>
+        <button onclick="closeModal('archiveModal')" class="px-3.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs text-slate-600 dark:text-slate-300">取消</button>
+        <button onclick="confirmArchiveDone()" class="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm">确认归档并清理源端</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：复核清理试跑预览详情框 -->
+  <div id="cleanPreviewModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-3xl w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl max-h-[85vh] flex flex-col">
+      <div class="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
+        <div class="flex items-center space-x-2">
+          <i class="fa-solid fa-file-magnifying-glass text-indigo-500 text-base"></i>
+          <h3 class="text-sm font-bold text-slate-900 dark:text-white" id="cleanPreviewTitle">复核清理计划预览</h3>
+        </div>
+        <button onclick="closeModal('cleanPreviewModal')" class="text-slate-400 hover:text-slate-600"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+
+      <div class="space-y-3 overflow-y-auto pr-1 flex-1 text-xs" id="cleanPreviewBody">
+        <!-- 动态生成预览内容 -->
+      </div>
+
+      <div class="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+        <button onclick="closeModal('cleanPreviewModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">关闭</button>
+        <button id="cleanPreviewForceBtn" onclick="confirmCleanFromPreview(true)" class="hidden px-4 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 text-xs font-bold flex items-center gap-1.5 shadow-sm hover:bg-amber-100 transition" title="忽略集数缺失，仅对已有重复集执行清理">
+          <i class="fa-solid fa-triangle-exclamation text-xs"></i>
+          <span>忽略缺失强制清理</span>
+        </button>
+        <button id="cleanPreviewConfirmBtn" onclick="confirmCleanFromPreview()" class="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm">
+          <i class="fa-solid fa-broom text-xs"></i>
+          <span>按此计划执行清理</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  
+  <!-- 弹窗：初检实时进度悬浮面板 -->
+  <div id="inspectProgressModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-sm">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center space-x-3">
+          <div class="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
+            <i class="fa-solid fa-satellite-dish text-lg animate-pulse"></i>
+          </div>
+          <div>
+            <h3 class="text-sm font-bold text-slate-900 dark:text-white">初检分析进行中</h3>
+            <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5" id="inspectProgressStep">正在初始化扫描引擎...</p>
+          </div>
+        </div>
+        <span class="text-lg font-bold text-indigo-600 dark:text-indigo-400 font-mono" id="inspectProgressPercent">0%</span>
+      </div>
+
+      <!-- 动态渐变流光进度条 -->
+      <div class="w-full bg-slate-100 dark:bg-slate-800 rounded-full h-3 overflow-hidden p-0.5 border border-slate-200/80 dark:border-slate-700/80">
+        <div id="inspectProgressBar" class="bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 h-full rounded-full transition-all duration-300 ease-out" style="width: 0%"></div>
+      </div>
+
+      <!-- 当前扫描剧集 -->
+      <div class="bg-slate-50 dark:bg-slate-800/60 rounded-xl p-3 border border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between text-xs">
+        <span class="text-slate-600 dark:text-slate-300 flex items-center gap-1.5 truncate">
+          <i class="fa-solid fa-film text-slate-400"></i>
+          <span class="truncate font-medium" id="inspectProgressShow">等待目录遍历...</span>
+        </span>
+        <span class="text-slate-500 dark:text-slate-400 font-mono font-semibold shrink-0 ml-2" id="inspectProgressCount">[0/0]</span>
+      </div>
+
+      <div class="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+        <div class="flex items-center space-x-1.5" id="modalControlBtnGroup">
+          <button onclick="triggerPauseActiveTask()" id="modalPauseBtn" class="px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 dark:hover:bg-amber-900 text-amber-700 dark:text-amber-300 font-medium flex items-center gap-1 transition">
+            <i class="fa-solid fa-pause text-xs" id="modalPauseIcon"></i>
+            <span id="modalPauseText">暂停</span>
+          </button>
+          <button onclick="triggerStopActiveTask()" id="modalStopBtn" class="px-2.5 py-1.5 rounded-lg bg-red-50 dark:bg-red-950/50 hover:bg-red-100 dark:hover:bg-red-900 text-red-600 dark:text-red-400 font-medium flex items-center gap-1 transition">
+            <i class="fa-solid fa-stop text-xs"></i>
+            <span>停止</span>
+          </button>
+        </div>
+        <div class="flex items-center space-x-2">
+          <button onclick="hideInspectProgressModal()" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 flex items-center gap-1 transition py-1.5">
+            <i class="fa-solid fa-angles-down text-[10px]"></i>
+            <span>收起后台</span>
+          </button>
+          <button onclick="closeInspectProgressModal()" id="inspectProgressCloseBtn" class="hidden px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold transition shadow-sm">
+            完成并查看结果
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：人工校准总集数 -->
+  <div id="calibrateModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-sm w-full p-5 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
+      <div class="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
+        <div class="flex items-center space-x-2">
+          <i class="fa-solid fa-sliders text-indigo-500 text-base"></i>
+          <h3 class="text-sm font-bold text-slate-900 dark:text-white">校准官方总集数</h3>
+        </div>
+        <button onclick="closeModal('calibrateModal')" class="text-slate-400 hover:text-slate-600"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+
+      <div class="space-y-2 text-xs">
+        <div class="text-slate-600 dark:text-slate-300 font-medium" id="calibrateShowTitle">剧集名称</div>
+        <p class="text-[11px] text-slate-400 leading-relaxed">针对综艺上下期拆分（如爱奇艺12期拆成TMDB 23集）或网络短剧TMDB虚标，可在此手动修正真实总集数。</p>
+        
+        <div class="pt-2">
+          <label class="block text-[11px] font-semibold text-slate-500 mb-1">真实总集数 (输入数字):</label>
+          <div class="flex items-center gap-2">
+            <input type="number" id="calibrateTotalInput" min="1" max="999" class="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-mono text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500" placeholder="如 12">
+            <button onclick="setCalibrateFromLocalMax()" class="px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 text-[11px] whitespace-nowrap" title="填入本地已识别的最大集号">
+              本地最大集
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+        <button onclick="closeModal('calibrateModal')" class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs text-slate-600 dark:text-slate-300">取消</button>
+        <button onclick="submitCalibrateTotal()" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm">确认校准</button>
+      </div>
+    </div>
+  </div>
+
+    <!-- 弹窗：MoviePilot 智能订阅清理决策面板 -->
+  <div id="subCleanModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl max-h-[85vh] flex flex-col">
+      <div class="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
+        <div class="flex items-center space-x-2">
+          <i class="fa-solid fa-broom text-amber-500 text-base"></i>
+          <h3 class="text-sm font-bold text-slate-900 dark:text-white" id="modalHeaderTitle">MoviePilot 订阅智能清理审计预案</h3>
+        </div>
+        <button onclick="closeModal('subCleanModal')" class="text-slate-400 hover:text-slate-600"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+
+      <!-- 动态模式选择卡片网格 -->
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs" id="modalModesContainer">
+        <!-- JS 动态注入专属模式卡片 -->
+      </div>
+
+      <!-- 清理清单列表 -->
+      <div class="space-y-1.5 flex-1 overflow-y-auto pr-1">
+        <div class="text-[11px] font-semibold text-slate-500 dark:text-slate-400 flex items-center justify-between">
+          <span>待退订订阅清单 (<span id="modalMatchedCount">0</span> 项):</span>
+          <span class="text-slate-400 text-[10px]" id="modalProtectedHint">受保护项目已自动排除锁定</span>
+        </div>
+        <div class="space-y-1.5 max-h-56 overflow-y-auto p-2 rounded-xl bg-slate-50 dark:bg-slate-950/40 border border-slate-200 dark:border-slate-800 font-mono text-[11px]" id="modalCleanList">
+          <!-- 动态注入待退订项 -->
+        </div>
+      </div>
+
+      <!-- 底部操作 -->
+      <div class="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+        <button onclick="closeModal('subCleanModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">取消</button>
+        <button onclick="confirmBatchCleanSubs()" id="modalConfirmCleanBtn" class="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm">
+          <i class="fa-solid fa-trash-can text-xs"></i>
+          <span id="modalConfirmBtnText">确认执行退订 (0项)</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：清理源端冗余确认框 -->
+  <div id="cleanRedundantModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center space-x-2">
+          <i class="fa-solid fa-trash-can text-purple-600 text-base"></i>
+          <h3 class="text-sm font-bold text-slate-900 dark:text-white" id="cleanRedundantTitle">清理源端冗余季目录确认</h3>
+        </div>
+        <button onclick="closeModal('cleanRedundantModal')" class="text-slate-400 hover:text-slate-600"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div class="text-xs space-y-2 p-3.5 rounded-lg bg-purple-50/50 dark:bg-purple-950/20 text-slate-600 dark:text-slate-400 font-mono">
+        <div class="text-purple-700 dark:text-purple-400 font-bold">✓ 目标归档库 (nas.finish) 已完整保存该季，源端目录为历史冗余/残卷</div>
+        <div>• 拟删除源端季目录，释放网盘冗余占用</div>
+        <div>• 若删除后源端剧集目录无其他季度与视频，将自动清理源端空壳目录</div>
+      </div>
+      <div class="flex justify-end gap-2 pt-2">
+        <button onclick="closeModal('cleanRedundantModal')" class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs">取消</button>
+        <button onclick="confirmCleanRedundantDone()" class="px-4 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold">确认清理源端</button>
       </div>
     </div>
   </div>
@@ -621,16 +800,22 @@
       <div class="flex items-center justify-between">
         <div class="flex items-center space-x-2">
           <i class="fa-solid fa-cloud-arrow-down text-blue-600 text-base"></i>
-          <h3 class="text-sm font-bold text-slate-900 dark:text-white" id="downloadModalTitle">补缺/修复任务确认</h3>
+          <h3 class="text-sm font-bold text-slate-900 dark:text-white" id="downloadModalTitle">智能补缺/修复任务确认</h3>
         </div>
         <button onclick="closeModal('downloadModal')" class="text-slate-400 hover:text-slate-600"><i class="fa-solid fa-xmark"></i></button>
       </div>
-      <div class="text-xs p-3 rounded-lg bg-blue-50/50 dark:bg-blue-950/20 text-slate-600 dark:text-slate-400 font-mono">
-        • 将任务推送到 MoviePilot 下载/转移队列，并加上排重锁。
+      <div class="space-y-2 text-xs p-3.5 rounded-xl bg-blue-50/60 dark:bg-blue-950/30 text-slate-700 dark:text-slate-300 font-mono border border-blue-100 dark:border-blue-900/40">
+        <div class="font-bold text-blue-700 dark:text-blue-400 mb-1 flex items-center gap-1.5">
+          <i class="fa-solid fa-arrows-spin"></i> 标准化补缺工作流已就绪：
+        </div>
+        <p>1. <b>精准检索</b>：自动从 MoviePilot 索引 PT 站检索健康做种源（做种数≥2，优先 1080p/4K 中字）。</p>
+        <p>2. <b>能效评估</b>：根据缺失集分布与资源覆盖，智能决策下载<b>整季全集</b>还是<b>定向补齐散集</b>。</p>
+        <p>3. <b>媒体整理前置解绑</b>：自动联动 MoviePilot 媒体整理（<code>/api/v1/history/transfer</code>），执行<b>「仅删除转移记录」</b>（绝对不误删实体文件），避免因历史记录存在而跳过入库！</p>
+        <p>4. <b>提交下载</b>：推送入库并持久化审计日志。</p>
       </div>
       <div class="flex justify-end gap-2 pt-2">
         <button onclick="closeModal('downloadModal')" class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs">取消</button>
-        <button onclick="confirmDownloadDone()" class="px-4 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold">确认推送</button>
+        <button onclick="confirmDownloadDone()" class="px-4 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold shadow-md shadow-blue-500/20">开始评估并推送</button>
       </div>
     </div>
   </div>
@@ -732,33 +917,42 @@
     }
 
     function statusDotClass(status) {
-      const map = { pending: 'bg-slate-400', running: 'bg-blue-500 animate-pulse', completed: 'bg-emerald-500', failed: 'bg-red-500' };
+      const map = {
+        pending: 'bg-slate-400',
+        running: 'bg-amber-500 animate-pulse',
+        paused: 'bg-orange-500',
+        stopped: 'bg-slate-500',
+        completed: 'bg-emerald-500',
+        failed: 'bg-red-500'
+      };
       return map[status] || 'bg-slate-400';
     }
 
     function formatSummaryText(task) {
       if (task.status === 'pending') return '等待初检...';
-      if (task.status === 'running') return '正在初检中...';
+      if (task.status === 'running') return '⚡ 多任务加速初检中...';
+      if (task.status === 'paused') return '⏸️ 初检已暂停';
+      if (task.status === 'stopped') return '⏹️ 初检已手动停止';
       if (task.status === 'failed') return '初检失败';
       const s = task.summary;
       if (!s) return '初检完成';
       const parts = [];
-      if (s.archive_ready) parts.push(`${s.archive_ready} 季可归档`);
-      if (s.review_needed) parts.push(`${s.review_needed} 处待清理`);
-      if (s.download_needed) parts.push(`${s.download_needed} 季需补`);
-      if (s.airing) parts.push(`${s.airing} 季连载`);
-      return parts.length ? parts.join('，') : '已全部处理';
+      if (s.archive_ready) parts.push(`可归档 ${s.archive_ready}`);
+      if (s.review_needed) parts.push(`待复核 ${s.review_needed}`);
+      if (s.download_needed) parts.push(`待补集 ${s.download_needed}`);
+      if (s.airing) parts.push(`连载中 ${s.airing}`);
+      if (s.already_archived) parts.push(`归档库已有 ${s.already_archived}`);
+      return parts.length > 0 ? parts.join(' · ') : '无剧季数据';
     }
 
     function taskTag(task) {
       if (task.media_type === 'anime') return '动漫';
-      if (task.source_path.includes('nas.finish')) return '归档库';
-      const parts = task.source_path.split('/').filter(Boolean);
+      if (task.source_path && task.source_path.includes('nas.finish')) return '归档库';
+      const parts = (task.source_path || '').split('/').filter(Boolean);
       if (parts.length >= 4) return parts[parts.length - 2] || '自定义';
-      return '自定义';
+      return task.media_type || '剧集';
     }
 
-    // ── 5. 加载任务列表 ──────────────────────────────────────
     async function loadTasks() {
       try {
         const tasks = await api('/api/tasks/');
@@ -777,21 +971,22 @@
             review: t.summary.review_needed || 0,
             download: t.summary.download_needed || 0,
             airing: t.summary.airing || 0,
-          } : { archive: 0, review: 0, download: 0, airing: 0 },
-          categories: { archive: [], review: [], download: [], airing: [] },
+            already_archived: t.summary.already_archived || 0,
+          } : { archive: 0, review: 0, download: 0, airing: 0, already_archived: 0 },
+          categories: { archive: [], review: [], download: [], airing: [], anomaly: [] },
         }));
         renderTaskList();
-        if (taskList.length > 0 && !currentTaskId) {
-          selectTask(taskList[0].id);
-        } else if (currentTaskId) {
-          selectTask(currentTaskId);
+        if (taskList.length > 0) {
+          const exists = currentTaskId && taskList.some(t => t.id === currentTaskId);
+          selectTask(exists ? currentTaskId : taskList[0].id);
+        } else {
+          clearTaskDetailView();
         }
       } catch (e) {
         console.error('加载任务列表失败:', e);
       }
     }
 
-    // ── 6. 渲染任务列表 ──────────────────────────────────────
     function renderTaskList(filteredTasks = null) {
       const tasks = filteredTasks || taskList;
       const container = document.getElementById('taskMenuList');
@@ -806,35 +1001,77 @@
         return;
       }
 
-      container.innerHTML = tasks.map(task => `
-        <div onclick="selectTask('${task.id}')" id="task-card-${task.id}" class="app-card ${task.id === currentTaskId ? 'app-card-active' : ''} rounded-xl p-3 cursor-pointer hover:border-slate-300 dark:hover:border-slate-700 transition relative overflow-hidden group">
-          <div class="flex items-start justify-between gap-1.5">
-            <div class="flex-1 min-w-0">
-              <div class="flex items-center gap-1.5 mb-0.5">
-                <span class="text-xs px-1.5 py-0.2 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 font-mono text-[10px]">${task.tag}</span>
-                <span class="text-slate-400 text-[10px]">${task.time}</span>
+      container.innerHTML = tasks.map(task => {
+        let actionButtons = '';
+        if (task.status === 'running') {
+          actionButtons = `
+            <div class="flex items-center space-x-1 pl-1">
+              <button onclick="event.stopPropagation(); triggerPauseTask('${task.id}')" class="w-5 h-5 rounded bg-amber-100 dark:bg-amber-950/80 hover:bg-amber-200 text-amber-600 dark:text-amber-400 flex items-center justify-center text-[10px]" title="暂停此初检">
+                <i class="fa-solid fa-pause"></i>
+              </button>
+              <button onclick="event.stopPropagation(); triggerStopTask('${task.id}')" class="w-5 h-5 rounded bg-red-100 dark:bg-red-950/80 hover:bg-red-200 text-red-600 dark:text-red-400 flex items-center justify-center text-[10px]" title="停止此初检">
+                <i class="fa-solid fa-stop"></i>
+              </button>
+            </div>`;
+        } else if (task.status === 'paused') {
+          actionButtons = `
+            <div class="flex items-center space-x-1 pl-1">
+              <button onclick="event.stopPropagation(); triggerResumeTask('${task.id}')" class="w-5 h-5 rounded bg-emerald-100 dark:bg-emerald-950/80 hover:bg-emerald-200 text-emerald-600 dark:text-emerald-400 flex items-center justify-center text-[10px]" title="继续此初检">
+                <i class="fa-solid fa-play"></i>
+              </button>
+              <button onclick="event.stopPropagation(); triggerStopTask('${task.id}')" class="w-5 h-5 rounded bg-red-100 dark:bg-red-950/80 hover:bg-red-200 text-red-600 dark:text-red-400 flex items-center justify-center text-[10px]" title="停止此初检">
+                <i class="fa-solid fa-stop"></i>
+              </button>
+            </div>`;
+        } else {
+          actionButtons = `
+            <div class="hidden group-hover:flex items-center space-x-1 pl-1">
+              <button onclick="event.stopPropagation(); triggerReInspect('${task.id}')" class="w-5 h-5 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 flex items-center justify-center text-[10px]" title="重新初检">
+                <i class="fa-solid fa-rotate-right"></i>
+              </button>
+              <button onclick="event.stopPropagation(); triggerDeleteTask('${task.id}')" class="w-5 h-5 rounded hover:bg-red-100 dark:hover:bg-red-950 text-red-500 flex items-center justify-center text-[10px]" title="删除此任务">
+                <i class="fa-solid fa-trash-can"></i>
+              </button>
+            </div>`;
+        }
+
+        return `
+          <div onclick="selectTask('${task.id}')" id="task-card-${task.id}" class="app-card ${task.id === currentTaskId ? 'app-card-active' : ''} rounded-xl p-3 cursor-pointer hover:border-slate-300 dark:hover:border-slate-700 transition relative overflow-hidden group">
+            <div class="flex items-start justify-between gap-1.5">
+              <div class="flex-1 min-w-0">
+                <div class="flex items-center gap-1.5 mb-0.5">
+                  <span class="text-xs px-1.5 py-0.2 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 font-mono text-[10px]">${task.tag}</span>
+                  <span class="text-slate-400 text-[10px]">${task.time}</span>
+                </div>
+                <h3 class="text-xs font-semibold text-slate-900 dark:text-white truncate">${task.title}</h3>
+                <p class="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate mt-0.5">${task.path}</p>
               </div>
-              <h3 class="text-xs font-semibold text-slate-900 dark:text-white truncate">${task.title}</h3>
-              <p class="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate mt-0.5">${task.path}</p>
-            </div>
-            <div class="flex items-center space-x-1 flex-shrink-0">
-              <span class="w-2 h-2 rounded-full ${task.statusDot} mt-1"></span>
-              <div class="hidden group-hover:flex items-center space-x-1 pl-1">
-                <button onclick="event.stopPropagation(); triggerReInspect('${task.id}')" class="w-5 h-5 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-500 flex items-center justify-center text-[10px]" title="重新初检">
-                  <i class="fa-solid fa-rotate-right"></i>
-                </button>
-                <button onclick="event.stopPropagation(); triggerDeleteTask('${task.id}')" class="w-5 h-5 rounded hover:bg-red-100 dark:hover:bg-red-950 text-red-500 flex items-center justify-center text-[10px]" title="删除此任务">
-                  <i class="fa-solid fa-trash-can"></i>
-                </button>
+              <div class="flex items-center space-x-1 flex-shrink-0">
+                <span class="w-2.5 h-2.5 rounded-full ${task.statusDot} mt-1"></span>
+                ${actionButtons}
               </div>
             </div>
+            ${(task.status === 'running' || task.status === 'paused') ? `
+            <div class="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800 space-y-1">
+              <div class="flex items-center justify-between text-[10px]">
+                <span class="text-indigo-600 dark:text-indigo-400 font-semibold truncate max-w-[130px] flex items-center gap-1">
+                  <i class="fa-solid fa-satellite-dish text-[8px] animate-pulse"></i>
+                  <span id="task-card-show-${task.id}">${task.status === 'paused' ? '初检已暂停' : '并发分析中...'}</span>
+                </span>
+                <span class="font-mono font-bold text-indigo-600 dark:text-indigo-400" id="task-card-pct-${task.id}">${task.status === 'paused' ? '暂停' : '扫描中'}</span>
+              </div>
+              <div class="w-full bg-slate-100 dark:bg-slate-800 rounded-full h-1.5 overflow-hidden">
+                <div id="task-card-bar-${task.id}" class="bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500 h-full rounded-full transition-all duration-300" style="width: ${task.status === 'paused' ? '50%' : '15%'}"></div>
+              </div>
+            </div>` : `
+            <div class="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[10px]">
+              <span class="text-slate-400">已扫描事实记录</span>
+              <span class="text-slate-600 dark:text-slate-300 font-medium">${task.summaryText}</span>
+            </div>`
+            }
           </div>
-          <div class="mt-2 pt-1.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[10px]">
-            <span class="text-slate-400">已扫描事实记录</span>
-            <span class="text-slate-600 dark:text-slate-300 font-medium">${task.summaryText}</span>
-          </div>
-        </div>
-      `).join('');
+        `;
+      }).join('');
     }
 
     function filterTaskList() {
@@ -844,6 +1081,60 @@
     }
 
     // ── 7. 任务选择与详情 ────────────────────────────────────
+        function clearTaskDetailView() {
+      currentTaskId = null;
+      const titleEl = document.getElementById('currentTaskTitle');
+      if (titleEl) titleEl.textContent = '暂无选中的初检任务';
+      const pathEl = document.getElementById('currentTaskPath');
+      if (pathEl) pathEl.textContent = '-';
+
+      const catIds = ['catCountArchive', 'catCountReview', 'catCountAnomaly', 'catCountDownload', 'catCountAiring'];
+      catIds.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = `0 <span class="text-xs font-normal">项</span>`;
+      });
+
+      const banner = document.getElementById('diagnosticBanner');
+      if (banner) {
+        banner.className = "p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 flex items-start space-x-3 text-xs";
+        banner.innerHTML = `
+          <i class="fa-solid fa-hand-pointer text-slate-400 text-sm mt-0.5"></i>
+          <div class="text-slate-500 dark:text-slate-400">请在左侧任务列表中选择一个任务，或点击上方“新建初检任务”开始扫描。</div>`;
+      }
+
+      const container = document.getElementById('episodeItemContainer');
+      if (container) {
+        container.innerHTML = `
+          <div class="p-12 text-center text-slate-400 dark:text-slate-500">
+            <i class="fa-solid fa-inbox text-3xl mb-3 block text-slate-300 dark:text-slate-600"></i>
+            <p class="text-xs font-medium">任务已删除或暂无选中任务</p>
+            <p class="text-[11px] text-slate-400 mt-1">请在左侧选择其它任务查看其诊断与清单</p>
+          </div>`;
+      }
+
+      const batchContainer = document.getElementById('batchActionContainer');
+      if (batchContainer) batchContainer.innerHTML = '';
+      const selectedText = document.getElementById('selectedCountText');
+      if (selectedText) selectedText.innerHTML = `已选择 <b class="text-indigo-600 dark:text-indigo-400">0</b> 项`;
+      const selectAll = document.getElementById('selectAllCheckbox');
+      if (selectAll) selectAll.checked = false;
+    }
+
+    async function triggerPauseCurrentTask() {
+      if (!currentTaskId) return;
+      const pauseText = document.getElementById('liveBannerPauseText')?.textContent;
+      if (pauseText === '继续') {
+        triggerResumeTask(currentTaskId);
+      } else {
+        triggerPauseTask(currentTaskId);
+      }
+    }
+
+    function triggerStopCurrentTask() {
+      if (!currentTaskId) return;
+      triggerStopTask(currentTaskId);
+    }
+
     async function selectTask(taskId) {
       currentTaskId = taskId;
       showTaskDetailView();
@@ -857,6 +1148,8 @@
 
       document.getElementById('catCountArchive').innerHTML = `${task.counts.archive} <span class="text-xs font-normal">季已齐</span>`;
       document.getElementById('catCountReview').innerHTML = `${task.counts.review} <span class="text-xs font-normal">处需清理</span>`;
+      const alreadyEl = document.getElementById('catCountAnomaly');
+      if (alreadyEl) alreadyEl.innerHTML = `${task.counts.already_archived || 0} <span class="text-xs font-normal">季</span>`;
       document.getElementById('catCountDownload').innerHTML = `${task.counts.download} <span class="text-xs font-normal">季需补</span>`;
       document.getElementById('catCountAiring').innerHTML = `${task.counts.airing} <span class="text-xs font-normal">季连载</span>`;
 
@@ -864,28 +1157,66 @@
       if (task.status === 'completed' && !task._seasonsLoaded) {
         try {
           const seasons = await api(`/api/tasks/${taskId}/seasons`);
-          task.categories = { archive: [], review: [], download: [], airing: [] };
+          task.categories = { archive: [], review: [], download: [], airing: [], anomaly: [] };
           for (const s of seasons) {
-            const catKey = {
-              archive_ready: 'archive',
-              review_needed: 'review',
-              download_needed: 'download',
-              airing: 'airing',
-            }[s.status] || 'airing';
             const missing = s.missing_episodes || [];
             const dup = s.duplicate_episodes || [];
-            const total = s.total_episodes || '?';
+            const total = s.total_episodes || null;
             let note = s.status_detail || '';
+            const recEps = s.recognized_episodes || [];
+            const maxRec = recEps.length > 0 ? Math.max(...recEps) : 0;
+
+            // 智能识别异常剧集（包括归档已有残留、官方集数失真/拆分冲突、官方未收录）
+            let isAnomaly = false;
+            let anomalySubtype = ''; // 'already_archived' | 'split_conflict' | 'unknown_meta'
+
+            if (s.status === 'already_archived') {
+              isAnomaly = true;
+              anomalySubtype = 'already_archived';
+            } else if (s.status === 'unknown' || total === null || total === 0) {
+              isAnomaly = true;
+              anomalySubtype = 'unknown_meta';
+            } else if (total && maxRec > total) {
+              // 本地集数编号超出官方总集数（例如本地有 24 集，TMDB 官方仅录入 12 集），判定为拆分冲突/官方失真
+              isAnomaly = true;
+              anomalySubtype = 'split_conflict';
+            } else if (note.includes('[提示:') || note.includes('偏差大') || note.includes('拆分')) {
+              isAnomaly = true;
+              anomalySubtype = 'split_conflict';
+            }
+
+            let catKey = 'airing';
+            if (isAnomaly) {
+              catKey = 'anomaly';
+            } else if (s.status === 'archive_ready') {
+              catKey = 'archive';
+            } else if (s.status === 'review_needed') {
+              catKey = 'review';
+            } else if (s.status === 'download_needed') {
+              catKey = 'download';
+            } else if (s.status === 'airing') {
+              catKey = 'airing';
+            }
+
             let actionType = 'archive', actionText = '一键归档';
-            if (catKey === 'review') { actionType = 'clean'; actionText = '清理冗余'; }
+            if (catKey === 'anomaly') {
+              if (anomalySubtype === 'already_archived') { actionType = 'clean_redundant'; actionText = '清理源端'; }
+              else { actionType = 'calibrate'; actionText = '校准集数'; }
+            } else if (catKey === 'review') { actionType = 'clean'; actionText = '清理冗余'; }
             else if (catKey === 'download') { actionType = 'download'; actionText = '推送补缺'; }
             else if (catKey === 'airing') { actionType = 'skip'; actionText = '留源'; }
+
+            const uniqueCount = recEps.length;
+            let statusText = `${uniqueCount}/${total || '?'}集`;
+            if (dup && dup.length > 0) {
+              statusText += ` (含${dup.length}集重复)`;
+            }
 
             task.categories[catKey].push({
               id: s.id,
               show: s.show_name,
               season: `S${String(s.season_number).padStart(2, '0')}`,
-              statusText: `${s.local_episode_count}/${total}集`,
+              statusText: statusText,
               tmdbId: s.tmdb_id || '',
               pathA: s.season_path || '',
               pathB: s.archive_target_path || '',
@@ -895,6 +1226,10 @@
               actionText: actionText,
               missing: missing,
               duplicates: dup,
+              maxRec: maxRec,
+              totalEpisodes: total,
+              isAnomaly: isAnomaly,
+              anomalySubtype: anomalySubtype,
               raw: s,
             });
           }
@@ -904,6 +1239,10 @@
         }
       }
 
+      const anomCount = (task.categories && task.categories.anomaly) ? task.categories.anomaly.length : (task.counts.already_archived || 0);
+      const anomEl = document.getElementById('catCountAnomaly');
+      if (anomEl) anomEl.innerHTML = `${anomCount} <span class="text-xs font-normal">季异常</span>`;
+
       filterResultCategory(currentCategory);
     }
 
@@ -912,8 +1251,10 @@
       if (!confirm('确认删除该初检任务吗？将清除此任务的本地检查点，不影响真实网盘文件。')) return;
       try {
         await api(`/api/tasks/${taskId}`, { method: 'DELETE' });
-        if (currentTaskId === taskId) currentTaskId = null;
-        await loadTasks();
+        if (currentTaskId === taskId) {
+          clearTaskDetailView();
+        }
+        await loadTasks(); startGlobalTaskHeartbeat();
       } catch (e) {
         alert(`删除失败: ${e.message}`);
       }
@@ -921,21 +1262,309 @@
 
     function deleteCurrentTask() { triggerDeleteTask(currentTaskId); }
 
-    async function triggerReInspect(taskId) {
+        let inspectTimer = null;
+    let activeInspectTaskId = null;
+    let heartbeatTimer = null;
+
+    function openInspectProgressModal(taskTitle) {
+      const modal = document.getElementById('inspectProgressModal');
+      if (!modal) return;
+      document.getElementById('inspectProgressStep').textContent = `正在为 [${taskTitle || '剧集'}] 初检扫描...`;
+      document.getElementById('inspectProgressPercent').textContent = '1%';
+      document.getElementById('inspectProgressBar').style.width = '1%';
+      document.getElementById('inspectProgressShow').textContent = '正在连接 CloudDrive2 递归探测目录结构...';
+      document.getElementById('inspectProgressCount').textContent = '[扫描中]';
+      
+      const pauseBtnText = document.getElementById('modalPauseText');
+      if (pauseBtnText) pauseBtnText.textContent = '暂停';
+      const pauseIcon = document.getElementById('modalPauseIcon');
+      if (pauseIcon) pauseIcon.className = "fa-solid fa-pause text-xs";
+      const ctrlGroup = document.getElementById('modalControlBtnGroup');
+      if (ctrlGroup) ctrlGroup.classList.remove('hidden');
+
+      const closeBtn = document.getElementById('inspectProgressCloseBtn');
+      if (closeBtn) closeBtn.classList.add('hidden');
+      modal.classList.remove('hidden');
+    }
+
+    function closeInspectProgressModal() {
+      if (inspectTimer) { clearInterval(inspectTimer); inspectTimer = null; }
+      activeInspectTaskId = null;
+      const modal = document.getElementById('inspectProgressModal');
+      if (modal) modal.classList.add('hidden');
+    }
+
+    function hideInspectProgressModal() {
+      const modal = document.getElementById('inspectProgressModal');
+      if (modal) modal.classList.add('hidden');
+    }
+
+    function updateLiveInspectionUI(taskId, p) {
+      const pct = Math.max(1, p.percent || 1);
+      const isPaused = (p.status === 'paused');
+
+      // 1. 更新主面板常驻看板
+      const liveBanner = document.getElementById('liveInspectionBanner');
+      if (liveBanner && currentTaskId === taskId) {
+        if (p.status === 'running' || p.status === 'paused') {
+          liveBanner.classList.remove('hidden');
+          const bannerPct = document.getElementById('liveBannerPercent');
+          if (bannerPct) bannerPct.textContent = `${pct}%`;
+          const bannerBar = document.getElementById('liveBannerProgressBar');
+          if (bannerBar) bannerBar.style.width = `${pct}%`;
+          const bannerShow = document.getElementById('liveBannerCurrentShow');
+          if (bannerShow) bannerShow.textContent = p.current_show || p.message || '正在分析中...';
+          const bannerCnt = document.getElementById('liveBannerCountText');
+          if (bannerCnt) bannerCnt.textContent = p.total > 0 ? `[${p.current}/${p.total}季]` : '[探测中]';
+          const bannerStatus = document.getElementById('liveBannerStatusText');
+          if (bannerStatus) {
+            bannerStatus.innerHTML = isPaused
+              ? '<i class="fa-solid fa-pause text-orange-500 text-xs"></i><span>初检任务已暂停 (随时可点击继续)</span>'
+              : '<i class="fa-solid fa-satellite-dish text-indigo-500 text-xs"></i><span>初检多任务并行加速分析中...</span>';
+          }
+          const bannerPauseText = document.getElementById('liveBannerPauseText');
+          if (bannerPauseText) bannerPauseText.textContent = isPaused ? '继续' : '暂停';
+          const bannerPauseIcon = document.getElementById('liveBannerPauseIcon');
+          if (bannerPauseIcon) bannerPauseIcon.className = isPaused ? "fa-solid fa-play text-[10px]" : "fa-solid fa-pause text-[10px]";
+        } else {
+          liveBanner.classList.add('hidden');
+        }
+      }
+
+      // 2. 更新左侧任务卡片微型进度条
+      const cardPct = document.getElementById(`task-card-pct-${taskId}`);
+      if (cardPct) cardPct.textContent = isPaused ? '已暂停' : `${pct}%`;
+      const cardBar = document.getElementById(`task-card-bar-${taskId}`);
+      if (cardBar) cardBar.style.width = `${pct}%`;
+      const cardShow = document.getElementById(`task-card-show-${taskId}`);
+      if (cardShow) cardShow.textContent = isPaused ? '初检已暂停' : (p.current_show ? p.current_show.slice(0, 15) : '分析中...');
+    }
+
+    async function startInspectionWithProgress(taskId, taskTitle) {
+      activeInspectTaskId = taskId;
+      openInspectProgressModal(taskTitle);
+
       try {
-        await api(`/api/tasks/${taskId}/reinspect`, { method: 'POST' });
         await api(`/api/inspect/${taskId}/run`, { method: 'POST' });
-        // 清除缓存的季度数据，强制重新加载
-        const task = taskList.find(item => item.id === taskId);
-        if (task) task._seasonsLoaded = false;
-        await loadTasks();
-        if (task) alert(`已完成对任务 [${task.title}] 的重新初检！`);
+
+        if (inspectTimer) clearInterval(inspectTimer);
+
+        let completedHandled = false;
+
+        inspectTimer = setInterval(async () => {
+          if (completedHandled) return;
+          try {
+            const p = await api(`/api/inspect/${taskId}/progress`);
+            if (!p) return;
+
+            const pPct = document.getElementById('inspectProgressPercent');
+            const pBar = document.getElementById('inspectProgressBar');
+            const pShow = document.getElementById('inspectProgressShow');
+            const pCnt = document.getElementById('inspectProgressCount');
+            const pStep = document.getElementById('inspectProgressStep');
+            const closeBtn = document.getElementById('inspectProgressCloseBtn');
+            const pauseBtnText = document.getElementById('modalPauseText');
+            const pauseIcon = document.getElementById('modalPauseIcon');
+            const ctrlGroup = document.getElementById('modalControlBtnGroup');
+
+            const pct = Math.max(1, p.percent || 1);
+            if (pPct) pPct.textContent = `${pct}%`;
+            if (pBar) pBar.style.width = `${pct}%`;
+
+            if (pShow) {
+              if (p.current_show) {
+                pShow.textContent = p.current_show;
+              } else if (p.message) {
+                pShow.textContent = p.message;
+              }
+            }
+
+            if (pCnt) {
+              if (p.total > 0) {
+                pCnt.textContent = `[${p.current}/${p.total}]`;
+              } else {
+                pCnt.textContent = '[并行探测中]';
+              }
+            }
+
+            // 同步驱动主面板常驻看板与左侧卡片进度
+            updateLiveInspectionUI(taskId, p);
+
+            // 暂停与恢复状态显示
+            if (p.status === 'paused') {
+              if (pauseBtnText) pauseBtnText.textContent = '继续';
+              if (pauseIcon) pauseIcon.className = "fa-solid fa-play text-xs";
+              if (pStep) pStep.textContent = '初检已暂停 (随时可点击继续)';
+            } else if (p.status === 'running') {
+              if (pauseBtnText) pauseBtnText.textContent = '暂停';
+              if (pauseIcon) pauseIcon.className = "fa-solid fa-pause text-xs";
+            }
+
+            // 完成处理
+            if (p.status === 'completed') {
+              completedHandled = true;
+              clearInterval(inspectTimer);
+              inspectTimer = null;
+              activeInspectTaskId = null;
+
+              if (pPct) pPct.textContent = '100%';
+              if (pBar) pBar.style.width = '100%';
+              if (pShow) pShow.textContent = p.message || '初检分析全部完成！';
+              if (pStep) pStep.textContent = '初检分析已成功完成';
+              if (ctrlGroup) ctrlGroup.classList.add('hidden');
+              if (closeBtn) closeBtn.classList.remove('hidden');
+
+              setTimeout(async () => {
+                closeInspectProgressModal();
+                await loadTasks();
+                selectTask(taskId);
+              }, 800);
+
+            } else if (p.status === 'stopped') {
+              completedHandled = true;
+              clearInterval(inspectTimer);
+              inspectTimer = null;
+              activeInspectTaskId = null;
+
+              if (pShow) pShow.textContent = p.message || '初检已停止';
+              if (pStep) pStep.textContent = '初检已手动停止';
+              if (ctrlGroup) ctrlGroup.classList.add('hidden');
+              if (closeBtn) closeBtn.classList.remove('hidden');
+
+              setTimeout(async () => {
+                closeInspectProgressModal();
+                await loadTasks();
+                selectTask(taskId);
+              }, 800);
+
+            } else if (p.status === 'failed') {
+              clearInterval(inspectTimer);
+              inspectTimer = null;
+              activeInspectTaskId = null;
+
+              if (pShow) pShow.textContent = `初检中断: ${p.message || p.error}`;
+              if (pStep) pStep.textContent = '初检执行失败';
+              if (ctrlGroup) ctrlGroup.classList.add('hidden');
+              if (closeBtn) closeBtn.classList.remove('hidden');
+            }
+          } catch (pollErr) {
+            console.warn('轮询初检进度异常:', pollErr);
+          }
+        }, 500);
+
       } catch (e) {
-        alert(`重新初检失败: ${e.message}`);
+        closeInspectProgressModal();
+        alert(`启动初检失败: ${e.message}`);
       }
     }
 
-    function reInspectCurrentTask() { triggerReInspect(currentTaskId); }
+    async function triggerPauseTask(taskId) {
+      try {
+        await api(`/api/inspect/${taskId}/pause`, { method: 'POST' });
+        const pauseBtnText = document.getElementById('modalPauseText');
+        if (pauseBtnText) pauseBtnText.textContent = '继续';
+        const pauseIcon = document.getElementById('modalPauseIcon');
+        if (pauseIcon) pauseIcon.className = "fa-solid fa-play text-xs";
+        await loadTasks();
+      } catch (e) {
+        alert(`暂停失败: ${e.message}`);
+      }
+    }
+
+    async function triggerResumeTask(taskId) {
+      try {
+        await api(`/api/inspect/${taskId}/resume`, { method: 'POST' });
+        const pauseBtnText = document.getElementById('modalPauseText');
+        if (pauseBtnText) pauseBtnText.textContent = '暂停';
+        const pauseIcon = document.getElementById('modalPauseIcon');
+        if (pauseIcon) pauseIcon.className = "fa-solid fa-pause text-xs";
+        await loadTasks();
+      } catch (e) {
+        alert(`继续失败: ${e.message}`);
+      }
+    }
+
+    async function triggerStopTask(taskId) {
+      if (!confirm('确定停止当前的初检任务吗？已分析出的剧集数据将自动保存。')) return;
+      try {
+        await api(`/api/inspect/${taskId}/stop`, { method: 'POST' });
+        closeInspectProgressModal();
+        await loadTasks();
+        selectTask(taskId);
+      } catch (e) {
+        alert(`停止失败: ${e.message}`);
+      }
+    }
+
+    function triggerPauseActiveTask() {
+      if (!activeInspectTaskId) return;
+      const isPaused = document.getElementById('modalPauseText')?.textContent === '继续';
+      if (isPaused) {
+        triggerResumeTask(activeInspectTaskId);
+      } else {
+        triggerPauseTask(activeInspectTaskId);
+      }
+    }
+
+    function triggerStopActiveTask() {
+      if (!activeInspectTaskId) return;
+      triggerStopTask(activeInspectTaskId);
+    }
+
+    async function triggerReInspect(taskId) {
+      const task = taskList.find(item => item.id === taskId);
+      try {
+        await api(`/api/tasks/${taskId}/reinspect`, { method: 'POST' });
+      } catch (e) {
+        console.warn('重置状态警告:', e);
+      }
+      startInspectionWithProgress(taskId, task ? task.title : '剧集');
+    }
+
+    function reInspectCurrentTask() {
+      if (!currentTaskId) {
+        alert('当前没有选中的初检任务');
+        return;
+      }
+      triggerReInspect(currentTaskId);
+    }
+
+    // ── 全局任务心跳同步器（彻底根治无需按F5刷新的问题）────────────
+    function startGlobalTaskHeartbeat() {
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      heartbeatTimer = setInterval(async () => {
+        try {
+          const tasks = await api('/api/tasks/');
+          if (!tasks || !Array.isArray(tasks)) return;
+
+          let hasChange = false;
+          if (tasks.length !== taskList.length) {
+            hasChange = true;
+          } else {
+            for (const t of tasks) {
+              const old = taskList.find(x => x.id === t.id);
+              if (!old || old.status !== t.status) {
+                hasChange = true;
+                break;
+              }
+            }
+          }
+
+          if (hasChange) {
+            const oldCurrent = currentTaskId ? taskList.find(x => x.id === currentTaskId) : null;
+            await loadTasks();
+            if (currentTaskId) {
+              const newCurrent = tasks.find(x => x.id === currentTaskId);
+              if (oldCurrent && (oldCurrent.status === 'running' || oldCurrent.status === 'paused') && newCurrent && newCurrent.status === 'completed') {
+                await selectTask(currentTaskId);
+              }
+            }
+          }
+        } catch (e) {
+          // 忽略心跳网络瞬断
+        }
+      }, 1500);
+    }
 
     function clearCompletedTasks() {
       const completed = taskList.filter(t => t.status === 'completed' && t.counts.archive > 0 && t.counts.review === 0 && t.counts.download === 0);
@@ -986,7 +1615,7 @@
     // ── 10. 初检结果分类钻取 ──────────────────────────────────
     function filterResultCategory(cat) {
       currentCategory = cat;
-      ['archive', 'review', 'download', 'airing'].forEach(c => {
+      ['archive', 'review', 'anomaly', 'download', 'airing'].forEach(c => {
         const card = document.getElementById(`cat-card-${c}`);
         if (!card) return;
         if (c === cat) {
@@ -1022,7 +1651,7 @@
           <i class="fa-solid fa-circle-check text-emerald-600 text-sm mt-0.5"></i>
           <div class="flex-1 space-y-1">
             <div class="font-bold text-emerald-900 dark:text-emerald-300">齐全可归档就绪清单：支持单季增量归档</div>
-            <div class="text-slate-600 dark:text-slate-300">勾选项目即可一键合入目标归档库，源目录未完结季与 tvshow.nfo 原件受严密保护留源。</div>
+            <div class="text-slate-600 dark:text-slate-300">已选剧季将完整搬移至目标归档库并同步削刮资产，全剧完结后自动彻底清除源端空壳目录。</div>
           </div>`;
       } else if (currentCategory === 'review') {
         if (selectAllLabel) selectAllLabel.textContent = "全选待复核项";
@@ -1037,6 +1666,20 @@
           <div class="flex-1 space-y-1">
             <div class="font-bold text-amber-900 dark:text-amber-300">待复核与冗余清理：已锁定最佳保留版本</div>
             <div class="text-slate-600 dark:text-slate-300">点击单项或批量一键清理冗余，<b>外挂字幕 (.srt/.ass) 与剧集海报 100% 保护不删</b>。</div>
+          </div>`;
+      } else if (currentCategory === 'anomaly' || currentCategory === 'already_archived') {
+        if (selectAllLabel) selectAllLabel.textContent = "全选归档库已有项";
+        batchContainer.innerHTML = `
+          <button id="batchActionButton" onclick="executeBatchCleanRedundant()" disabled class="px-4 py-2 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold shadow-md shadow-purple-600/20 transition flex items-center space-x-1.5">
+            <i class="fa-solid fa-trash-can text-xs"></i>
+            <span id="batchActionBtnText">批量清理源端冗余残留 (0)</span>
+          </button>`;
+        banner.className = "p-3.5 rounded-xl bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800/60 flex items-start space-x-3 text-xs";
+        banner.innerHTML = `
+          <i class="fa-solid fa-server text-purple-600 text-sm mt-0.5"></i>
+          <div class="flex-1 space-y-1">
+            <div class="font-bold text-purple-900 dark:text-purple-300">归档库已有清单：目标归档库已完整归档该季</div>
+            <div class="text-slate-600 dark:text-slate-300">源端目录（nas）中的文件为历史残留或散碎残卷。确认后可一键清理源端残留，安全释放存储空间。</div>
           </div>`;
       } else if (currentCategory === 'download') {
         if (selectAllLabel) selectAllLabel.textContent = "全选待补缺项";
@@ -1096,7 +1739,21 @@
       container.innerHTML = items.map(item => {
         let badgeColor = 'emerald', actionBtnClass = 'bg-emerald-600 hover:bg-emerald-700 text-white', actionIcon = 'fa-box-archive';
         if (currentCategory === 'review') { badgeColor = 'amber'; actionBtnClass = 'bg-amber-600 hover:bg-amber-700 text-white'; actionIcon = 'fa-broom'; }
+        else if (currentCategory === 'anomaly' || currentCategory === 'already_archived') { badgeColor = 'rose'; actionBtnClass = 'bg-rose-600 hover:bg-rose-700 text-white'; actionIcon = 'fa-triangle-exclamation'; }
         else if (currentCategory === 'download') { badgeColor = 'blue'; actionBtnClass = 'bg-blue-600 hover:bg-blue-700 text-white'; actionIcon = item.actionType === 'download_repair' ? 'fa-arrows-rotate' : 'fa-cloud-arrow-down'; }
+
+        // 标签附加
+        let anomalyTagHtml = '';
+        if (item.isAnomaly) {
+          if (item.anomalySubtype === 'already_archived') {
+            anomalyTagHtml = `<span class="text-[10px] px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-950/70 text-purple-700 dark:text-purple-400 font-semibold border border-purple-200">归档库已有残留</span>`;
+          } else if (item.anomalySubtype === 'split_conflict') {
+            anomalyTagHtml = `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-400 font-semibold border border-amber-200">官方集数失真/拆分冲突</span>`;
+          } else if (item.anomalySubtype === 'unknown_meta') {
+            anomalyTagHtml = `<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-semibold border border-slate-200">官方无集数信息</span>`;
+          }
+        }
+
         return `
           <div class="app-card rounded-xl p-4 transition flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-l-4 border-l-${badgeColor}-500">
             <div class="flex items-start space-x-3.5 flex-1 min-w-0">
@@ -1110,6 +1767,7 @@
                   <span class="text-xs px-2 py-0.5 rounded-full bg-${badgeColor}-100 dark:bg-${badgeColor}-950/70 text-${badgeColor}-700 dark:text-${badgeColor}-400 font-semibold border border-${badgeColor}-300 dark:border-${badgeColor}-800">
                     ${item.season} (${item.statusText})
                   </span>
+                  ${anomalyTagHtml}
                   ${item.tmdbId ? `<span class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">TMDB: ${item.tmdbId}</span>` : ''}
                 </div>
                 <div class="text-xs text-slate-500 dark:text-slate-400 font-mono flex flex-wrap gap-x-3">
@@ -1122,11 +1780,30 @@
                 </div>
               </div>
             </div>
-            <div class="flex items-center space-x-2 flex-shrink-0 self-end sm:self-center">
-              <button onclick="handleSingleAction('${item.actionType}', '${item.show} - ${item.season}', '${item.id}')" class="px-3 py-1.5 rounded-lg ${actionBtnClass} text-xs font-semibold shadow-sm transition flex items-center gap-1.5">
-                <i class="fa-solid ${actionIcon} text-xs"></i>
-                <span>${item.actionText}</span>
-              </button>
+            <div class="flex items-center space-x-2 flex-shrink-0 self-end sm:self-center flex-wrap gap-y-1">
+              ${(item.isAnomaly && (item.anomalySubtype === 'split_conflict' || item.anomalySubtype === 'unknown_meta')) ? `
+                <button onclick="openCalibrateModal('${item.id}', '${item.show} - ${item.season}', ${item.maxRec}, ${item.totalEpisodes || 0})" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 text-xs font-semibold hover:bg-indigo-100 transition flex items-center gap-1 shadow-sm" title="校准官方总集数">
+                  <i class="fa-solid fa-sliders text-xs"></i>
+                  <span>校准集数</span>
+                </button>
+              ` : ''}
+              ${(currentCategory === 'review' || (currentCategory === 'download' && item.duplicates && item.duplicates.length > 0) || (currentCategory === 'anomaly' && item.duplicates && item.duplicates.length > 0)) ? `
+                <button onclick="openCleanPreview('${item.id}', '${item.show} - ${item.season}')" class="px-2.5 py-1.5 rounded-lg border border-amber-200 dark:border-amber-700 bg-white dark:bg-slate-800 text-amber-600 dark:text-amber-400 text-xs font-semibold hover:bg-amber-50 dark:hover:bg-amber-950/30 transition flex items-center gap-1.5 shadow-sm" title="查看保留版本与拟删除文件">
+                  <i class="fa-solid fa-file-magnifying-glass text-xs"></i>
+                  <span>清理预览</span>
+                </button>
+              ` : ''}
+              ${(currentCategory === 'anomaly' && item.anomalySubtype === 'already_archived') ? `
+                <button onclick="cleanSourceRedundantSingle('${item.id}', '${item.show} - ${item.season}')" class="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold shadow-sm transition flex items-center gap-1.5">
+                  <i class="fa-solid fa-trash-can text-xs"></i>
+                  <span>清理源端</span>
+                </button>
+              ` : `
+                <button onclick="handleSingleAction('${item.actionType}', '${item.show} - ${item.season}', '${item.id}')" class="px-3 py-1.5 rounded-lg ${actionBtnClass} text-xs font-semibold shadow-sm transition flex items-center gap-1.5">
+                  <i class="fa-solid ${actionIcon} text-xs"></i>
+                  <span>${item.actionText}</span>
+                </button>
+              `}
             </div>
           </div>`;
       }).join('');
@@ -1149,16 +1826,207 @@
         batchBtn.removeAttribute('disabled');
         if (currentCategory === 'archive') batchBtnText.textContent = `批量一键归档所选 (${count} 季)`;
         else if (currentCategory === 'review') batchBtnText.textContent = `批量一键清理所选冗余 (${count} 处)`;
+        else if (currentCategory === 'anomaly' || currentCategory === 'already_archived') batchBtnText.textContent = `批量清理源端冗余 (${count} 季)`;
         else if (currentCategory === 'download') batchBtnText.textContent = `批量一键推送 MP 补缺 (${count} 季)`;
       } else {
         batchBtn.setAttribute('disabled', 'true');
         if (currentCategory === 'archive') batchBtnText.textContent = '批量一键归档所选 (0)';
         else if (currentCategory === 'review') batchBtnText.textContent = '批量一键清理所选冗余 (0)';
+        else if (currentCategory === 'anomaly' || currentCategory === 'already_archived') batchBtnText.textContent = '批量清理源端冗余 (0)';
         else if (currentCategory === 'download') batchBtnText.textContent = '批量一键推送 MP 补缺 (0)';
       }
     }
 
     let currentActionRecordId = null;
+
+
+    // ── 10.1 复核清理试跑预览 ────────────────────────────────
+    let previewTargetSeasonId = null;
+
+    let lastPreviewIsForce = false;
+    let previewTargetSeasonTitle = '';
+
+    async function openCleanPreview(seasonId, title, forceClean = false) {
+      previewTargetSeasonId = seasonId;
+      previewTargetSeasonTitle = title || previewTargetSeasonTitle;
+      lastPreviewIsForce = forceClean;
+      document.getElementById('cleanPreviewTitle').textContent = `复核清理计划预览: ${previewTargetSeasonTitle}${forceClean ? ' (已启用强制局部清理)' : ''}`;
+      const bodyEl = document.getElementById('cleanPreviewBody');
+      bodyEl.innerHTML = `
+        <div class="p-8 text-center text-slate-400">
+          <i class="fa-solid fa-spinner fa-spin text-2xl mb-2 text-indigo-500"></i>
+          <p>正在分析版本模板与文件画质梯度...</p>
+        </div>`;
+      openModal('cleanPreviewModal');
+
+      try {
+        const resp = await api('/api/archive/clean-preview', {
+          method: 'POST',
+          body: JSON.stringify({ season_record_ids: [seasonId], force_clean: forceClean })
+        });
+        if (!resp.ok || !resp.previews || resp.previews.length === 0) {
+          bodyEl.innerHTML = `<div class="p-4 text-red-500">获取清理计划失败: ${resp.message || '未知错误'}</div>`;
+          return;
+        }
+
+        const p = resp.previews[0];
+        let html = `
+          <div class="p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 space-y-1">
+            <div class="font-bold text-indigo-900 dark:text-indigo-300 flex items-center gap-1.5">
+              <i class="fa-solid fa-circle-info"></i>
+              <span>决策结论</span>
+            </div>
+            <div class="text-slate-700 dark:text-slate-200">${p.version_note || p.reason}</div>
+          </div>`;
+
+        // 保留文件
+        html += `
+          <div class="space-y-1.5">
+            <div class="font-bold text-emerald-700 dark:text-emerald-400 flex items-center justify-between">
+              <span>✓ 将保留的最优版本文件 (${p.to_keep ? p.to_keep.length : 0} 项)</span>
+            </div>
+            <div class="max-h-40 overflow-y-auto space-y-1 p-2 rounded-lg bg-emerald-50/30 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900/40 font-mono text-[11px]">`;
+        if (p.to_keep && p.to_keep.length > 0) {
+          html += p.to_keep.map(f => `
+            <div class="flex items-center justify-between py-0.5 text-slate-700 dark:text-slate-300">
+              <span class="truncate flex-1" title="${f.name}">${f.name}</span>
+              <span class="text-emerald-600 dark:text-emerald-400 font-semibold flex-shrink-0 ml-2">${f.reason || '最佳画质'}</span>
+            </div>
+          `).join('');
+        } else {
+          html += `<div class="text-slate-400">无保留文件</div>`;
+        }
+        html += `</div></div>`;
+
+        // 待删文件
+        html += `
+          <div class="space-y-1.5">
+            <div class="font-bold text-red-600 dark:text-red-400 flex items-center justify-between">
+              <span>✕ 计划安全清理的冗余/残卷/伴生文件 (${p.to_delete ? p.to_delete.length : 0} 项)</span>
+            </div>
+            <div class="max-h-48 overflow-y-auto space-y-1 p-2 rounded-lg bg-red-50/30 dark:bg-red-950/20 border border-red-200 dark:border-red-900/40 font-mono text-[11px]">`;
+        if (p.to_delete && p.to_delete.length > 0) {
+          html += p.to_delete.map(f => `
+            <div class="flex items-center justify-between py-0.5 text-slate-700 dark:text-slate-300">
+              <span class="truncate flex-1 text-red-600 dark:text-red-400" title="${f.name}">${f.name}</span>
+              <span class="text-slate-400 flex-shrink-0 ml-2 font-normal">${f.reason || '淘汰残卷'}</span>
+            </div>
+          `).join('');
+        } else {
+          html += `<div class="text-slate-400">无需清理任何文件</div>`;
+        }
+        html += `</div></div>`;
+
+        bodyEl.innerHTML = html;
+
+        const confirmBtn = document.getElementById('cleanPreviewConfirmBtn');
+        const forceBtn = document.getElementById('cleanPreviewForceBtn');
+        if (confirmBtn) {
+          confirmBtn.style.display = (p.can_clean && p.to_delete && p.to_delete.length > 0) ? 'flex' : 'none';
+        }
+        if (forceBtn) {
+          // 如果常规决策暂缓清理且包含缺失集，但用户尚未开启 forceClean 时，允许一键切换为强制清理预览
+          forceBtn.classList.toggle('hidden', !(p.can_clean === false && !forceClean));
+        }
+      } catch (err) {
+        bodyEl.innerHTML = `<div class="p-4 text-red-500">预览失败: ${err.message}</div>`;
+      }
+    }
+
+    async function confirmCleanFromPreview(forceClean = false) {
+      if (!previewTargetSeasonId) return;
+      if (forceClean && !confirm(`确认忽略缺失集，仅对已有的重复集优选最高画质并清理低质版本吗？\n此操作将安全删除冗余文件。`)) {
+        return;
+      }
+      closeModal('cleanPreviewModal');
+      try {
+        const result = await api('/api/archive/clean', {
+          method: 'POST',
+          body: JSON.stringify({ season_record_ids: [previewTargetSeasonId], force_clean: forceClean || lastPreviewIsForce })
+        });
+        alert(result.message || '清理完成！');
+        const task = taskList.find(t => t.id === currentTaskId);
+        if (task) task._seasonsLoaded = false;
+        await loadTasks();
+        if (currentTaskId) selectTask(currentTaskId);
+      } catch (e) {
+        alert(`清理失败: ${e.message}`);
+      }
+    }
+
+    // ── 10.2 清理源端冗余残留 ────────────────────────────────
+    function executeBatchCleanRedundant() {
+      currentActionRecordId = null;
+      openModal('cleanRedundantModal');
+    }
+
+    async function confirmCleanRedundantDone() {
+      closeModal('cleanRedundantModal');
+      const ids = currentActionRecordId ? [currentActionRecordId] : [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
+      if (ids.length === 0) { alert('未选择任何剧季'); return; }
+      try {
+        const result = await api('/api/archive/clean-source-redundant', {
+          method: 'POST',
+          body: JSON.stringify({ season_record_ids: ids })
+        });
+        alert(result.message || '源端冗余残留已成功清理！');
+        const task = taskList.find(t => t.id === currentTaskId);
+        if (task) task._seasonsLoaded = false;
+        await loadTasks();
+        if (currentTaskId) selectTask(currentTaskId);
+      } catch (e) {
+        alert(`清理源端失败: ${e.message}`);
+      }
+    }
+
+    function cleanSourceRedundantSingle(recordId, name) {
+      currentActionRecordId = recordId;
+      openModal('cleanRedundantModal');
+      document.getElementById('cleanRedundantTitle').textContent = `源端冗余清理确认: ${name}`;
+    }
+
+    // ── 10.3 人工校准官方总集数 ──────────────────────────────
+    let currentCalibrateRecId = null;
+    let currentCalibrateMaxRec = null;
+
+    function openCalibrateModal(recId, showTitle, maxRec, currentTotal) {
+      currentCalibrateRecId = recId;
+      currentCalibrateMaxRec = maxRec;
+      document.getElementById('calibrateShowTitle').textContent = showTitle;
+      document.getElementById('calibrateTotalInput').value = (currentTotal && currentTotal > 0 && currentTotal < 900) ? currentTotal : (maxRec || '');
+      document.getElementById('calibrateModal').classList.remove('hidden');
+    }
+
+    function setCalibrateFromLocalMax() {
+      if (currentCalibrateMaxRec) {
+        document.getElementById('calibrateTotalInput').value = currentCalibrateMaxRec;
+      }
+    }
+
+    async function submitCalibrateTotal() {
+      const val = parseInt(document.getElementById('calibrateTotalInput').value);
+      if (!val || val <= 0) {
+        alert('请输入大于 0 的有效总集数');
+        return;
+      }
+      try {
+        const res = await api('/api/archive/calibrate-episodes', {
+          method: 'POST',
+          body: JSON.stringify({
+            season_record_id: currentCalibrateRecId,
+            total_episodes: val
+          })
+        });
+        closeModal('calibrateModal');
+        alert(res.message || '校准成功！');
+        const task = taskList.find(item => item.id === currentTaskId);
+        if (task) task._seasonsLoaded = false;
+        await loadTasks();
+        selectTask(currentTaskId);
+      } catch (e) {
+        alert(`校准失败: ${e.message}`);
+      }
+    }
 
     function handleSingleAction(type, name, recordId) {
       currentActionRecordId = recordId;
@@ -1168,6 +2036,9 @@
       } else if (type.startsWith('review') || type === 'clean') {
         openModal('reviewModal');
         document.getElementById('reviewModalTitle').textContent = `复核清理确认: ${name}`;
+      } else if (type === 'clean_redundant') {
+        openModal('cleanRedundantModal');
+        document.getElementById('cleanRedundantTitle').textContent = `清理源端冗余确认: ${name}`;
       } else if (type.startsWith('download')) {
         openModal('downloadModal');
         document.getElementById('downloadModalTitle').textContent = `补缺/修复确认: ${name}`;
@@ -1223,7 +2094,10 @@
         if (result.ok) {
           let detailMsg = result.message;
           if (result.submitted && result.submitted.length > 0) {
-            const listStr = result.submitted.map(s => `• [${s.site}] ${s.title} (做种: ${s.seeds})`).join('\n');
+            const listStr = result.submitted.map(s => {
+              const cleanPart = s.cleared_transfer_records_count > 0 ? ` [已清理 ${s.cleared_transfer_records_count} 条旧整理记录]` : '';
+              return `• [${s.site}] ${s.title} (${s.plan_desc || '补缺'}, 做种: ${s.seeds})${cleanPart}`;
+            }).join('\n');
             detailMsg += `\n\n已成功提交至 MoviePilot 下载队列：\n${listStr}`;
           }
           alert(detailMsg);
@@ -1355,110 +2229,665 @@
         await loadTasks();
         selectTask(task.id);
 
-        // 在后台触发初检，完成后刷新
-        try {
-          const inspectResult = await api(`/api/inspect/${task.id}/run`, { method: 'POST' });
-          await loadTasks();
-          selectTask(task.id);
-          const msg = inspectResult.message || '初检已完成';
-          alert(`任务 [${task.name}] 创建并初检完成！\n${msg}`);
-        } catch (ie) {
-          alert(`任务已创建，但初检失败: ${ie.message}`);
-          await loadTasks();
-        }
+        // 立即唤起初检进度可视化系统，启动端到端扫描
+        startInspectionWithProgress(task.id, task.name || path);
       } catch (e) {
         alert(`创建任务失败: ${e.message}`);
       }
     }
 
-    // ── 12. MoviePilot 运维功能 ──────────────────────────────
-    async function loadSubscriptions() {
-      const container = document.querySelector('#mpSubscriptionsView .space-y-3');
-      if (!container) return;
-      // 保留过滤按钮行，替换内容
-      try {
-        const subs = await api('/api/moviepilot/subscriptions');
-        // 更新侧边栏 badge
-        const completedCount = subs.filter(s => s.status === 'completed').length;
-        const badge = document.querySelector('#mp-nav-subscriptions .rounded-full');
-        if (badge) badge.textContent = completedCount > 0 ? `${completedCount}项已完结` : `${subs.length}项`;
+    // ── 12. MoviePilot 运维功能（全真实 API 驱动）────────────────────────
+    let allSubscriptions = [];
+    let currentMediaTab = 'tv';     // 'tv' | 'movie'
+    let currentTvFilter = 'all';    // 'all' | 'safe' | 'short_tv' | 'stalled' | 'protected'
+    let currentMovieFilter = 'all'; // 'all' | 'safe' | 'old_zombie' | 'upcoming' | 'douban'
+    let subStatsData = {
+      overall: { total: 0, high: 0, medium: 0, protected: 0, clean_eligible: 0 },
+      tv: { total: 0, high: 0, medium: 0, protected: 0, clean_eligible: 0, short_tv_stalled: 0 },
+      movie: { total: 0, high: 0, medium: 0, protected: 0, clean_eligible: 0, upcoming_protected: 0, douban_stale: 0 }
+    };
+    let currentCleanMode = 'safe';
+    let currentPreviewData = null;
 
-        if (subs.length === 0) {
-          container.innerHTML = '<div class="p-6 text-center text-xs text-slate-400">暂无订阅数据</div>';
+    async function loadSubscriptions() {
+      const container = document.getElementById('subListContainer');
+      if (!container) return;
+      container.innerHTML = `
+        <div class="p-8 text-center text-slate-400">
+          <i class="fa-solid fa-spinner fa-spin text-2xl mb-2 text-indigo-500 block"></i>
+          <p class="text-xs font-medium">正在连接 MoviePilot 执行剧集与电影分类诊断...</p>
+        </div>`;
+
+      try {
+        const resp = await api('/api/moviepilot/subscriptions');
+        allSubscriptions = resp.subscriptions || (Array.isArray(resp) ? resp : []);
+
+        if (resp.tv && resp.movie) {
+          subStatsData.overall = resp.overall || {};
+          subStatsData.tv = resp.tv || {};
+          subStatsData.movie = resp.movie || {};
+        }
+
+        // 更新侧边栏/导航徽标
+        const badge = document.querySelector('#mp-nav-subscriptions .rounded-full');
+        if (badge) {
+          const totalClean = (subStatsData.tv.clean_eligible || 0) + (subStatsData.movie.clean_eligible || 0);
+          badge.textContent = totalClean > 0 ? `${totalClean}项可治理` : `${allSubscriptions.length}项`;
+        }
+
+        // 更新大 Tab 计数
+        const tvBadge = document.getElementById('subCountTvBadge');
+        if (tvBadge) tvBadge.textContent = subStatsData.tv.total || allSubscriptions.filter(s => s.media_type === 'tv').length;
+        const movBadge = document.getElementById('subCountMovieBadge');
+        if (movBadge) movBadge.textContent = subStatsData.movie.total || allSubscriptions.filter(s => s.media_type === 'movie').length;
+
+        // 渲染当前 Tab 的过滤器与列表
+        renderSubFilters();
+        renderSubscriptionList();
+      } catch (e) {
+        container.innerHTML = `<div class="p-8 text-center text-red-500 text-xs">加载订阅失败: ${e.message}</div>`;
+      }
+    }
+
+    function switchMediaTab(tab) {
+      currentMediaTab = tab;
+      const tabTv = document.getElementById('mediaTabTv');
+      const tabMovie = document.getElementById('mediaTabMovie');
+      const descEl = document.getElementById('mediaTabPolicyDesc');
+
+      if (tab === 'tv') {
+        if (tabTv) tabTv.className = "flex items-center gap-2 px-4 py-1.5 rounded-lg text-xs font-bold transition bg-white dark:bg-slate-700 text-indigo-600 dark:text-white shadow-sm";
+        if (tabMovie) tabMovie.className = "flex items-center gap-2 px-4 py-1.5 rounded-lg text-xs font-bold transition text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white";
+        if (descEl) descEl.textContent = "多集追更与季播交付管理：识别全季已齐完结、虚标停滞短剧与中途断更项，锁定连载更新";
+      } else {
+        if (tabTv) tabTv.className = "flex items-center gap-2 px-4 py-1.5 rounded-lg text-xs font-bold transition text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white";
+        if (tabMovie) tabMovie.className = "flex items-center gap-2 px-4 py-1.5 rounded-lg text-xs font-bold transition bg-white dark:bg-slate-700 text-indigo-600 dark:text-white shadow-sm";
+        if (descEl) descEl.textContent = "单部电影与窗口期管理：识别已入库完成与往年下映死种，严密保护 2026 待映预订与洗版电影";
+      }
+
+      renderSubFilters();
+      renderSubscriptionList();
+    }
+
+    function renderSubFilters() {
+      const container = document.getElementById('subFilterBtnContainer');
+      if (!container) return;
+
+      if (currentMediaTab === 'tv') {
+        const s = subStatsData.tv;
+        const stalledCount = (s.medium || 0) - (s.short_tv_stalled || 0);
+        container.innerHTML = `
+          <button onclick="switchSubFilter('all')" id="btn-tv-all" class="px-2.5 py-1 rounded-md text-xs font-semibold ${currentTvFilter === 'all' ? 'bg-white dark:bg-slate-700 shadow-sm text-indigo-600 dark:text-white' : 'text-slate-600 dark:text-slate-400'}">全部 (${s.total || 0})</button>
+          <button onclick="switchSubFilter('safe')" id="btn-tv-safe" class="px-2.5 py-1 rounded-md text-xs font-semibold ${currentTvFilter === 'safe' ? 'bg-white dark:bg-slate-700 shadow-sm text-emerald-600 dark:text-emerald-400' : 'text-emerald-600 dark:text-emerald-400'}">🟢 全季完结 (${s.high || 0})</button>
+          <button onclick="switchSubFilter('short_tv')" id="btn-tv-short_tv" class="px-2.5 py-1 rounded-md text-xs font-semibold ${currentTvFilter === 'short_tv' ? 'bg-white dark:bg-slate-700 shadow-sm text-purple-600 dark:text-purple-400' : 'text-purple-600 dark:text-purple-400'}">🟡 虚标短剧 (${s.short_tv_stalled || 0})</button>
+          <button onclick="switchSubFilter('stalled')" id="btn-tv-stalled" class="px-2.5 py-1 rounded-md text-xs font-semibold ${currentTvFilter === 'stalled' ? 'bg-white dark:bg-slate-700 shadow-sm text-amber-600 dark:text-amber-400' : 'text-amber-600 dark:text-amber-400'}">🟡 断更停滞 (${Math.max(0, stalledCount)})</button>
+          <button onclick="switchSubFilter('protected')" id="btn-tv-protected" class="px-2.5 py-1 rounded-md text-xs font-medium ${currentTvFilter === 'protected' ? 'bg-white dark:bg-slate-700 shadow-sm text-blue-600 dark:text-blue-400' : 'text-blue-600 dark:text-blue-400'}">🔴 活跃连载 (${s.protected || 0})</button>
+        `;
+      } else {
+        const m = subStatsData.movie;
+        container.innerHTML = `
+          <button onclick="switchSubFilter('all')" id="btn-mov-all" class="px-2.5 py-1 rounded-md text-xs font-semibold ${currentMovieFilter === 'all' ? 'bg-white dark:bg-slate-700 shadow-sm text-indigo-600 dark:text-white' : 'text-slate-600 dark:text-slate-400'}">全部 (${m.total || 0})</button>
+          <button onclick="switchSubFilter('safe')" id="btn-mov-safe" class="px-2.5 py-1 rounded-md text-xs font-semibold ${currentMovieFilter === 'safe' ? 'bg-white dark:bg-slate-700 shadow-sm text-emerald-600 dark:text-emerald-400' : 'text-emerald-600 dark:text-emerald-400'}">🟢 已入库完成 (${m.high || 0})</button>
+          <button onclick="switchSubFilter('old_zombie')" id="btn-mov-old_zombie" class="px-2.5 py-1 rounded-md text-xs font-semibold ${currentMovieFilter === 'old_zombie' ? 'bg-white dark:bg-slate-700 shadow-sm text-amber-600 dark:text-amber-400' : 'text-amber-600 dark:text-amber-400'}">🟡 往年老片死种 (${m.medium || 0})</button>
+          <button onclick="switchSubFilter('upcoming')" id="btn-mov-upcoming" class="px-2.5 py-1 rounded-md text-xs font-semibold ${currentMovieFilter === 'upcoming' ? 'bg-white dark:bg-slate-700 shadow-sm text-blue-600 dark:text-blue-400' : 'text-blue-600 dark:text-blue-400'}">🔴 待映预订保护 (${m.upcoming_protected || 0})</button>
+          <button onclick="switchSubFilter('douban')" id="btn-mov-douban" class="px-2.5 py-1 rounded-md text-xs font-medium ${currentMovieFilter === 'douban' ? 'bg-white dark:bg-slate-700 shadow-sm text-slate-700 dark:text-slate-300' : 'text-slate-600 dark:text-slate-400'}">🔵 豆瓣推选 (${m.total || 0})</button>
+        `;
+      }
+    }
+
+    function switchSubFilter(key) {
+      if (currentMediaTab === 'tv') {
+        currentTvFilter = key;
+      } else {
+        currentMovieFilter = key;
+      }
+      renderSubFilters();
+      renderSubscriptionList();
+    }
+
+    function filterSubList() {
+      renderSubscriptionList();
+    }
+
+    function renderSubscriptionList() {
+      const container = document.getElementById('subListContainer');
+      if (!container) return;
+
+      const q = (document.getElementById('subSearchInput')?.value || '').trim().toLowerCase();
+      
+      // 1. 过滤当前媒体大类
+      let list = allSubscriptions.filter(s => s.media_type === currentMediaTab);
+
+      // 2. 专属子过滤器
+      if (currentMediaTab === 'tv') {
+        if (currentTvFilter === 'safe') {
+          list = list.filter(s => s.clean_rule === 'completed');
+        } else if (currentTvFilter === 'short_tv') {
+          list = list.filter(s => s.clean_rule === 'short_tv_stalled');
+        } else if (currentTvFilter === 'stalled') {
+          list = list.filter(s => s.clean_rule === 'stalled' || s.clean_rule === 'zombie');
+        } else if (currentTvFilter === 'protected') {
+          list = list.filter(s => s.clean_confidence === 'low');
+        }
+      } else {
+        if (currentMovieFilter === 'safe') {
+          list = list.filter(s => s.clean_rule === 'completed');
+        } else if (currentMovieFilter === 'old_zombie') {
+          list = list.filter(s => s.clean_rule === 'zombie');
+        } else if (currentMovieFilter === 'upcoming') {
+          list = list.filter(s => s.clean_rule === 'upcoming_protect');
+        } else if (currentMovieFilter === 'douban') {
+          list = list.filter(s => s.username === '豆瓣榜单');
+        }
+      }
+
+      // 3. 关键词过滤
+      if (q) {
+        list = list.filter(s =>
+          (s.name || '').toLowerCase().includes(q) ||
+          String(s.year || '').includes(q) ||
+          String(s.tmdb_id || '').includes(q)
+        );
+      }
+
+      if (list.length === 0) {
+        container.innerHTML = `
+          <div class="p-8 text-center text-slate-400">
+            <i class="fa-solid fa-inbox text-2xl mb-2 text-slate-300 dark:text-slate-700 block"></i>
+            <p class="text-xs">没有找到符合条件的${currentMediaTab === 'tv' ? '电视剧' : '电影'}订阅</p>
+          </div>`;
+        return;
+      }
+
+      const displayItems = list.slice(0, 100);
+
+      container.innerHTML = displayItems.map(s => {
+        // 差异化徽章
+        let typeBadge = '';
+        if (s.media_type === 'tv') {
+          typeBadge = `<span class="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 font-mono text-[10px]">S${String(s.season || 1).padStart(2, '0')}</span>`;
+          if (s.is_short_tv) {
+            typeBadge += `<span class="px-1.5 py-0.5 rounded bg-purple-50 dark:bg-purple-950/70 text-purple-600 dark:text-purple-400 font-mono text-[10px] ml-1">短剧</span>`;
+          }
+        } else {
+          typeBadge = `<span class="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400 font-mono text-[10px]">电影</span>`;
+          if (s.username === '豆瓣榜单') {
+            typeBadge += `<span class="px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/70 text-sky-600 dark:text-sky-400 font-mono text-[10px] ml-1">豆瓣榜单</span>`;
+          }
+        }
+
+        // 置信度标签
+        let confBadge = '';
+        if (s.clean_confidence === 'high') {
+          confBadge = `<span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-400 font-semibold border border-emerald-200">🟢 ${s.clean_rule_name}</span>`;
+        } else if (s.clean_confidence === 'medium') {
+          confBadge = `<span class="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-400 font-semibold border border-amber-200">🟡 ${s.clean_rule_name}</span>`;
+        } else {
+          confBadge = `<span class="text-[10px] px-2 py-0.5 rounded-full bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-400 font-semibold border border-blue-200">🔴 ${s.clean_rule_name}</span>`;
+        }
+
+        const stateColor = s.state === 'R' ? 'text-emerald-500' : (s.state === 'P' ? 'text-amber-500' : 'text-slate-400');
+        const stateName = s.state === 'R' ? '运行中' : (s.state === 'P' ? '已暂停' : '已停止');
+
+        // 进度展示
+        let progressDesc = '';
+        if (s.media_type === 'tv') {
+          progressDesc = `已收集 ${s.current_episodes || 0} / ${s.total_episodes || '?'} 集`;
+          if (s.lack_episodes != null) {
+            progressDesc += ` (缺 ${s.lack_episodes} 集)`;
+          }
+        } else {
+          progressDesc = s.year ? `${s.year} 年公映` : '电影';
+        }
+
+        return `
+          <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 flex items-start justify-between gap-3 hover:border-indigo-300 dark:hover:border-indigo-800 transition">
+            <div class="flex items-start space-x-3 min-w-0">
+              <div class="w-10 h-14 rounded-lg bg-slate-200 dark:bg-slate-800 flex-shrink-0 overflow-hidden relative border border-slate-200 dark:border-slate-700">
+                ${s.poster ? `<img src="${s.poster}" class="w-full h-full object-cover" onerror="this.style.display='none'">` : ''}
+                <div class="absolute inset-0 flex items-center justify-center text-slate-400 text-xs">
+                  <i class="fa-solid fa-${s.media_type === 'movie' ? 'film' : 'tv'}"></i>
+                </div>
+              </div>
+              <div class="min-w-0 space-y-1">
+                <div class="flex items-center space-x-2">
+                  <h4 class="text-xs font-bold text-slate-900 dark:text-white truncate">${s.name}</h4>
+                  ${typeBadge}
+                  <span class="text-[10px] text-slate-400 font-mono">${s.year || ''}</span>
+                </div>
+                <div class="flex items-center space-x-3 text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                  <span><i class="fa-solid fa-circle text-[6px] ${stateColor} mr-1"></i>${stateName}</span>
+                  <span>${progressDesc}</span>
+                  <span>ID: ${s.id}</span>
+                </div>
+                <div class="text-[11px] text-slate-600 dark:text-slate-300 flex items-center gap-1.5 pt-0.5">
+                  <i class="fa-solid fa-circle-info text-indigo-400 text-[10px]"></i>
+                  <span>${s.clean_reason}</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="flex flex-col items-end space-y-2 flex-shrink-0">
+              ${confBadge}
+              <button onclick="triggerDeleteSingleSub(${s.id}, '${s.name.replace(/'/g, "\\'")}')" class="text-slate-400 hover:text-red-500 text-xs p-1 transition" title="立即退订此条目">
+                <i class="fa-solid fa-trash-can"></i>
+              </button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    async function triggerDeleteSingleSub(subId, name) {
+      if (!confirm(`确定在 MoviePilot 中退订【${name}】吗？\n此操作仅取消追更，本地已下载的影视文件不会被删除。`)) return;
+      try {
+        await api(`/api/moviepilot/subscriptions/${subId}`, { method: 'DELETE' });
+        allSubscriptions = allSubscriptions.filter(s => s.id !== subId);
+        renderSubscriptionList();
+      } catch (e) {
+        alert(`退订失败: ${e.message}`);
+      }
+    }
+
+    // ── 智能清理助手专属预案与弹窗 ─────────────────────────────
+    async function openSmartCleanModal() {
+      openModal('subCleanModal');
+      const titleEl = document.getElementById('modalHeaderTitle');
+      if (titleEl) {
+        titleEl.textContent = currentMediaTab === 'tv'
+          ? "📺 MoviePilot 电视剧订阅智能清理预案"
+          : "🎬 MoviePilot 电影订阅智能清理预案";
+      }
+
+      renderModalModes();
+      selectCleanMode('safe');
+    }
+
+    function renderModalModes() {
+      const container = document.getElementById('modalModesContainer');
+      if (!container) return;
+
+      if (currentMediaTab === 'tv') {
+        container.innerHTML = `
+          <div onclick="selectCleanMode('safe')" id="cleanModeSafeCard" class="cursor-pointer p-3 rounded-xl border-2 border-emerald-500 bg-emerald-50/50 dark:bg-emerald-950/30 transition">
+            <div class="flex items-center justify-between font-bold text-emerald-800 dark:text-emerald-300">
+              <span>🟢 全季完结安全清理</span>
+              <i class="fa-solid fa-shield-halved text-emerald-600"></i>
+            </div>
+            <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">仅退订全集已齐完结入库项，0 误删风险。</p>
+            <div class="text-xs font-semibold text-emerald-700 dark:text-emerald-400 mt-2" id="modeCountSafe">匹配 0 项</div>
+          </div>
+
+          <div onclick="selectCleanMode('short_tv')" id="cleanModeShortTvCard" class="cursor-pointer p-3 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-purple-400 transition">
+            <div class="flex items-center justify-between font-bold text-purple-800 dark:text-purple-300">
+              <span>🟡 虚标短剧清理</span>
+              <i class="fa-solid fa-bolt text-purple-600"></i>
+            </div>
+            <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">清理总集数虚标99且长期暂停无源的短剧。</p>
+            <div class="text-xs font-semibold text-purple-700 dark:text-purple-400 mt-2" id="modeCountShortTv">匹配 0 项</div>
+          </div>
+
+          <div onclick="selectCleanMode('deep')" id="cleanModeDeepCard" class="cursor-pointer p-3 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-amber-400 transition">
+            <div class="flex items-center justify-between font-bold text-amber-800 dark:text-amber-300">
+              <span>🟡 电视剧深度清理</span>
+              <i class="fa-solid fa-filter text-amber-600"></i>
+            </div>
+            <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">全集完结 + 虚标短剧 + 中途断更停滞剧集。</p>
+            <div class="text-xs font-semibold text-amber-700 dark:text-amber-400 mt-2" id="modeCountDeep">匹配 0 项</div>
+          </div>
+        `;
+      } else {
+        container.innerHTML = `
+          <div onclick="selectCleanMode('safe')" id="cleanModeSafeCard" class="cursor-pointer p-3 rounded-xl border-2 border-emerald-500 bg-emerald-50/50 dark:bg-emerald-950/30 transition">
+            <div class="flex items-center justify-between font-bold text-emerald-800 dark:text-emerald-300">
+              <span>🟢 已入库完成清理</span>
+              <i class="fa-solid fa-shield-halved text-emerald-600"></i>
+            </div>
+            <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">仅退订已完成入库的电影，0 误删风险。</p>
+            <div class="text-xs font-semibold text-emerald-700 dark:text-emerald-400 mt-2" id="modeCountSafe">匹配 0 项</div>
+          </div>
+
+          <div onclick="selectCleanMode('old_zombie')" id="cleanModeOldZombieCard" class="cursor-pointer p-3 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-amber-400 transition">
+            <div class="flex items-center justify-between font-bold text-amber-800 dark:text-amber-300">
+              <span>🟡 往年老片死种清理</span>
+              <i class="fa-solid fa-skull text-amber-600"></i>
+            </div>
+            <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">清理2024及更早公映且无站点做种的老片。</p>
+            <div class="text-xs font-semibold text-amber-700 dark:text-amber-400 mt-2" id="modeCountOldZombie">匹配 0 项</div>
+          </div>
+
+          <div onclick="selectCleanMode('deep')" id="cleanModeDeepCard" class="cursor-pointer p-3 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-indigo-400 transition">
+            <div class="flex items-center justify-between font-bold text-indigo-800 dark:text-indigo-300">
+              <span>🟡 电影深度清理</span>
+              <i class="fa-solid fa-filter text-indigo-600"></i>
+            </div>
+            <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">已入库 + 往年死种（严格锁定2026待映）。</p>
+            <div class="text-xs font-semibold text-indigo-700 dark:text-indigo-400 mt-2" id="modeCountDeep">匹配 0 项</div>
+          </div>
+        `;
+      }
+    }
+
+    async function selectCleanMode(mode) {
+      currentCleanMode = mode;
+      
+      const cards = ['cleanModeSafeCard', 'cleanModeShortTvCard', 'cleanModeOldZombieCard', 'cleanModeDeepCard'];
+      cards.forEach(cid => {
+        const el = document.getElementById(cid);
+        if (!el) return;
+        el.className = "cursor-pointer p-3 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-indigo-400 transition";
+      });
+
+      const activeId = mode === 'safe' ? 'cleanModeSafeCard' : (mode === 'short_tv' ? 'cleanModeShortTvCard' : (mode === 'old_zombie' ? 'cleanModeOldZombieCard' : 'cleanModeDeepCard'));
+      const activeEl = document.getElementById(activeId);
+      if (activeEl) {
+        activeEl.className = mode === 'safe'
+          ? "cursor-pointer p-3 rounded-xl border-2 border-emerald-500 bg-emerald-50/50 dark:bg-emerald-950/30 transition shadow-sm"
+          : "cursor-pointer p-3 rounded-xl border-2 border-amber-500 bg-amber-50/50 dark:bg-amber-950/30 transition shadow-sm";
+      }
+
+      await loadCleanPreview(mode);
+    }
+
+    async function loadCleanPreview(mode) {
+      const listEl = document.getElementById('modalCleanList');
+      const countEl = document.getElementById('modalMatchedCount');
+      const btnText = document.getElementById('modalConfirmBtnText');
+      const confirmBtn = document.getElementById('modalConfirmCleanBtn');
+      const hintEl = document.getElementById('modalProtectedHint');
+
+      if (listEl) {
+        listEl.innerHTML = `
+          <div class="p-6 text-center text-slate-400">
+            <i class="fa-solid fa-spinner fa-spin text-lg mb-2 text-indigo-500 block"></i>
+            <span>正在执行【${currentMediaTab === 'tv' ? '电视剧' : '电影'}】专属策略预审...</span>
+          </div>`;
+      }
+
+      if (hintEl) {
+        hintEl.textContent = currentMediaTab === 'tv'
+          ? "活跃连载中剧集已自动锁定排除"
+          : "2026年待映新片与洗版电影已绝对锁定保护";
+      }
+
+      try {
+        const res = await api('/api/moviepilot/subscriptions/clean-preview', {
+          method: 'POST',
+          body: JSON.stringify({
+            media_type: currentMediaTab,
+            mode: mode
+          })
+        });
+        currentPreviewData = res;
+
+        // 更新卡片上的匹配计数
+        const targetCountId = mode === 'safe' ? 'modeCountSafe' : (mode === 'short_tv' ? 'modeCountShortTv' : (mode === 'old_zombie' ? 'modeCountOldZombie' : 'modeCountDeep'));
+        const badgeEl = document.getElementById(targetCountId);
+        if (badgeEl) badgeEl.textContent = `匹配 ${res.matched_count} 项`;
+
+        if (countEl) countEl.textContent = res.matched_count;
+        if (btnText) btnText.textContent = `确认退订 (${res.matched_count}项)`;
+        if (confirmBtn) {
+          confirmBtn.disabled = res.matched_count === 0;
+          confirmBtn.className = res.matched_count === 0
+            ? "px-4 py-1.5 rounded-lg bg-slate-300 dark:bg-slate-700 text-slate-500 cursor-not-allowed text-xs font-bold flex items-center gap-1.5"
+            : (mode === 'safe'
+                ? "px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm"
+                : "px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm");
+        }
+
+        if (!listEl) return;
+        if (res.matched_count === 0) {
+          listEl.innerHTML = `
+            <div class="p-6 text-center text-slate-400">
+              <i class="fa-solid fa-shield-halved text-2xl mb-2 text-emerald-500 block"></i>
+              <p class="font-medium text-slate-700 dark:text-slate-300">当前没有符合该清理模式的项目</p>
+              <p class="text-[10px] text-slate-400 mt-0.5">${currentMediaTab === 'movie' ? '所有电影均处于待映窗口期或受白名单保护' : '所有剧集均在活跃追更中'}</p>
+            </div>`;
           return;
         }
-        // 渲染订阅列表 — 保持简洁，只显示关键信息
-        container.innerHTML = subs.slice(0, 50).map(s => `
-          <div class="app-card rounded-xl p-3 flex items-center justify-between">
-            <div class="flex-1 min-w-0">
-              <div class="flex items-center gap-2">
-                <span class="text-sm font-semibold text-slate-900 dark:text-white truncate">${s.name}</span>
-                <span class="text-[10px] px-1.5 py-0.5 rounded ${s.status === 'completed' ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-400' : 'bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-400'}">${s.status === 'completed' ? '已完结' : '订阅中'}</span>
-                <span class="text-[10px] text-slate-400">${s.media_type === 'movie' ? '电影' : '剧集'}${s.year ? ' · ' + s.year : ''}</span>
-              </div>
-              ${s.season ? `<div class="text-[10px] text-slate-500 mt-0.5">S${String(s.season).padStart(2,'0')} · ${s.current_episodes || '?'}/${s.total_episodes || '?'} 集</div>` : ''}
+
+        listEl.innerHTML = res.to_clean.map((item, idx) => `
+          <div class="p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
+            <div class="flex items-center space-x-2 min-w-0">
+              <span class="text-[10px] text-slate-400 w-5">${idx + 1}.</span>
+              <span class="font-semibold text-slate-800 dark:text-slate-200 truncate">${item.name} (${item.year || '-'})</span>
+              <span class="text-[10px] px-1.5 py-0.2 rounded ${item.media_type === 'movie' ? 'bg-purple-50 text-purple-600 dark:bg-purple-950/60 dark:text-purple-400' : 'bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400'} font-mono">
+                ${item.media_type === 'movie' ? '电影' : `S${String(item.season || 1).padStart(2, '0')}`}
+              </span>
+              ${item.is_short_tv ? '<span class="text-[10px] px-1.5 py-0.2 rounded bg-purple-100 dark:bg-purple-900 text-purple-700 dark:text-purple-300 font-mono">短剧</span>' : ''}
             </div>
-            <button onclick="cancelSubscription(${s.id}, '${s.name}')" class="px-2.5 py-1 rounded-lg text-[11px] ${s.status === 'completed' ? 'bg-red-50 dark:bg-red-950/30 text-red-600 hover:bg-red-100' : 'bg-slate-100 dark:bg-slate-800 text-slate-500 hover:bg-slate-200'} transition font-medium">
-              ${s.status === 'completed' ? '退订' : '取消'}
+            <div class="flex items-center space-x-2 flex-shrink-0">
+              <span class="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate max-w-xs">${item.clean_reason}</span>
+              <span class="text-[10px] px-1.5 py-0.5 rounded-full font-bold ${item.clean_confidence === 'high' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-400' : 'bg-amber-100 text-amber-700 dark:bg-amber-950 dark:text-amber-400'}">
+                ${item.clean_confidence === 'high' ? '可退订' : '建议退订'}
+              </span>
+            </div>
+          </div>
+        `).join('');
+      } catch (e) {
+        if (listEl) {
+          listEl.innerHTML = `<div class="p-4 text-center text-red-500 text-xs">预审加载失败: ${e.message}</div>`;
+        }
+      }
+    }
+
+    async function confirmBatchCleanSubs() {
+      if (!currentPreviewData || !currentPreviewData.to_clean || currentPreviewData.to_clean.length === 0) {
+        alert('没有可清理的订阅项目');
+        return;
+      }
+
+      const toClean = currentPreviewData.to_clean;
+      const mediaName = currentMediaTab === 'tv' ? '电视剧' : '电影';
+      if (!confirm(`确定在 MoviePilot 中批量退订这 ${toClean.length} 项【${mediaName}】订阅吗？\n模式：${currentPreviewData.mode_name}\n注意：退订仅取消后续追更，已入库的本地影视文件不会受到任何影响。`)) {
+        return;
+      }
+
+      const subIds = toClean.map(s => s.id);
+      try {
+        const res = await api('/api/moviepilot/subscriptions/batch-delete', {
+          method: 'POST',
+          body: JSON.stringify({ sub_ids: subIds })
+        });
+        alert(res.message || `成功退订 ${subIds.length} 项订阅！`);
+        closeModal('subCleanModal');
+        await loadSubscriptions();
+      } catch (e) {
+        alert(`批量退订失败: ${e.message}`);
+      }
+    }
+
+    async function loadTransferQueue() {
+      const container = document.getElementById('transferQueueContainer');
+      if (!container) return;
+      container.innerHTML = `
+        <div class="p-8 text-center text-slate-400">
+          <i class="fa-solid fa-spinner fa-spin text-2xl mb-2 text-indigo-500 block"></i>
+          <p class="text-xs">正在查询 MoviePilot 转移队列...</p>
+        </div>`;
+
+      try {
+        const queue = await api('/api/moviepilot/transfer-queue');
+        const badge = document.querySelector('#mp-nav-transfer_repair .rounded-full');
+        const items = Array.isArray(queue) ? queue : [];
+
+        if (badge) {
+          badge.textContent = items.length > 0 ? `${items.length}项卡滞` : '队列正常';
+        }
+
+        if (items.length === 0) {
+          container.innerHTML = `
+            <div class="p-8 text-center rounded-xl border border-dashed border-emerald-300 dark:border-emerald-800/60 bg-emerald-50/30 dark:bg-emerald-950/20">
+              <i class="fa-solid fa-circle-check text-2xl text-emerald-500 mb-2 block"></i>
+              <div class="font-bold text-xs text-emerald-800 dark:text-emerald-300">转移整理队列畅通</div>
+              <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">当前 MoviePilot 没有处于卡滞或排他锁阻塞的整理任务，下载完成后将自动秒级整理。</p>
+            </div>`;
+          return;
+        }
+
+        container.innerHTML = items.map(item => `
+          <div class="p-4 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/60 dark:bg-amber-950/20 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+            <div class="space-y-1 min-w-0 flex-1">
+              <div class="flex items-center gap-2">
+                <span class="font-bold text-slate-900 dark:text-white truncate">${item.title || item.name || '未知任务'}</span>
+                <span class="px-2 py-0.2 rounded bg-amber-100 text-amber-800 dark:bg-amber-900/60 dark:text-amber-300 font-mono text-[10px] flex-shrink-0">卡滞</span>
+              </div>
+              <div class="text-slate-500 dark:text-slate-400 font-mono text-[11px] truncate">
+                源路径: ${item.source_path || item.src || item.path || '未知'}
+              </div>
+              <div class="text-amber-700 dark:text-amber-400 text-[11px]">
+                原因: ${item.error || item.reason || '整理进程被锁或软链接冲突'}
+              </div>
+            </div>
+            <button onclick="repairTransferItem('${item.id || item.item_id}')" class="px-3.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold shadow-sm transition text-xs flex-shrink-0">
+              <i class="fa-solid fa-play mr-1"></i> 定向修复
             </button>
           </div>
         `).join('');
       } catch (e) {
-        container.innerHTML = `<div class="p-6 text-center text-xs text-red-400">加载失败: ${e.message}</div>`;
+        container.innerHTML = `<div class="p-6 text-center text-xs text-red-500">获取转移队列失败: ${e.message}</div>`;
       }
     }
 
-    async function cancelSubscription(id, name) {
-      if (!confirm(`确认退订 [${name}]？`)) return;
+    async function repairTransferItem(itemId) {
+      if (!itemId) { alert('无效的任务ID'); return; }
       try {
-        await api(`/api/moviepilot/subscriptions/${id}`, { method: 'DELETE' });
-        loadSubscriptions();
-      } catch (e) { alert(`退订失败: ${e.message}`); }
-    }
-
-    async function loadTransferQueue() {
-      try {
-        const queue = await api('/api/moviepilot/transfer-queue');
-        const badge = document.querySelector('#mp-nav-transfer_repair .rounded-full');
-        const stuckCount = Array.isArray(queue) ? queue.filter(q => q.status === 'stuck' || q.status === 'failed').length : 0;
-        if (badge) badge.textContent = stuckCount > 0 ? `${stuckCount}项卡滞` : '正常';
+        const resp = await api(`/api/moviepilot/transfer-repair/${itemId}`, { method: 'POST' });
+        alert(resp.message || '修复任务已提交！');
+        loadTransferQueue();
       } catch (e) {
-        console.warn('加载转移队列失败:', e);
+        alert(`修复失败: ${e.message}`);
       }
     }
 
-    function switchSubFilter(type) {
-      ['all', 'tv', 'movie'].forEach(k => {
-        const btn = document.getElementById(`sub-filter-${k}`);
-        if (!btn) return;
-        if (k === type) {
-          btn.className = "px-3 py-1 rounded-md bg-white dark:bg-slate-700 shadow-sm font-semibold text-indigo-600 dark:text-white";
-        } else {
-          btn.className = "px-3 py-1 rounded-md text-slate-600 dark:text-slate-300";
-        }
-      });
-      // TODO: 按类型过滤已加载的订阅
-    }
-
-    function executeBatchCleanSubs() {
-      alert('正在批量退订已完结订阅...');
-      // TODO: 批量删除 completed 订阅
-    }
-
-    async function searchTorrentDemo() {
+    // ── 12.3 真实 PT 资源搜索与手动推送下载 ─────────────────
+    async function executeResourceSearch() {
       const kw = document.getElementById('resourceKeyword')?.value?.trim();
       if (!kw) { alert('请输入搜索关键词'); return; }
+
+      const container = document.getElementById('searchResultList');
+      const btn = document.getElementById('searchResourceBtn');
+      if (btn) btn.setAttribute('disabled', 'true');
+
+      container.innerHTML = `
+        <div class="p-10 text-center text-slate-400">
+          <i class="fa-solid fa-spinner fa-spin text-2xl mb-2 text-indigo-500 block"></i>
+          <p class="text-xs">正在连接 MoviePilot 索引的各个 PT 站点检索 [${kw}]，请稍候...</p>
+        </div>`;
+
       try {
         const results = await api('/api/moviepilot/search-resources', {
           method: 'POST',
-          body: JSON.stringify({ keyword: kw }),
+          body: JSON.stringify({ keyword: kw })
         });
-        alert(`搜索到 ${results.length} 条资源结果`);
+
+        if (!Array.isArray(results) || results.length === 0) {
+          container.innerHTML = `
+            <div class="p-8 text-center text-slate-400">
+              <i class="fa-solid fa-inbox text-2xl mb-2 text-slate-300 dark:text-slate-700 block"></i>
+              <p class="text-xs">未在已配置的 PT 站点中检索到与「${kw}」相关的做种资源</p>
+            </div>`;
+          return;
+        }
+
+        container.innerHTML = results.map((item, idx) => {
+          const t = item.torrent_info || {};
+          const m = item.media_info || {};
+          const meta = item.meta_info || {};
+          const title = t.title || item.title || '未知种子';
+          const site = t.site_name || t.site || 'PT站点';
+          const seeds = parseInt(t.seeders || 0, 10);
+          const sizeBytes = parseFloat(t.size || 0);
+          const sizeGb = (sizeBytes / (1024 * 1024 * 1024)).toFixed(2);
+          const isHealthy = seeds >= 2;
+          const resPix = meta.resource_pix || (title.match(/2160p|4k/i) ? '2160p' : (title.match(/1080p/i) ? '1080p' : 'HD'));
+
+          // 智能判断整季包还是散集
+          const eps = meta.episode_list || [];
+          const isSeasonOnly = meta.season_episode && /^S\d{1,2}$/i.test(meta.season_episode);
+          const isComplete = /Complete|全集|全\d+集|\bS\d{1,2}\b(?!\s*E\d+)/i.test(title) || isSeasonOnly;
+          const epTag = isComplete ? '整季包' : (eps.length > 0 ? `第 ${eps.slice(0, 3).join(', ')}${eps.length > 3 ? '...' : ''} 集` : (title.match(/E\d+/i) ? title.match(/E\d+/i)[0].toUpperCase() : '散集/单集'));
+          const epBadgeClass = isComplete ? 'bg-purple-50 dark:bg-purple-950/70 text-purple-600 dark:text-purple-400 border border-purple-200 dark:border-purple-800' : 'bg-blue-50 dark:bg-blue-950/70 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800';
+
+          return `
+            <div class="app-card rounded-xl p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs hover:border-slate-300 dark:hover:border-slate-700 transition">
+              <div class="space-y-1.5 min-w-0 flex-1">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="font-bold text-slate-900 dark:text-white break-all">${title}</span>
+                  <span class="px-1.5 py-0.2 rounded font-mono text-[10px] ${epBadgeClass}">${epTag}</span>
+                  <span class="px-1.5 py-0.2 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 font-mono text-[10px]">${resPix}</span>
+                  <span class="px-1.5 py-0.2 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono text-[10px]">${site}</span>
+                </div>
+                <div class="text-slate-500 dark:text-slate-400 text-[11px] flex items-center gap-3 font-mono">
+                  <span>体积: ${sizeGb} GB</span>
+                  <span class="${isHealthy ? 'text-emerald-600 dark:text-emerald-400 font-semibold' : 'text-amber-600 dark:text-amber-400'}">
+                    做种数: ${seeds} ${isHealthy ? '(良好)' : '(做种较少)'}
+                  </span>
+                </div>
+              </div>
+              <button onclick="submitManualDownload(${idx})" id="dl-btn-${idx}" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-semibold transition text-xs flex-shrink-0 flex items-center gap-1 shadow-sm shadow-indigo-600/20">
+                <i class="fa-solid fa-cloud-arrow-down text-xs"></i>
+                <span>推送下载</span>
+              </button>
+            </div>
+          `;
+        }).join('');
+
+        // 将当前搜索结果暂存给下载按钮使用
+        window._currentSearchResults = results;
       } catch (e) {
-        alert(`搜索失败: ${e.message}`);
+        container.innerHTML = `<div class="p-6 text-center text-xs text-red-500">搜索失败: ${e.message}</div>`;
+      } finally {
+        if (btn) btn.removeAttribute('disabled');
       }
     }
 
+    async function submitManualDownload(idx) {
+      const results = window._currentSearchResults || [];
+      const item = results[idx];
+      if (!item) return;
+
+      const t = item.torrent_info || {};
+      const m = item.media_info || {};
+      const title = t.title || item.title || '该资源';
+
+      const btn = document.getElementById(`dl-btn-${idx}`);
+      if (btn) {
+        btn.setAttribute('disabled', 'true');
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> 提交中...';
+      }
+
+      try {
+        const meta = item.meta_info || {};
+        const eps = meta.episode_list || [];
+        const isComplete = /Complete|全集|全\d+集|\bS\d{1,2}\b(?!\s*E\d+)/i.test(title);
+        const resp = await api('/api/moviepilot/download', {
+          method: 'POST',
+          body: JSON.stringify({
+            title: title,
+            download_url: t.enclosure || t.download_url || '',
+            media_info: m,
+            torrent_info: t,
+            clean_transfer_history: true,
+            season: meta.begin_season || (title.match(/S(\d{1,2})/i) ? parseInt(title.match(/S(\d{1,2})/i)[1]) : 1),
+            episodes: isComplete ? null : (eps.length > 0 ? eps : null),
+            show_title: m.title || '',
+          })
+        });
+        alert(resp.message || `[${title}] 已成功提交至 MoviePilot 下载队列！`);
+        if (btn) {
+          btn.className = "px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold text-xs flex-shrink-0";
+          btn.innerHTML = '<i class="fa-solid fa-check"></i> 已推送';
+        }
+      } catch (e) {
+        alert(`提交下载失败: ${e.message}`);
+        if (btn) {
+          btn.removeAttribute('disabled');
+          btn.innerHTML = '<i class="fa-solid fa-cloud-arrow-down text-xs"></i> 重试推送';
+        }
+      }
+    }
     // ── 13. 页面初始化 ───────────────────────────────────────
     (async function init() {
       // 加载配置根路径

@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import json
 import re
 from dataclasses import dataclass, field
@@ -67,6 +69,7 @@ class InspectionResult:
     review_needed_count: int = 0
     download_needed_count: int = 0
     airing_count: int = 0
+    already_archived_count: int = 0
 
     def compute_summary(self) -> None:
         """根据 seasons 计算汇总统计。"""
@@ -74,6 +77,25 @@ class InspectionResult:
         self.review_needed_count = sum(1 for s in self.seasons if s.status == "review_needed")
         self.download_needed_count = sum(1 for s in self.seasons if s.status == "download_needed")
         self.airing_count = sum(1 for s in self.seasons if s.status == "airing")
+        self.already_archived_count = sum(1 for s in self.seasons if s.status == "already_archived")
+
+
+def compute_archive_target(show_path: str, season_path: str, archive_root: str, global_source_root: str = "") -> str:
+    """计算归档目标路径。"""
+    if not archive_root:
+        return ""
+    arch_norm = archive_root.rstrip("/")
+    if season_path.startswith(arch_norm + "/") or season_path == arch_norm:
+        return season_path
+    if global_source_root:
+        src_norm = global_source_root.rstrip("/")
+        if season_path.startswith(src_norm + "/") or season_path == src_norm:
+            rel = season_path[len(src_norm):].lstrip("/")
+            return f"{arch_norm}/{rel}"
+    parts = season_path.rstrip("/").split("/")
+    if len(parts) >= 2:
+        return f"{arch_norm}/{parts[-2]}/{parts[-1]}"
+    return f"{arch_norm}/{parts[-1]}"
 
 
 def diagnose_season(
@@ -81,6 +103,7 @@ def diagnose_season(
     total_episodes: int | None,
     season_finished: bool,
     has_duplicates: bool,
+    duplicate_episodes: list[int] | None = None,
 ) -> tuple[str, str]:
     """根据本地集号与官方数据做诊断。
 
@@ -89,6 +112,7 @@ def diagnose_season(
         total_episodes: 官方总集数（None 表示无法获取）
         season_finished: 该季是否已完结
         has_duplicates: 是否有重复集
+        duplicate_episodes: 可选，具体重复的集数列表
 
     Returns:
         (status, detail) 元组
@@ -100,19 +124,28 @@ def diagnose_season(
     expected_set = set(range(1, total_episodes + 1))
     missing = sorted(expected_set - recognized_set)
 
-    # 有重复 → 需复核
-    if has_duplicates:
-        return "review_needed", f"存在重复集，需人工确认保留版本"
-
-    # 该季未完结 → 连载中
+    # 1. 连载中剧集（官方尚未完结）：暂留源或复核
     if not season_finished:
+        if has_duplicates:
+            dup_text = f"第 {','.join(str(d) for d in sorted(duplicate_episodes))} 集" if duplicate_episodes else "部分集数"
+            return "review_needed", f"连载中存在重复版本 ({dup_text})，需清理低质冗余"
         return "airing", f"该季尚在连载中，当前 {len(recognized_set)}/{total_episodes} 集"
 
-    # 已完结但有缺集
+    # 2. 已完结但有真实缺集：【集齐大于一切】缺集属实时优先归入“真缺集待补”
     if missing:
-        return "download_needed", f"缺少已播出集：{missing}"
+        missing_text = f"第 {','.join(str(m) for m in missing[:5])} 集" if len(missing) <= 5 else f"{len(missing)} 集"
+        if has_duplicates:
+            dup_text = f"第 {','.join(str(d) for d in sorted(duplicate_episodes))} 集" if duplicate_episodes else "部分集数"
+            return "download_needed", f"已完结但缺失 {missing_text}（同时存在重复集: {dup_text}，优先补缺，亦可顺带清理冗余）"
+        else:
+            return "download_needed", f"已完结但缺失 {missing_text}，缺少已播出集：{missing}"
 
-    # 齐全 → 可归档
+    # 3. 已完结且全部集数已就绪，但存在同集重复版本：进入复核清理
+    if has_duplicates:
+        dup_text = f"第 {','.join(str(d) for d in sorted(duplicate_episodes))} 集" if duplicate_episodes else "部分集数"
+        return "review_needed", f"全 {total_episodes} 集已齐，但存在重复版本 ({dup_text})，需清理低质冗余后归档"
+
+    # 4. 已完结、无缺集、无重复：完美就绪，可归档
     return "archive_ready", f"全 {total_episodes} 集齐全，可归档"
 
 
@@ -123,6 +156,11 @@ async def run_inspection(
     mp_client=None,
     tmdb_client=None,
     archive_root: str = "",
+    global_source_root: str = "",
+    progress_callback=None,
+    control_event=None,
+    cancelled_tasks=None,
+    concurrency: int = 3,
 ) -> InspectionResult:
     """执行初检流程 — 扫描 CD2 目录、解析集号、查询 TMDB、生成诊断。
 
@@ -158,25 +196,35 @@ async def run_inspection(
     # 目录结构可能是多级分类：源根/电视剧/国产剧/XXX (2024)/Season 1/
     # 需要递归直到找到含 Season 子目录或视频文件的目录
     show_list: list[dict] = []  # [{"name": ..., "path": ...}]
-    await _discover_shows(cd2_client, source_path, show_list, max_depth=4, log=log)
+    archive_show_cache: dict[str, list[dict]] = {}  # 跨库感知：归档目录内容缓存
+    if progress_callback:
+        await progress_callback(0, 0, "", "正在扫描目录结构...")
+    await _discover_shows(cd2_client, source_path, show_list, max_depth=4, log=log, progress_callback=progress_callback)
 
-    log.info("源目录 %s 下递归发现 %d 个剧集目录", source_path, len(show_list))
+    total_shows = len(show_list)
+    log.info("源目录 %s 下递归发现 %d 个剧集目录", source_path, total_shows)
+    if progress_callback:
+        await progress_callback(0, total_shows, "", f"发现 {total_shows} 个剧集目录，开始逐一分析...")
 
-    for show_item in show_list:
+    # ── 2. 多子任务并发加速分析 ─────────────────────────
+    completed_shows = 0
+    lock = asyncio.Lock()
+    sem = asyncio.Semaphore(max(1, concurrency))
+
+    async def _inspect_single_show(show_item: dict) -> list[SeasonDiagnosis]:
         show_name = show_item["name"]
         show_path = show_item["path"]
+        diagnosed_seasons: list[SeasonDiagnosis] = []
 
-        # ── 2. 扫描 Season 子目录 ────────────────────────
         try:
             all_items = await cd2_client.list_files(show_path)
         except Exception as e:
             result.errors.append(f"扫描 {show_name} 失败: {e}")
             log.error("扫描 %s 失败: %s", show_path, e)
-            continue
+            return []
 
-        # 识别 Season 目录：匹配 "Season X"、"S01"、"第X季" 等
         season_dirs: list[tuple[int, dict]] = []
-        loose_files: list[dict] = []  # 直接在剧集根目录的视频文件
+        loose_files: list[dict] = []
 
         for item in all_items:
             name = item["name"]
@@ -188,132 +236,171 @@ async def run_inspection(
                 if is_video_file(name):
                     loose_files.append(item)
 
-        # 如果没有 Season 子目录但有视频文件 → 视为单季(S01)
         if not season_dirs and loose_files:
             season_dirs = [(1, {"name": show_name, "path": show_path, "isDirectory": True})]
 
         if not season_dirs:
-            log.info("剧集 %s 下未发现 Season 目录或视频文件，跳过", show_name)
-            continue
+            return []
 
-        # ── 通过目录名或 MoviePilot 获取 TMDB 信息 ────────
         tmdb_id_num: int | None = None
-        tmdb_seasons_data: dict[int, dict] = {}  # season_num → {"total": N, "finished": bool}
+        tmdb_seasons_data: dict[int, dict] = {}
 
-        # 优先从目录名提取 tmdbid（如 "XXX (2024) [tmdbid=263311]"）
         tmdb_match = re.search(r"\[tmdbid[=:](\d+)\]", show_name, re.IGNORECASE)
         if tmdb_match:
             tmdb_id_num = int(tmdb_match.group(1))
-            log.info("从目录名提取 tmdb_id=%d: %s", tmdb_id_num, show_name)
 
-        # 通过 MoviePilot 获取季度详情
         if mp_client:
             if tmdb_id_num:
-                # 已有 tmdb_id，直接获取季度信息
-                tmdb_seasons_data = await _fetch_seasons_by_tmdb_id(
-                    mp_client, tmdb_id_num, log
-                )
+                tmdb_seasons_data = await _fetch_seasons_by_tmdb_id(mp_client, tmdb_id_num, log)
             else:
-                # 搜索匹配
-                tmdb_id_num, tmdb_seasons_data = await _fetch_tmdb_via_mp(
-                    mp_client, show_name, log
-                )
+                tmdb_id_num, tmdb_seasons_data = await _fetch_tmdb_via_mp(mp_client, show_name, log)
 
-        # ── 3. 对每个 Season 解析视频文件 ────────────────
         for season_num, season_item in sorted(season_dirs, key=lambda x: x[0]):
             season_path = season_item["path"]
-
-            # 获取该 Season 目录下所有文件
             try:
                 if season_path == show_path:
-                    # 无 Season 子目录，使用 loose_files
                     video_items = loose_files
                 else:
                     season_files = await cd2_client.list_files(season_path)
                     video_items = [f for f in season_files if not f["isDirectory"] and is_video_file(f["name"])]
             except Exception as e:
                 result.errors.append(f"扫描 {show_name}/S{season_num:02d} 失败: {e}")
-                log.error("扫描 %s 失败: %s", season_path, e)
                 continue
 
-            # 解析每个视频文件
             parsed_episodes: list[ParsedEpisode] = []
             for vf in video_items:
-                ep = parse_episode(vf["name"], vf["path"], vf.get("size", 0))
-                parsed_episodes.append(ep)
+                parsed_episodes.append(parse_episode(vf["name"], vf["path"], vf.get("size", 0)))
 
-            # 汇总集号
+            regular_episodes = [ep for ep in parsed_episodes if not ep.is_extra]
+            target_eps_list = regular_episodes if regular_episodes else parsed_episodes
+
             all_ep_nums: list[int] = []
-            for ep in parsed_episodes:
+            for ep in target_eps_list:
                 all_ep_nums.extend(ep.episode_numbers)
 
             recognized = sorted(set(all_ep_nums))
             ep_counter = Counter(all_ep_nums)
             duplicates = sorted([n for n, cnt in ep_counter.items() if cnt > 1])
 
-            # ── 4. 获取该季的 TMDB 信息 ──────────────────
             total_eps: int | None = None
             season_finished = False
-
             if season_num in tmdb_seasons_data:
                 info = tmdb_seasons_data[season_num]
                 total_eps = info.get("total")
                 season_finished = info.get("finished", False)
 
-            # ── 5. 诊断 ─────────────────────────────────
             status, detail = diagnose_season(
                 recognized=recognized,
                 total_episodes=total_eps,
                 season_finished=season_finished,
                 has_duplicates=bool(duplicates),
+                duplicate_episodes=duplicates,
             )
 
-            # 计算缺失集
-            missing: list[int] = []
-            if total_eps is not None:
-                expected = set(range(1, total_eps + 1))
-                missing = sorted(expected - set(recognized))
+            archive_target = ""
+            if archive_root:
+                archive_target = compute_archive_target(show_path, season_path, archive_root, global_source_root)
 
-            # 计算归档目标路径
-            archive_target: str | None = None
-            if archive_root and source_path:
-                # 将 source 路径替换为 archive 路径
-                # 例：/115/Library_incs/nas/XXX → /115/Library_incs/nas.finish/XXX
-                relative = show_path[len(source_path):].lstrip("/")
-                archive_target = f"{archive_root.rstrip('/')}/{relative}"
+            missing: list[int] = []
+            if total_eps and total_eps > 0:
+                missing = [ep for ep in range(1, total_eps + 1) if ep not in recognized]
+
+            # 跨库查重校验
+            if archive_target and status != "airing":
+                try:
+                    target_parent = archive_target.rsplit("/", 1)[0]
+                    if target_parent not in archive_show_cache:
+                        try:
+                            archive_show_cache[target_parent] = await cd2_client.list_files(target_parent)
+                        except Exception:
+                            archive_show_cache[target_parent] = []
+
+                    target_dir_name = archive_target.rsplit("/", 1)[-1]
+                    exists_in_archive = any(
+                        item["name"] == target_dir_name and item["isDirectory"]
+                        for item in archive_show_cache[target_parent]
+                    )
+
+                    if exists_in_archive:
+                        status = "already_archived"
+                        detail = f"归档库对应目录已存在 ({archive_target})，归类为异常剧集（归档库已有）"
+                except Exception as arc_err:
+                    log.warning("跨库感知查重探测失败 %s: %s", archive_target, arc_err)
 
             diag = SeasonDiagnosis(
                 show_name=show_name,
                 show_path=show_path,
+                tmdb_id=tmdb_id_num,
                 season_number=season_num,
                 season_path=season_path,
-                local_files=parsed_episodes,
+                total_episodes=total_eps,
                 local_episode_count=len(parsed_episodes),
                 recognized_episodes=recognized,
-                duplicate_episodes=duplicates,
-                tmdb_id=str(tmdb_id_num) if tmdb_id_num else None,
-                total_episodes=total_eps,
-                season_finished=season_finished,
                 missing_episodes=missing,
+                duplicate_episodes=duplicates,
                 status=status,
                 status_detail=detail,
                 archive_target_path=archive_target,
+                season_finished=season_finished,
             )
-            result.seasons.append(diag)
-            log.info(
-                "  %s S%02d → %s (%d集, 识别%s, 缺%s, 重复%s)",
-                show_name, season_num, status,
-                len(parsed_episodes), recognized, missing, duplicates,
-            )
+            diagnosed_seasons.append(diag)
 
-    result.compute_summary()
+        return diagnosed_seasons
+
+    async def _worker(show_item: dict):
+        nonlocal completed_shows
+        show_name = show_item["name"]
+
+        # 检查停止信号
+        if cancelled_tasks and task_id in cancelled_tasks:
+            return
+
+        # 检查暂停挂起信号
+        if control_event and not control_event.is_set():
+            if progress_callback:
+                try:
+                    await progress_callback(completed_shows, total_shows, show_name, "初检任务已暂停，等待恢复...")
+                except Exception:
+                    pass
+            await control_event.wait()
+
+        if cancelled_tasks and task_id in cancelled_tasks:
+            return
+
+        async with sem:
+            if cancelled_tasks and task_id in cancelled_tasks:
+                return
+
+            seasons = await _inspect_single_show(show_item)
+
+            async with lock:
+                result.seasons.extend(seasons)
+                completed_shows += 1
+                if progress_callback:
+                    try:
+                        pct = int((completed_shows / total_shows) * 100) if total_shows > 0 else 100
+                        await progress_callback(
+                            completed_shows,
+                            total_shows,
+                            show_name,
+                            f"正在并行加速分析 ({completed_shows}/{total_shows}): {show_name}",
+                        )
+                    except Exception:
+                        pass
+
+    if show_list:
+        tasks = [asyncio.create_task(_worker(item)) for item in show_list]
+        await asyncio.gather(*tasks)
+
+        result.compute_summary()
     log.info(
-        "初检完成: %d季 (归档=%d, 复核=%d, 补集=%d, 连载=%d)",
+        "初检完成: %d季 (归档=%d, 复核=%d, 补集=%d, 连载=%d, 已归档=%d)",
         len(result.seasons),
         result.archive_ready_count,
         result.review_needed_count,
         result.download_needed_count,
         result.airing_count,
+        result.already_archived_count,
     )
     return result
 
@@ -334,7 +421,7 @@ _SKIP_DIRS = {"mount-check", ".recycle", "@eaDir", "#recycle", ".trash"}
 
 
 async def _discover_shows(
-    cd2_client, dir_path: str, results: list[dict], max_depth: int = 4, log=None
+    cd2_client, dir_path: str, results: list[dict], max_depth: int = 4, log=None, progress_callback=None
 ) -> None:
     """递归发现剧集目录。
 
@@ -347,9 +434,17 @@ async def _discover_shows(
         results: 累积的剧集目录列表
         max_depth: 最大递归深度
         log: 日志记录器
+        progress_callback: 进度回调
     """
     if max_depth <= 0:
         return
+
+    dir_basename = dir_path.rstrip("/").rsplit("/", 1)[-1] if "/" in dir_path else dir_path
+    if progress_callback:
+        try:
+            await progress_callback(0, 0, dir_basename, f"正在递归探测目录: {dir_basename}")
+        except Exception:
+            pass
 
     try:
         items = await cd2_client.list_files(dir_path)
@@ -382,7 +477,7 @@ async def _discover_shows(
     else:
         # 这是分类目录，继续递归
         for sub in subdirs:
-            await _discover_shows(cd2_client, sub["path"], results, max_depth - 1, log)
+            await _discover_shows(cd2_client, sub["path"], results, max_depth - 1, log, progress_callback)
 
 
 

@@ -29,6 +29,25 @@ log = logging.getLogger("mediaflow.download")
 
 # ── 选种辅助算法 ──────────────────────────────────────────
 
+def parse_active_episodes(ep_str: str, total: int = 0) -> set[int]:
+    """解析 MoviePilot 活跃下载中的集数字符串（如 'E01-E06', 'E12', '第1-5集'）."""
+    ep_str = str(ep_str or "").strip()
+    if not ep_str:
+        return set(range(1, total + 1)) if total > 0 else set()
+    eps: set[int] = set()
+    for m in re.finditer(r"(?:E|EP|第)?(\d+)(?:\s*[-~～至到_\ufffd]\s*(?:E|EP|第)?(\d+))?", ep_str, re.IGNORECASE):
+        start = int(m.group(1))
+        if m.group(2):
+            end = int(m.group(2))
+            if start <= end:
+                eps.update(range(start, end + 1))
+            else:
+                eps.update(range(end, start + 1))
+        else:
+            eps.add(start)
+    return eps
+
+
 def is_season_pack(meta: dict[str, Any], t: dict[str, Any], task_season: int, total: int) -> bool:
     """精准判断是否为整季资源包。"""
     eps = meta.get("episode_list") or []
@@ -190,6 +209,15 @@ async def execute_gap_fill_download(
     errors: list[str] = []
 
     try:
+        # 【tv-workflow-win 工业级机制：预先拉取 MoviePilot 活跃下载队列】
+        active_downloads: list[dict[str, Any]] = []
+        try:
+            active_downloads = await mp.get_active_downloads()
+            if not isinstance(active_downloads, list):
+                active_downloads = []
+        except Exception as q_err:
+            log.warning("获取 MoviePilot 活跃下载队列失败，继续直连检索: %s", q_err)
+
         for rec in records:
             show_name = rec.show_name
             season_num = rec.season_number
@@ -221,6 +249,29 @@ async def execute_gap_fill_download(
             if not missing_eps and rec.status != "download_needed":
                 errors.append(f"{clean_name} S{season_num:02d}: 未记录缺失集号")
                 continue
+
+            # 【tv-workflow-win 工业级机制：实时下载队列对齐】
+            in_progress_eps: set[int] = set()
+            for dl in active_downloads:
+                dl_name = str(dl.get("title") or dl.get("name") or "")
+                # 剧名或 TMDB ID 匹配
+                if clean_name.lower() in dl_name.lower() or (tmdb_id_str and tmdb_id_str in dl_name):
+                    dl_season = dl.get("season")
+                    if dl_season is None:
+                        s_match = re.search(r"S(\d{1,2})", dl_name, re.I)
+                        dl_season = int(s_match.group(1)) if s_match else None
+                    if dl_season is None or dl_season == season_num:
+                        ep_field = str(dl.get("episode") or "")
+                        in_progress_eps.update(parse_active_episodes(ep_field or dl_name, total_eps))
+
+            actually_needed = [ep for ep in missing_eps if ep not in in_progress_eps]
+            if in_progress_eps and not actually_needed:
+                log.info("%s S%02d 所缺集数 %s 已在 MoviePilot 活跃下载队列中，跳过重复提交", clean_name, season_num, missing_eps)
+                rec.status_detail = f"缺集 {missing_eps} 已在下载队列中，无需重复提交"
+                continue
+            elif in_progress_eps:
+                log.info("%s S%02d 部分集数 %s 在下载队列中，仅补齐剩余缺失集: %s", clean_name, season_num, in_progress_eps, actually_needed)
+                missing_eps = actually_needed
 
             tmdb_id_num = int(tmdb_id_str) if (tmdb_id_str and tmdb_id_str.isdigit()) else 0
 
@@ -280,8 +331,27 @@ async def execute_gap_fill_download(
                 title = str(cand_t.get("title") or "")
                 site = str(cand_t.get("site_name") or "")
                 seeds = int(cand_t.get("seeders") or 0)
+                plan_desc = f"整季包覆盖(S{season_num:02d})" if is_sp else f"部分集覆盖(E{','.join(map(str, sorted(covered_eps)))})"
 
-                log.info("向 MoviePilot 提交下载: [%s] %s (做种: %d)", site, title, seeds)
+                # 【核心流程：在发起下载前，清理 MoviePilot 媒体整理记录，避免入库被跳过】
+                cleared_info: dict[str, Any] = {"cleared_count": 0, "records": []}
+                try:
+                    target_eps_for_clean = None if is_sp else set(covered_eps)
+                    clean_res = await mp.clear_transfer_history_for_episodes(
+                        title=clean_name,
+                        season=season_num,
+                        episodes=target_eps_for_clean,
+                    )
+                    cleared_info = clean_res
+                    if clean_res.get("cleared_count", 0) > 0:
+                        log.info(
+                            "[%s S%02d] 下载前已联动 MoviePilot 检查媒体整理：共仅删除 %d 条冲突转移记录（未删除任何实体文件，确保新补缺集正常入库）",
+                            clean_name, season_num, clean_res["cleared_count"]
+                        )
+                except Exception as clean_err:
+                    log.warning("检查/清理 MoviePilot 转移历史记录异常（不阻断下载）: %s", clean_err)
+
+                log.info("向 MoviePilot 提交下载 [%s]: [%s] %s (做种: %d)", plan_desc, site, title, seeds)
                 try:
                     reply = await mp.submit_download(cand_m, cand_t)
                     is_ok = bool(reply.get("success", False)) if isinstance(reply, dict) else True
@@ -295,6 +365,9 @@ async def execute_gap_fill_download(
                         "seeds": seeds,
                         "covered_episodes": covered_eps,
                         "is_season_pack": is_sp,
+                        "plan_desc": plan_desc,
+                        "cleared_transfer_records_count": cleared_info.get("cleared_count", 0),
+                        "cleared_transfer_records": cleared_info.get("records", []),
                         "status": "success" if is_ok else "failed",
                         "message": msg,
                     })
@@ -313,13 +386,17 @@ async def execute_gap_fill_download(
                             "seeds": seeds,
                             "covered": covered_eps,
                             "is_season_pack": is_sp,
+                            "plan_desc": plan_desc,
+                            "cleared_transfer_records_count": cleared_info.get("cleared_count", 0),
+                            "cleared_transfer_records": cleared_info.get("records", []),
                             "reply": reply,
                         }, ensure_ascii=False),
                     )
                     db.add(op_log)
 
                     if is_ok:
-                        rec.status_detail = f"已推送 MP 下载: [{site}] {title[:60]} (做种: {seeds})"
+                        clean_tip = f" (已前置清理 {cleared_info.get('cleared_count', 0)} 条历史整理记录)" if cleared_info.get("cleared_count", 0) > 0 else ""
+                        rec.status_detail = f"已推送 MP 下载: [{site}] {title[:50]} ({plan_desc}{clean_tip})"
 
                 except Exception as de:
                     errors.append(f"提交下载失败 [{title}]: {de}")
@@ -330,7 +407,10 @@ async def execute_gap_fill_download(
         await mp.close()
 
     success_count = sum(1 for s in submitted_results if s["status"] == "success")
+    total_cleared = sum(s.get("cleared_transfer_records_count", 0) for s in submitted_results)
     summary_msg = f"补缺推送完成：共提交 {success_count} 个下载任务"
+    if total_cleared > 0:
+        summary_msg += f"（已自动仅清除 {total_cleared} 条 MP 冲突转移记录，确保自动入库）"
     if errors:
         summary_msg += f"，遇到 {len(errors)} 项提醒: {'; '.join(errors[:2])}"
 
@@ -338,5 +418,6 @@ async def execute_gap_fill_download(
         "ok": success_count > 0,
         "message": summary_msg,
         "submitted": submitted_results,
+        "total_cleared_transfer_records": total_cleared,
         "errors": errors,
     }

@@ -23,6 +23,7 @@ class ParsedEpisode:
     season_number: int | None = None
     episode_numbers: list[int] = field(default_factory=list)
     is_special: bool = False  # SP/OVA/番外
+    is_extra: bool = False    # 衍生花絮/日记/花活儿/彩蛋等
     resolution: str | None = None  # 4K/2160p/1080p/720p
     codec: str | None = None  # HEVC/x265/x264/AVC
     is_hdr: bool = False
@@ -84,9 +85,12 @@ def parse_episode(filename: str, filepath: str = "", file_size: int = 0) -> Pars
     if dot_idx > 0:
         result.file_ext = filename[dot_idx:].lower()
 
-    # 特殊集检测
+    # 特殊集与衍生花絮检测
     if re.search(r"\b(SP\d*|OVA\d*|OAD\d*|番外|特别篇|特典)\b", filename, re.IGNORECASE):
         result.is_special = True
+
+    if re.search(r"(?:^|[\s._\-\(\[])(?:日记|Diary|花活儿|Extra|花絮|彩蛋|纯享|采访|访谈|先行片|预告|Preview|Behind[._\s-]the[._\s-]Scenes|Making[._\s-]of)(?:$|[\s._\-\)\]])", filename, re.IGNORECASE):
+        result.is_extra = True
 
     # 集号提取
     for pattern, ptype in _EPISODE_PATTERNS:
