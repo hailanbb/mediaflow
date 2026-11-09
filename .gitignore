@@ -6,3 +6,8 @@ data/
 *.db
 .vscode/
 .idea/
+
+mf-probe-*
+test-data/
+*.log
+scratch/

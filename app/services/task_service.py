@@ -24,6 +24,7 @@ import asyncio
 TASK_PROGRESS: dict[str, dict] = {}
 TASK_EVENTS: dict[str, asyncio.Event] = {}
 TASK_CANCELLED: set[str] = set()
+TASK_RUNNING_WORKERS: dict[str, asyncio.Task] = {}
 
 
 def get_task_control_event(task_id: str) -> asyncio.Event:
@@ -79,14 +80,16 @@ def get_task_progress(task_id: str) -> dict:
 
 
 async def start_background_inspection(task_id: str) -> None:
-    """后台独立会话执行初检。"""
+    """后台独立会话执行初检（F09: 具备代次互斥与工作协程生命周期追踪）。"""
     from app.database import async_session
-    async with async_session() as db:
-        try:
+    try:
+        async with async_session() as db:
             await execute_inspection(task_id, db)
-        except Exception as e:
-            import logging
-            logging.getLogger("mediaflow.task_service").error("后台初检异常: %s", e)
+    except Exception as e:
+        import logging
+        logging.getLogger("mediaflow.task_service").error("后台初检异常: %s", e)
+    finally:
+        TASK_RUNNING_WORKERS.pop(task_id, None)
 
 
 async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult:
@@ -150,11 +153,13 @@ async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult
         # 3. 调用初检引擎 — 注入真实客户端
         from app.clients.clouddrive2 import CloudDrive2Client
         from app.clients.moviepilot import MoviePilotClient
+        from app.clients.tmdb import TMDBClient
         from app.config import get_settings
 
         settings = get_settings()
         cd2 = CloudDrive2Client()
         mp = MoviePilotClient()
+        tmdb = TMDBClient()
         TASK_CANCELLED.discard(task_id)
         control_event = get_task_control_event(task_id)
         control_event.set()
@@ -165,6 +170,7 @@ async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult
                 source_path=task.source_path,
                 cd2_client=cd2,
                 mp_client=mp,
+                tmdb_client=tmdb,
                 archive_root=settings.archive_root,
                 global_source_root=settings.source_root,
                 progress_callback=_on_progress,
@@ -175,6 +181,7 @@ async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult
         finally:
             await cd2.close()
             await mp.close()
+            await tmdb.close()
 
         # 4. 清除旧记录，写入新结果
         old_records = await db.execute(

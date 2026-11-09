@@ -55,6 +55,18 @@
     ::-webkit-scrollbar-track { background: transparent; }
     .light ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
     .dark ::-webkit-scrollbar-thumb { background: #334155; border-radius: 4px; }
+
+    /* 移动端平滑滚动与隐藏滚动条 (Scroll Snap 胶囊栏) */
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+    
+    /* 移动端触控优化 */
+    @media (max-width: 768px) {
+      .touch-target {
+        min-height: 44px;
+        min-width: 44px;
+      }
+    }
   </style>
 </head>
 <body class="bg-slate-50 text-slate-800 dark:bg-[#0b0f19] dark:text-slate-100 min-h-screen flex flex-col antialiased selection:bg-indigo-500 selection:text-white">
@@ -72,10 +84,10 @@
           <div>
             <div class="flex items-center gap-2">
               <span class="text-base font-bold tracking-tight text-slate-900 dark:text-white">MediaFlow</span>
-              <span class="text-[11px] px-2 py-0.5 rounded-full font-medium bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800/60">v2.0</span>
+              <span id="appVersionBadge" class="text-[11px] px-2 py-0.5 rounded-full font-medium bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800/60">v2.5.5</span>
             </div>
             <!-- 完善后的命名 -->
-            <p class="text-[11px] text-slate-500 dark:text-slate-400">智能媒体库整理与归档工作台</p>
+            <p class="text-[11px] text-slate-500 dark:text-slate-400 hidden sm:block">智能媒体库整理与归档工作台</p>
           </div>
         </div>
 
@@ -103,11 +115,18 @@
         </div>
       </div>
 
-      <!-- 右侧控制：发起初检 + 主题切换 -->
-      <div class="flex items-center space-x-3">
-        <button onclick="openNewTaskModal()" class="flex items-center space-x-2 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-sm shadow-indigo-600/30 transition transform active:scale-95">
+      <!-- 右侧控制：移动端抽屉开关 + 发起初检 + 主题切换 -->
+      <div class="flex items-center space-x-2 sm:space-x-3">
+        <!-- 移动端汉堡包侧边栏呼出按钮 -->
+        <button onclick="toggleSidebarDrawer()" class="md:hidden flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 transition shadow-sm relative active:scale-95" title="切换任务与运维菜单">
+          <i class="fa-solid fa-bars text-sm"></i>
+          <span id="mobileTaskBadge" class="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-indigo-600 border-2 border-white dark:border-slate-900"></span>
+        </button>
+
+        <button onclick="openNewTaskModal()" class="flex items-center space-x-1.5 sm:space-x-2 px-3 sm:px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-sm shadow-indigo-600/30 transition transform active:scale-95">
           <i class="fa-solid fa-plus text-xs"></i>
-          <span>新建初检任务</span>
+          <span class="hidden sm:inline">新建初检任务</span>
+          <span class="inline sm:hidden">新建</span>
         </button>
 
         <button id="themeToggle" onclick="toggleTheme()" class="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 flex items-center justify-center transition shadow-sm" title="切换浅色 / 暗黑主题">
@@ -118,11 +137,27 @@
     </div>
   </header>
 
-  <!-- ================= 主内容布局 (左侧栏 + 右侧主工作区) ================= -->
-  <div class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col md:flex-row gap-6">
+  <!-- 移动端侧边抽屉半透明背景遮罩 -->
+  <div id="sidebarBackdrop" onclick="closeSidebarDrawer()" class="hidden fixed inset-0 z-40 bg-slate-900/60 backdrop-blur-sm md:hidden transition-opacity"></div>
 
-    <!-- ================= 左侧导航侧边栏 (任务列表 + MoviePilot 运维模块) ================= -->
-    <aside class="w-full md:w-80 flex-shrink-0 space-y-6">
+  <!-- ================= 主内容布局 (左侧栏 + 右侧主工作区) ================= -->
+  <div class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 flex flex-col md:flex-row gap-6">
+
+    <!-- ================= 左侧导航侧边栏 (桌面端常驻 / 移动端滑动抽屉) ================= -->
+    <aside id="appSidebar" class="fixed md:static inset-y-0 left-0 z-50 md:z-auto w-[85vw] max-w-xs md:w-80 bg-white dark:bg-slate-900 md:bg-transparent md:dark:bg-transparent shadow-2xl md:shadow-none p-5 md:p-0 transform -translate-x-full md:translate-x-0 transition-transform duration-300 ease-in-out overflow-y-auto flex-shrink-0 space-y-6">
+      
+      <!-- 移动端抽屉专属顶部标题与关闭按钮 -->
+      <div class="flex md:hidden items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
+        <div class="flex items-center space-x-2">
+          <div class="w-7 h-7 rounded-lg bg-indigo-600 flex items-center justify-center text-white text-xs">
+            <i class="fa-solid fa-layer-group"></i>
+          </div>
+          <span class="font-bold text-sm text-slate-900 dark:text-white">任务与运维中心</span>
+        </div>
+        <button onclick="closeSidebarDrawer()" class="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 bg-slate-100 dark:bg-slate-800 transition" title="关闭抽屉">
+          <i class="fa-solid fa-xmark text-sm"></i>
+        </button>
+      </div>
       
       <!-- 1. 初检任务列表模块 (支持大批量任务滚动、搜索、重新初检、删除) -->
       <div class="space-y-3">
@@ -130,7 +165,7 @@
           <h2 class="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
             <i class="fa-solid fa-list-check text-indigo-500"></i>
             初检任务列表
-            <span class="px-1.5 py-0.2 rounded-full bg-slate-200 dark:bg-slate-800 text-[10px] text-slate-700 dark:text-slate-300 font-mono" id="taskCountBadge">6</span>
+            <span class="px-1.5 py-0.2 rounded-full bg-slate-200 dark:bg-slate-800 text-[10px] text-slate-700 dark:text-slate-300 font-mono" id="taskCountBadge">0</span>
           </h2>
           <!-- 批量清理已完成任务 -->
           <button onclick="clearCompletedTasks()" class="text-[11px] text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition" title="清理已完结任务">
@@ -204,14 +239,14 @@
             <div>
               <div class="flex items-center gap-2">
                 <span class="text-xs font-semibold px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">当前任务</span>
-                <h2 class="text-lg font-bold text-slate-900 dark:text-white tracking-tight" id="currentTaskTitle">
-                  奔跑吧！兄弟 (2014) [tmdbid=98031]
+                <h2 class="text-base sm:text-lg font-bold text-slate-900 dark:text-white tracking-tight break-all" id="currentTaskTitle">
+                  <span class="text-slate-400 dark:text-slate-500 font-normal text-sm">正在加载当前任务...</span>
                 </h2>
               </div>
               <div class="flex flex-wrap items-center gap-y-1 gap-x-4 mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                <span class="flex items-center gap-1"><i class="fa-regular fa-folder text-indigo-500"></i> 初检目录: <code class="text-slate-700 dark:text-slate-300" id="currentTaskPath">/115/Library_incs/nas/电视剧/综艺/</code></span>
-                <span>• 绑定: TMDB (98031)</span>
-                <span>• 检查时间: 2026-10-27 15:10</span>
+                <span class="flex items-center gap-1"><i class="fa-regular fa-folder text-indigo-500"></i> 初检目录: <code class="text-slate-700 dark:text-slate-300" id="currentTaskPath">-</code></span>
+                <span id="currentTaskBinding"></span>
+                <span id="currentTaskCheckTime"></span>
               </div>
             </div>
 
@@ -271,52 +306,52 @@
             </div>
           </div>
 
-          <!-- 五大核心结果分类卡片 (点击即时钻取) -->
-          <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mt-5">
-            
-            <div onclick="filterResultCategory('archive')" id="cat-card-archive" class="cursor-pointer rounded-xl p-3.5 border-2 border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30 transition relative group">
-              <div class="flex items-center justify-between text-xs font-medium text-emerald-800 dark:text-emerald-300 mb-1">
-                <span>齐全可归档</span>
-                <i class="fa-solid fa-box-archive text-emerald-600 dark:text-emerald-400"></i>
-              </div>
-              <div class="text-2xl font-bold text-emerald-700 dark:text-emerald-400" id="catCountArchive">1 <span class="text-xs font-normal">季已齐</span></div>
-              <p class="text-[11px] text-emerald-600/80 dark:text-emerald-400/80 mt-1">点击查看可归档清单 ➔</p>
-            </div>
+          <!-- 五大核心结果分类卡片 (移动端横向滑动胶囊 snap-x / PC端5列经典栅格) -->
+          <div class="flex sm:grid sm:grid-cols-5 overflow-x-auto sm:overflow-x-visible pb-2 sm:pb-0 gap-2.5 sm:gap-3 mt-4 sm:mt-5 -mx-1 px-1 sm:mx-0 sm:px-0 no-scrollbar snap-x">
 
-            <div onclick="filterResultCategory('review')" id="cat-card-review" class="cursor-pointer rounded-xl p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-amber-400 transition relative group">
+            <div onclick="filterResultCategory('review')" id="cat-card-review" class="cursor-pointer rounded-xl p-3 sm:p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-amber-400 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
               <div class="flex items-center justify-between text-xs font-medium text-amber-700 dark:text-amber-400 mb-1">
                 <span>待复核清理</span>
-                <i class="fa-solid fa-broom text-amber-500"></i>
+                <i class="fa-solid fa-broom text-amber-500 text-xs"></i>
               </div>
-              <div class="text-2xl font-bold text-amber-600 dark:text-amber-400" id="catCountReview">0 <span class="text-xs font-normal">处需清理</span></div>
-              <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">去重/纠偏处置 ➔</p>
+              <div class="text-xl sm:text-2xl font-bold text-amber-600 dark:text-amber-400" id="catCountReview">0 <span class="text-xs font-normal">处需清理</span></div>
+              <p class="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">去重/纠偏处置 ➔</p>
             </div>
 
-            <div onclick="filterResultCategory('anomaly')" id="cat-card-anomaly" class="cursor-pointer rounded-xl p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-rose-400 transition relative group">
+            <div onclick="filterResultCategory('anomaly')" id="cat-card-anomaly" class="cursor-pointer rounded-xl p-3 sm:p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-rose-400 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
               <div class="flex items-center justify-between text-xs font-medium text-rose-700 dark:text-rose-400 mb-1">
                 <span>异常剧集</span>
-                <i class="fa-solid fa-triangle-exclamation text-rose-500"></i>
+                <i class="fa-solid fa-triangle-exclamation text-rose-500 text-xs"></i>
               </div>
-              <div class="text-2xl font-bold text-rose-600 dark:text-rose-400" id="catCountAnomaly">0 <span class="text-xs font-normal">季异常</span></div>
-              <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">集数失真/归档已有/未知 ➔</p>
+              <div class="text-xl sm:text-2xl font-bold text-rose-600 dark:text-rose-400" id="catCountAnomaly">0 <span class="text-xs font-normal">季异常</span></div>
+              <p class="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">失真/已有/未知 ➔</p>
             </div>
 
-            <div onclick="filterResultCategory('download')" id="cat-card-download" class="cursor-pointer rounded-xl p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-blue-400 transition relative group">
+            <div onclick="filterResultCategory('download')" id="cat-card-download" class="cursor-pointer rounded-xl p-3 sm:p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-blue-400 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
               <div class="flex items-center justify-between text-xs font-medium text-blue-700 dark:text-blue-400 mb-1">
                 <span>真缺集待补</span>
-                <i class="fa-solid fa-cloud-arrow-down text-blue-500"></i>
+                <i class="fa-solid fa-cloud-arrow-down text-blue-500 text-xs"></i>
               </div>
-              <div class="text-2xl font-bold text-blue-600 dark:text-blue-400" id="catCountDownload">0 <span class="text-xs font-normal">季</span></div>
-              <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">补缺/整理修复 ➔</p>
+              <div class="text-xl sm:text-2xl font-bold text-blue-600 dark:text-blue-400" id="catCountDownload">0 <span class="text-xs font-normal">季</span></div>
+              <p class="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">补缺/整理修复 ➔</p>
             </div>
 
-            <div onclick="filterResultCategory('airing')" id="cat-card-airing" class="cursor-pointer rounded-xl p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-indigo-400 transition relative group">
+            <div onclick="filterResultCategory('airing')" id="cat-card-airing" class="cursor-pointer rounded-xl p-3 sm:p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-indigo-400 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
               <div class="flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 <span>连载留源</span>
-                <i class="fa-solid fa-clock text-slate-500"></i>
+                <i class="fa-solid fa-clock text-slate-500 text-xs"></i>
               </div>
-              <div class="text-2xl font-bold text-slate-800 dark:text-slate-200" id="catCountAiring">0 <span class="text-xs font-normal">季</span></div>
-              <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">追更留源清单 ➔</p>
+              <div class="text-xl sm:text-2xl font-bold text-slate-800 dark:text-slate-200" id="catCountAiring">0 <span class="text-xs font-normal">季</span></div>
+              <p class="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">追更留源清单 ➔</p>
+            </div>
+
+            <div onclick="filterResultCategory('archive')" id="cat-card-archive" class="cursor-pointer rounded-xl p-3 sm:p-3.5 border-2 border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
+              <div class="flex items-center justify-between text-xs font-medium text-emerald-800 dark:text-emerald-300 mb-1">
+                <span>齐全可归档</span>
+                <i class="fa-solid fa-box-archive text-emerald-600 dark:text-emerald-400 text-xs"></i>
+              </div>
+              <div class="text-xl sm:text-2xl font-bold text-emerald-700 dark:text-emerald-400" id="catCountArchive">1 <span class="text-xs font-normal">季已齐</span></div>
+              <p class="text-[10px] sm:text-[11px] text-emerald-600/80 dark:text-emerald-400/80 mt-1 truncate">可归档清单 ➔</p>
             </div>
 
           </div>
@@ -463,7 +498,7 @@
 
   <!-- ================= 弹窗 1：点击式目录选择器发起初检任务 (解决第3点) ================= -->
   <div id="newTaskModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full p-6 space-y-5 border border-slate-200 dark:border-slate-800 shadow-2xl transition-all">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full p-4 sm:p-6 space-y-4 sm:space-y-5 border border-slate-200 dark:border-slate-800 shadow-2xl transition-all">
       <div class="flex items-center justify-between">
         <div class="flex items-center space-x-2.5">
           <div class="w-8 h-8 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center font-bold">
@@ -484,7 +519,7 @@
         <!-- 常用快捷目录 (明确区分 nas 源盘 vs nas.finish 归档盘) -->
         <div>
           <label class="block font-semibold text-slate-700 dark:text-slate-300 mb-1.5">常用快捷目录 (已区分源库与归档库):</label>
-          <div class="grid grid-cols-2 gap-2">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <!-- 源盘库 -->
             <button onclick="selectPresetPath('/115/Library_incs/nas/电视剧/国产剧/')" class="p-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 hover:border-indigo-500 text-left transition group">
               <div class="flex items-center gap-1.5 text-indigo-600 dark:text-indigo-400 font-semibold text-[11px]">
@@ -568,7 +603,7 @@
 
   <!-- 弹窗：归档预检确认框 -->
   <div id="archiveModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full p-4 sm:p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
       <div class="flex items-center justify-between">
         <div class="flex items-center space-x-2">
           <i class="fa-solid fa-box-archive text-emerald-600 text-base"></i>
@@ -590,7 +625,7 @@
 
   <!-- 弹窗：复核清理试跑预览详情框 -->
   <div id="cleanPreviewModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-3xl w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl max-h-[85vh] flex flex-col">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-3xl w-full p-4 sm:p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl max-h-[90dvh] sm:max-h-[85vh] flex flex-col">
       <div class="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
         <div class="flex items-center space-x-2">
           <i class="fa-solid fa-file-magnifying-glass text-indigo-500 text-base"></i>
@@ -620,7 +655,7 @@
   
   <!-- 弹窗：初检实时进度悬浮面板 -->
   <div id="inspectProgressModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-sm">
-    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-4 sm:p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
       <div class="flex items-center justify-between">
         <div class="flex items-center space-x-3">
           <div class="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 flex items-center justify-center text-indigo-600 dark:text-indigo-400">
@@ -707,7 +742,7 @@
 
   <!-- 弹窗：删除源端剧集整剧目录确认框 -->
   <div id="deleteSourceShowModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-6 space-y-4 border border-rose-200 dark:border-rose-900 shadow-2xl">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-4 sm:p-6 space-y-4 border border-rose-200 dark:border-rose-900 shadow-2xl">
       <div class="flex items-center justify-between pb-3 border-b border-rose-100 dark:border-rose-900/40">
         <div class="flex items-center space-x-2 text-rose-600 dark:text-rose-400">
           <i class="fa-solid fa-triangle-exclamation text-lg"></i>
@@ -741,7 +776,7 @@
 
   <!-- 弹窗：MoviePilot 智能订阅清理决策面板 -->
   <div id="subCleanModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl max-h-[85vh] flex flex-col">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl max-h-[90dvh] sm:max-h-[85vh] flex flex-col">
       <div class="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
         <div class="flex items-center space-x-2">
           <i class="fa-solid fa-broom text-amber-500 text-base"></i>
@@ -779,7 +814,7 @@
 
   <!-- 弹窗：清理源端冗余确认框 -->
   <div id="cleanRedundantModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full p-4 sm:p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
       <div class="flex items-center justify-between">
         <div class="flex items-center space-x-2">
           <i class="fa-solid fa-trash-can text-purple-600 text-base"></i>
@@ -801,7 +836,7 @@
 
   <!-- 弹窗：复核清理预检确认框 -->
   <div id="reviewModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full p-4 sm:p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
       <div class="flex items-center justify-between">
         <div class="flex items-center space-x-2">
           <i class="fa-solid fa-broom text-amber-600 text-base"></i>
@@ -822,7 +857,7 @@
 
   <!-- 弹窗：补缺/修复确认框 -->
   <div id="downloadModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full p-4 sm:p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
       <div class="flex items-center justify-between">
         <div class="flex items-center space-x-2">
           <i class="fa-solid fa-cloud-arrow-down text-blue-600 text-base"></i>
@@ -842,6 +877,52 @@
       <div class="flex justify-end gap-2 pt-2">
         <button onclick="closeModal('downloadModal')" class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs">取消</button>
         <button onclick="confirmDownloadDone()" class="px-4 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-bold shadow-md shadow-blue-500/20">开始评估并推送</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：批量补缺实时流水线面板 -->
+  <div id="downloadProgressModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-2xl w-full p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col max-h-[90dvh] sm:max-h-[85vh]">
+      <div class="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+        <div class="flex items-center space-x-2.5">
+          <div class="w-8 h-8 rounded-xl bg-blue-100 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400 flex items-center justify-center text-sm shadow-sm transition-colors" id="dlProgressIconWrap">
+            <i class="fa-solid fa-cloud-arrow-down" id="dlProgressIcon"></i>
+          </div>
+          <div>
+            <h3 class="text-sm font-bold text-slate-900 dark:text-white" id="dlProgressTitle">批量推送 MoviePilot 补缺任务</h3>
+            <p class="text-[11px] text-slate-500" id="dlProgressSubtitle">正在准备流水线任务...</p>
+          </div>
+        </div>
+        <div class="text-xs font-mono font-bold text-blue-600 dark:text-blue-400" id="dlProgressPercent">0%</div>
+      </div>
+
+      <!-- 进度条 -->
+      <div class="space-y-1.5">
+        <div class="w-full bg-slate-100 dark:bg-slate-800 rounded-full h-2.5 overflow-hidden">
+          <div id="dlProgressBar" class="bg-gradient-to-r from-blue-500 to-indigo-600 h-2.5 rounded-full transition-all duration-300" style="width: 0%"></div>
+        </div>
+        <div class="flex justify-between text-[11px] text-slate-400">
+          <span id="dlProgressCurrentItem" class="truncate max-w-[400px]">等待开始...</span>
+          <span id="dlProgressStats" class="font-mono">0 / 0</span>
+        </div>
+      </div>
+
+      <!-- 实时日志流 -->
+      <div class="flex-1 min-h-[220px] max-h-[360px] overflow-y-auto p-3.5 rounded-xl bg-slate-950 text-slate-200 font-mono text-[11px] space-y-1.5 border border-slate-800 select-text" id="dlProgressLogContainer">
+      </div>
+
+      <!-- 底部控制 -->
+      <div class="flex justify-between items-center pt-2 border-t border-slate-100 dark:border-slate-800">
+        <span class="text-[11px] text-slate-400" id="dlProgressFooterHint">流水线执行期间请保持页面打开</span>
+        <div class="flex gap-2">
+          <button id="dlCancelBtn" onclick="cancelBatchPipeline()" class="px-3.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold transition">
+            <i class="fa-solid fa-stop text-xs mr-1 text-rose-500"></i> 中止后续任务
+          </button>
+          <button id="dlCloseBtn" onclick="finishBatchPipeline()" disabled class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold shadow-md shadow-indigo-500/20 transition">
+            <i class="fa-solid fa-check text-xs mr-1"></i> 完成并刷新
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -893,6 +974,16 @@
 
     // ── 2. 全局状态 ─────────────────────────────────────────
     let taskList = [];
+        function escapeHtml(str) {
+      if (str === null || str === undefined) return '';
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
     let currentTaskId = null;
     let currentCategory = 'archive';
     let configRoots = { source_root: '/115/Library_incs/nas', archive_root: '/115/Library_incs/nas.finish' };
@@ -901,6 +992,10 @@
     async function checkHealth() {
       try {
         const data = await api('/api/system/health');
+        if (data && data.version) {
+          const badge = document.getElementById('appVersionBadge');
+          if (badge) badge.textContent = `v${data.version}`;
+        }
         const container = document.getElementById('topStatusBar') || document.querySelector('[title*="CloudDrive2"]')?.parentElement?.parentElement;
         if (!container) return;
         const services = data.services || {};
@@ -1003,8 +1098,12 @@
         }));
         renderTaskList();
         if (taskList.length > 0) {
-          const exists = currentTaskId && taskList.some(t => t.id === currentTaskId);
-          selectTask(exists ? currentTaskId : taskList[0].id);
+          let savedId = null;
+          try { savedId = localStorage.getItem('mediaflow_selected_task_id'); } catch(e) {}
+          const targetId = (currentTaskId && taskList.some(t => t.id === currentTaskId)) ? currentTaskId :
+                           (savedId && taskList.some(t => t.id === savedId)) ? savedId :
+                           taskList[0].id;
+          selectTask(targetId);
         } else {
           clearTaskDetailView();
         }
@@ -1110,9 +1209,13 @@
         function clearTaskDetailView() {
       currentTaskId = null;
       const titleEl = document.getElementById('currentTaskTitle');
-      if (titleEl) titleEl.textContent = '暂无选中的初检任务';
+      if (titleEl) titleEl.textContent = '暂无初检任务，请点击上方「新建」';
       const pathEl = document.getElementById('currentTaskPath');
       if (pathEl) pathEl.textContent = '-';
+      const bindingEl = document.getElementById('currentTaskBinding');
+      if (bindingEl) bindingEl.textContent = '';
+      const checkTimeEl = document.getElementById('currentTaskCheckTime');
+      if (checkTimeEl) checkTimeEl.textContent = '';
 
       const catIds = ['catCountArchive', 'catCountReview', 'catCountAnomaly', 'catCountDownload', 'catCountAiring'];
       catIds.forEach(id => {
@@ -1163,6 +1266,7 @@
 
     async function selectTask(taskId) {
       currentTaskId = taskId;
+      try { localStorage.setItem('mediaflow_selected_task_id', taskId); } catch(e) {}
       showTaskDetailView();
       renderTaskList();
 
@@ -1171,6 +1275,15 @@
 
       document.getElementById('currentTaskTitle').textContent = task.title;
       document.getElementById('currentTaskPath').textContent = task.path;
+
+      const bindingEl = document.getElementById('currentTaskBinding');
+      if (bindingEl) {
+        bindingEl.textContent = task.raw && task.raw.media_type ? `• 识别: ${task.raw.media_type}` : '';
+      }
+      const checkTimeEl = document.getElementById('currentTaskCheckTime');
+      if (checkTimeEl) {
+        checkTimeEl.textContent = task.time ? `• 检查时间: ${task.time}` : '';
+      }
 
       document.getElementById('catCountArchive').innerHTML = `${task.counts.archive} <span class="text-xs font-normal">季已齐</span>`;
       document.getElementById('catCountReview').innerHTML = `${task.counts.review} <span class="text-xs font-normal">处需清理</span>`;
@@ -1601,7 +1714,43 @@
     }
 
     // ── 9. 视图切换 ──────────────────────────────────────────
+    
+    // ── 移动端侧边抽屉 (Drawer) 控制 ──────────────────────────────
+    function openSidebarDrawer() {
+      const sidebar = document.getElementById('appSidebar');
+      const backdrop = document.getElementById('sidebarBackdrop');
+      if (sidebar && backdrop) {
+        sidebar.classList.remove('-translate-x-full');
+        backdrop.classList.remove('hidden');
+        document.body.classList.add('overflow-hidden', 'md:overflow-auto');
+      }
+    }
+
+    function closeSidebarDrawer() {
+      const sidebar = document.getElementById('appSidebar');
+      const backdrop = document.getElementById('sidebarBackdrop');
+      if (sidebar && backdrop) {
+        sidebar.classList.add('-translate-x-full');
+        backdrop.classList.add('hidden');
+        document.body.classList.remove('overflow-hidden', 'md:overflow-auto');
+      }
+    }
+
+    function toggleSidebarDrawer() {
+      const sidebar = document.getElementById('appSidebar');
+      if (sidebar && sidebar.classList.contains('-translate-x-full')) {
+        openSidebarDrawer();
+      } else {
+        closeSidebarDrawer();
+      }
+    }
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeSidebarDrawer();
+    });
+
     function showTaskDetailView() {
+      closeSidebarDrawer();
       document.getElementById('taskDetailView').classList.remove('hidden');
       document.getElementById('mpSubscriptionsView').classList.add('hidden');
       document.getElementById('mpTransferRepairView').classList.add('hidden');
@@ -1610,6 +1759,7 @@
     }
 
     function openMoviePilotView(viewName) {
+      closeSidebarDrawer();
       document.getElementById('taskDetailView').classList.add('hidden');
       document.getElementById('mpSubscriptionsView').classList.add('hidden');
       document.getElementById('mpTransferRepairView').classList.add('hidden');
@@ -1788,13 +1938,13 @@
         return `
           <div class="app-card rounded-xl p-4 transition flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-l-4 border-l-${badgeColor}-500">
             <div class="flex items-start space-x-3.5 flex-1 min-w-0">
-              <input type="checkbox" name="itemCheck" value="${item.id}" onchange="updateSelection()" class="mt-1 w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer">
+              <input type="checkbox" name="itemCheck" value="${item.id}" onchange="updateSelection()" class="mt-1 w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer accent-indigo-600">
               <div class="w-10 h-14 rounded bg-slate-100 dark:bg-slate-800 flex-shrink-0 flex items-center justify-center text-slate-400 border border-slate-200 dark:border-slate-700">
                 <i class="fa-solid fa-film text-lg"></i>
               </div>
               <div class="min-w-0 space-y-1">
                 <div class="flex items-center gap-2 flex-wrap">
-                  <span class="text-sm font-bold text-slate-900 dark:text-white">${item.show}</span>
+                  <span class="text-sm font-bold text-slate-900 dark:text-white">${escapeHtml(item.show)}</span>
                   <span class="text-xs px-2 py-0.5 rounded-full bg-${badgeColor}-100 dark:bg-${badgeColor}-950/70 text-${badgeColor}-700 dark:text-${badgeColor}-400 font-semibold border border-${badgeColor}-300 dark:border-${badgeColor}-800">
                     ${item.season} (${item.statusText})
                   </span>
@@ -1802,12 +1952,12 @@
                   ${item.tmdbId ? `<span class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">TMDB: ${item.tmdbId}</span>` : ''}
                 </div>
                 <div class="text-xs text-slate-500 dark:text-slate-400 font-mono flex flex-wrap gap-x-3">
-                  <span>${item.pathA || ''}</span>
-                  ${item.pathB ? `<span>${item.pathB}</span>` : ''}
+                  <span>${escapeHtml(item.pathA || '')}</span>
+                  ${item.pathB ? `<span>${escapeHtml(item.pathB)}</span>` : ''}
                 </div>
                 <div class="text-[11px] text-slate-600 dark:text-slate-400 flex items-center gap-2">
-                  <span class="text-${badgeColor}-600 dark:text-${badgeColor}-400 font-medium">👉 ${item.note}</span>
-                  ${item.dest ? `<span>• ${item.dest}</span>` : ''}
+                  <span class="text-${badgeColor}-600 dark:text-${badgeColor}-400 font-medium">👉 ${escapeHtml(item.note || '')}</span>
+                  ${item.dest ? `<span>• ${escapeHtml(item.dest)}</span>` : ''}
                 </div>
               </div>
             </div>
@@ -1911,7 +2061,7 @@
               <i class="fa-solid fa-circle-info"></i>
               <span>决策结论</span>
             </div>
-            <div class="text-slate-700 dark:text-slate-200">${p.version_note || p.reason}</div>
+            <div class="text-slate-700 dark:text-slate-200">${escapeHtml(p.version_note || p.reason || '')}</div>
           </div>`;
 
         // 保留文件
@@ -1924,7 +2074,7 @@
         if (p.to_keep && p.to_keep.length > 0) {
           html += p.to_keep.map(f => `
             <div class="flex items-center justify-between py-0.5 text-slate-700 dark:text-slate-300">
-              <span class="truncate flex-1" title="${f.name}">${f.name}</span>
+              <span class="truncate flex-1" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
               <span class="text-emerald-600 dark:text-emerald-400 font-semibold flex-shrink-0 ml-2">${f.reason || '最佳画质'}</span>
             </div>
           `).join('');
@@ -1943,8 +2093,8 @@
         if (p.to_delete && p.to_delete.length > 0) {
           html += p.to_delete.map(f => `
             <div class="flex items-center justify-between py-0.5 text-slate-700 dark:text-slate-300">
-              <span class="truncate flex-1 text-red-600 dark:text-red-400" title="${f.name}">${f.name}</span>
-              <span class="text-slate-400 flex-shrink-0 ml-2 font-normal">${f.reason || '淘汰残卷'}</span>
+              <span class="truncate flex-1 text-red-600 dark:text-red-400" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+              <span class="text-slate-400 flex-shrink-0 ml-2 font-normal">${escapeHtml(f.reason || '淘汰残卷')}</span>
             </div>
           `).join('');
         } else {
@@ -1999,19 +2149,42 @@
       closeModal('cleanRedundantModal');
       const ids = currentActionRecordId ? [currentActionRecordId] : [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
       if (ids.length === 0) { alert('未选择任何剧季'); return; }
-      try {
-        const result = await api('/api/archive/clean-source-redundant', {
-          method: 'POST',
-          body: JSON.stringify({ season_record_ids: ids })
-        });
-        alert(result.message || '源端冗余残留已成功清理！');
-        const task = taskList.find(t => t.id === currentTaskId);
-        if (task) task._seasonsLoaded = false;
-        await loadTasks();
-        if (currentTaskId) selectTask(currentTaskId);
-      } catch (e) {
-        alert(`清理源端失败: ${e.message}`);
-      }
+
+      const items = ids.map(id => ({ id, name: findShowDisplayName(id) }));
+
+      await runBatchPipeline({
+        title: `批量清理源端冗余残留 (${items.length} 项)`,
+        subtitle: '目标归档库已完整拥有，正在安全释放源端磁盘空间并刷新网盘...',
+        iconClass: 'fa-trash-can',
+        iconWrapClass: 'bg-purple-100 dark:bg-purple-950/70 text-purple-600 dark:text-purple-400',
+        barGradientClass: 'from-purple-500 to-indigo-600',
+        items,
+        processItem: async (item, i, total, appendLog) => {
+          appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🗑️ 正在清理源端残留: <b>【${item.name}】</b>...</span>`);
+          try {
+            const res = await api('/api/archive/clean-source-redundant', {
+              method: 'POST',
+              body: JSON.stringify({ season_record_ids: [item.id] })
+            });
+            if (res.ok) {
+              appendLog(`<span class="text-purple-400 font-bold">[${getNowTimestamp()}] ✓ 清理完成: 【${item.name}】源端残留目录已安全清除并刷新目录</span>`);
+              return { success: true };
+            } else {
+              appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 清理失败: 【${item.name}】${res.message || '未能清理源端'}</span>`);
+              return { success: false };
+            }
+          } catch (err) {
+            appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 清理失败: 【${item.name}】${err.message}</span>`);
+            return { success: false };
+          }
+        },
+        onFinish: async () => {
+          const task = taskList.find(t => t.id === currentTaskId);
+          if (task) task._seasonsLoaded = false;
+          await loadTasks();
+          if (currentTaskId) selectTask(currentTaskId);
+        }
+      });
     }
 
     function findItemByRecordId(recId) {
@@ -2154,32 +2327,242 @@
     function openModal(id) { document.getElementById(id).classList.remove('hidden'); }
     function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
 
+    // ── 10. 通用批量操作流水线引擎 (Universal Batch Pipeline) ────────
+    let isBatchPipelineCancelled = false;
+    let batchPipelineOnFinish = null;
+
+    function cancelBatchPipeline() {
+      isBatchPipelineCancelled = true;
+      const dlCancelBtn = document.getElementById('dlCancelBtn');
+      if (dlCancelBtn) {
+        dlCancelBtn.disabled = true;
+        dlCancelBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-xs mr-1"></i> 正在安全停机...';
+      }
+    }
+    function cancelBatchDownload() { cancelBatchPipeline(); }
+
+    async function finishBatchPipeline() {
+      closeModal('downloadProgressModal');
+      if (typeof batchPipelineOnFinish === 'function') {
+        const fn = batchPipelineOnFinish;
+        batchPipelineOnFinish = null;
+        await fn();
+      }
+    }
+    function finishBatchDownload() { finishBatchPipeline(); }
+
+    function getNowTimestamp() {
+      return new Date().toLocaleTimeString('zh-CN', { hour12: false });
+    }
+
+    function findShowDisplayName(recId) {
+      if (typeof findItemByRecordId === 'function') {
+        const item = findItemByRecordId(recId);
+        if (item) return `${item.show} ${item.season}`;
+      }
+      return `剧季 #${recId ? String(recId).slice(0, 8) : ''}`;
+    }
+
+    async function runBatchPipeline({
+      title,
+      subtitle,
+      iconClass,
+      iconWrapClass,
+      barGradientClass,
+      items,
+      processItem,
+      onFinish
+    }) {
+      if (!items || items.length === 0) return;
+
+      isBatchPipelineCancelled = false;
+      batchPipelineOnFinish = onFinish;
+
+      openModal('downloadProgressModal');
+
+      const progressBar = document.getElementById('dlProgressBar');
+      const progressPercent = document.getElementById('dlProgressPercent');
+      const progressStats = document.getElementById('dlProgressStats');
+      const currentItemText = document.getElementById('dlProgressCurrentItem');
+      const logContainer = document.getElementById('dlProgressLogContainer');
+      const dlCloseBtn = document.getElementById('dlCloseBtn');
+      const dlCancelBtn = document.getElementById('dlCancelBtn');
+      const dlProgressTitle = document.getElementById('dlProgressTitle');
+      const dlProgressSubtitle = document.getElementById('dlProgressSubtitle');
+      const dlProgressFooterHint = document.getElementById('dlProgressFooterHint');
+      const dlProgressIcon = document.getElementById('dlProgressIcon');
+      const dlProgressIconWrap = document.getElementById('dlProgressIconWrap');
+
+      if (dlProgressTitle) dlProgressTitle.textContent = title;
+      if (dlProgressSubtitle) dlProgressSubtitle.textContent = subtitle || '流水线已启动，正在逐项进行智能处理...';
+      if (dlProgressIcon && iconClass) dlProgressIcon.className = `fa-solid ${iconClass}`;
+      if (dlProgressIconWrap && iconWrapClass) {
+        dlProgressIconWrap.className = `w-8 h-8 rounded-xl flex items-center justify-center text-sm shadow-sm transition-colors ${iconWrapClass}`;
+      }
+      if (progressBar) {
+        progressBar.style.width = '0%';
+        progressBar.className = `h-2.5 rounded-full transition-all duration-300 bg-gradient-to-r ${barGradientClass || 'from-indigo-500 to-purple-600'}`;
+      }
+
+      if (dlCloseBtn) {
+        dlCloseBtn.disabled = true;
+        dlCloseBtn.className = "px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold shadow-md shadow-indigo-500/20 transition";
+        dlCloseBtn.innerHTML = '<i class="fa-solid fa-check text-xs mr-1"></i> 完成并刷新';
+      }
+      if (dlCancelBtn) {
+        dlCancelBtn.disabled = false;
+        dlCancelBtn.innerHTML = '<i class="fa-solid fa-stop text-xs mr-1 text-rose-500"></i> 中止后续任务';
+      }
+
+      if (logContainer) logContainer.innerHTML = '';
+      if (progressPercent) progressPercent.textContent = '0%';
+      if (progressStats) progressStats.textContent = `0 / ${items.length}`;
+      if (dlProgressFooterHint) dlProgressFooterHint.textContent = '流水线执行中，请保持页面打开（可最小化浏览器）...';
+
+      function appendLog(htmlContent) {
+        if (!logContainer) return;
+        const div = document.createElement('div');
+        div.innerHTML = htmlContent;
+        logContainer.appendChild(div);
+        logContainer.scrollTop = logContainer.scrollHeight;
+      }
+
+      appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🚀 批量流水线启动，共选定 <b>${items.length}</b> 个任务项，开始逐项执行...</span>`);
+
+      let successCount = 0;
+      let failCount = 0;
+      let skippedCount = 0;
+
+      for (let i = 0; i < items.length; i++) {
+        if (isBatchPipelineCancelled) {
+          appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] 🛑 用户已手动中止后续任务，已处理 ${i}/${items.length} 项。</span>`);
+          break;
+        }
+
+        const item = items[i];
+        const itemDisplayName = item.name || `项目 #${i + 1}`;
+
+        const pct = Math.round(((i + 1) / items.length) * 100);
+        if (progressBar) progressBar.style.width = `${pct}%`;
+        if (progressPercent) progressPercent.textContent = `${pct}%`;
+        if (progressStats) progressStats.textContent = `${i + 1} / ${items.length}`;
+        if (currentItemText) currentItemText.textContent = `[${i + 1}/${items.length}] 正在处理: ${itemDisplayName}`;
+
+        try {
+          const res = await processItem(item, i, items.length, appendLog);
+          if (res && res.success) {
+            successCount++;
+          } else if (res && res.skipped) {
+            skippedCount++;
+          } else {
+            failCount++;
+          }
+        } catch (err) {
+          failCount++;
+          appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] 💥 执行异常: 【${itemDisplayName}】${err.message || err}</span>`);
+        }
+
+        await new Promise(r => setTimeout(r, 100));
+      }
+
+      const cancelText = isBatchPipelineCancelled ? ' (已提前中止)' : '';
+      appendLog(`<div class="pt-2 border-t border-slate-800 text-xs font-bold text-slate-300">` +
+        `[${getNowTimestamp()}] 🏁 流水线执行结束${cancelText}: 成功 <span class="text-emerald-400">${successCount}</span> 项 | ` +
+        `暂缓/跳过 <span class="text-amber-400">${skippedCount}</span> 项 | ` +
+        `失败 <span class="text-rose-400">${failCount}</span> 项 / 共 ${items.length} 项</div>`);
+
+      if (dlProgressSubtitle) dlProgressSubtitle.textContent = `流水线执行已完结: 成功 ${successCount} 项, 失败 ${failCount} 项`;
+      if (currentItemText) currentItemText.textContent = `全部完成 (${successCount}/${items.length})`;
+      if (dlProgressFooterHint) dlProgressFooterHint.textContent = '执行完毕，点击右侧按钮应用变更并刷新';
+      if (dlCancelBtn) dlCancelBtn.disabled = true;
+      if (dlCloseBtn) {
+        dlCloseBtn.disabled = false;
+        dlCloseBtn.classList.remove('opacity-40', 'cursor-not-allowed');
+      }
+    }
+
     async function confirmArchiveDone() {
       closeModal('archiveModal');
       const ids = currentActionRecordId ? [currentActionRecordId] : [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
       if (ids.length === 0) { alert('未选择任何剧季'); return; }
-      try {
-        const result = await api('/api/archive/execute', { method: 'POST', body: JSON.stringify({ season_record_ids: ids }) });
-        alert(result.message || '归档执行成功！');
-        const task = taskList.find(t => t.id === currentTaskId);
-        if (task) task._seasonsLoaded = false;
-        await loadTasks();
-        if (currentTaskId) selectTask(currentTaskId);
-      } catch (e) { alert(`归档失败: ${e.message}`); }
+
+      const items = ids.map(id => ({ id, name: findShowDisplayName(id) }));
+
+      await runBatchPipeline({
+        title: `批量一键归档所选剧季 (${items.length} 项)`,
+        subtitle: '正在按季将媒体文件移入目标归档库并清理源端空壳...',
+        iconClass: 'fa-box-archive',
+        iconWrapClass: 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-600 dark:text-emerald-400',
+        barGradientClass: 'from-emerald-500 to-teal-600',
+        items,
+        processItem: async (item, i, total, appendLog) => {
+          appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 📦 正在归档: <b>【${item.name}】</b>...</span>`);
+          try {
+            const res = await api('/api/archive/execute', {
+              method: 'POST',
+              body: JSON.stringify({ season_record_ids: [item.id] })
+            });
+            if (res.ok) {
+              appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 归档成功: 【${item.name}】${res.message || '已搬移至归档库并同步削刮资产'}</span>`);
+              return { success: true };
+            } else {
+              appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 归档受阻: 【${item.name}】${res.message || '未满足归档条件'}</span>`);
+              return { success: false };
+            }
+          } catch (err) {
+            appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 归档失败: 【${item.name}】${err.message}</span>`);
+            return { success: false };
+          }
+        },
+        onFinish: async () => {
+          const task = taskList.find(t => t.id === currentTaskId);
+          if (task) task._seasonsLoaded = false;
+          await loadTasks();
+          if (currentTaskId) selectTask(currentTaskId);
+        }
+      });
     }
 
     async function confirmReviewDone() {
       closeModal('reviewModal');
       const ids = currentActionRecordId ? [currentActionRecordId] : [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
       if (ids.length === 0) { alert('未选择任何剧季'); return; }
-      try {
-        const result = await api('/api/archive/clean', { method: 'POST', body: JSON.stringify({ season_record_ids: ids }) });
-        alert(result.message || '清理成功！');
-        const task = taskList.find(t => t.id === currentTaskId);
-        if (task) task._seasonsLoaded = false;
-        await loadTasks();
-        if (currentTaskId) selectTask(currentTaskId);
-      } catch (e) { alert(`清理失败: ${e.message}`); }
+
+      const items = ids.map(id => ({ id, name: findShowDisplayName(id) }));
+
+      await runBatchPipeline({
+        title: `批量一键清理冗余视频 (${items.length} 项)`,
+        subtitle: '正在按版本规则淘汰冗余文件，外挂字幕与海报100%保留...',
+        iconClass: 'fa-broom',
+        iconWrapClass: 'bg-amber-100 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400',
+        barGradientClass: 'from-amber-500 to-orange-600',
+        items,
+        processItem: async (item, i, total, appendLog) => {
+          appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🧹 正在清理冗余: <b>【${item.name}】</b>...</span>`);
+          try {
+            const res = await api('/api/archive/clean', {
+              method: 'POST',
+              body: JSON.stringify({ season_record_ids: [item.id] })
+            });
+            if (res.ok) {
+              appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 清理成功: 【${item.name}】${res.message || '冗余版本已淘汰，外挂字幕与海报已保护'}</span>`);
+              return { success: true };
+            } else {
+              appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 暂缓清理: 【${item.name}】${res.message || '未满足清理安全条件'}</span>`);
+              return { success: false };
+            }
+          } catch (err) {
+            appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 清理失败: 【${item.name}】${err.message}</span>`);
+            return { success: false };
+          }
+        },
+        onFinish: async () => {
+          const task = taskList.find(t => t.id === currentTaskId);
+          if (task) task._seasonsLoaded = false;
+          await loadTasks();
+          if (currentTaskId) selectTask(currentTaskId);
+        }
+      });
     }
 
     async function confirmDownloadDone() {
@@ -2187,35 +2570,69 @@
       const ids = currentActionRecordId ? [currentActionRecordId] : [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
       if (ids.length === 0) { alert('未选择任何需要补缺的剧集'); return; }
 
-      try {
-        const result = await api('/api/moviepilot/download-gap-fill', {
-          method: 'POST',
-          body: JSON.stringify({ season_record_ids: ids })
-        });
+      const items = ids.map(id => ({ id, name: findShowDisplayName(id) }));
 
-        if (result.ok) {
-          let detailMsg = result.message;
-          if (result.submitted && result.submitted.length > 0) {
-            const listStr = result.submitted.map(s => {
-              const cleanPart = s.cleared_transfer_records_count > 0 ? ` [已清理 ${s.cleared_transfer_records_count} 条旧整理记录]` : '';
-              return `• [${s.site}] ${s.title} (${s.plan_desc || '补缺'}, 做种: ${s.seeds})${cleanPart}`;
-            }).join('\n');
-            detailMsg += `\n\n已成功提交至 MoviePilot 下载队列：\n${listStr}`;
+      await runBatchPipeline({
+        title: `批量推送 MoviePilot 补缺任务 (${items.length} 项)`,
+        subtitle: '流水线已启动，正在逐项进行智能选种与解绑推送...',
+        iconClass: 'fa-cloud-arrow-down',
+        iconWrapClass: 'bg-blue-100 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400',
+        barGradientClass: 'from-blue-500 to-indigo-600',
+        items,
+        processItem: async (item, i, total, appendLog) => {
+          appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🔍 正在检索 MP 补缺做种: <b>【${item.name}】</b>...</span>`);
+          try {
+            const res = await api('/api/moviepilot/download-gap-fill', {
+              method: 'POST',
+              body: JSON.stringify({ season_record_ids: [item.id], record_ids: [item.id] })
+            });
+
+            if (res.ok === false || res.success === false) {
+              appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 推送失败: 【${escapeHtml(item.name)}】${escapeHtml(res.message || '未找到合适资源')}</span>`);
+              return { success: false, reason: res.message };
+            }
+
+            const details = res.details || res.submitted || [];
+            if (details && details.length > 0) {
+              const successes = details.filter(d => d.success || d.status === 'success');
+              const failures = details.filter(d => !d.success && d.status !== 'success');
+
+              if (successes.length > 0) {
+                let extra = '';
+                const maxSeeds = Math.max(...successes.map(d => Number(d.seeders || d.seeds || 0)));
+                if (maxSeeds > 0) extra += ` (做种: ${maxSeeds})`;
+                const cleanedTotal = successes.reduce((acc, d) => acc + (d.cleaned_transfers_count || d.cleared_transfer_records_count || 0), 0);
+                if (cleanedTotal > 0) extra += ` | 自动解绑清理 ${cleanedTotal} 条旧整理记录`;
+
+                if (failures.length > 0) {
+                  appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ⚠️ 部分推送成功: 【${escapeHtml(item.name)}】成功 ${successes.length} 项，失败 ${failures.length} 项${extra}</span>`);
+                } else {
+                  appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 推送成功: 【${escapeHtml(item.name)}】共提交 ${successes.length} 个下载任务${extra}</span>`);
+                }
+                return { success: true };
+              } else {
+                const failReason = (failures[0] && (failures[0].reason || failures[0].message)) || res.message || '未找到合适种子';
+                appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 推送失败: 【${escapeHtml(item.name)}】(${escapeHtml(failReason)})</span>`);
+                return { success: false, reason: failReason };
+              }
+            } else {
+              appendLog(`<span class="text-slate-300">[${getNowTimestamp()}] ℹ️ 【${escapeHtml(item.name)}】${escapeHtml(res.message || '处理完成')}</span>`);
+              return { success: res.ok === true };
+            }
+          } catch (err) {
+            appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 推送异常: 【${item.name}】${err.message}</span>`);
+            return { success: false };
           }
-          alert(detailMsg);
-        } else {
-          alert(`推送提醒: ${result.message || '未能成功提交下载'}`);
+        },
+        onFinish: async () => {
+          const task = taskList.find(t => t.id === currentTaskId);
+          if (task) task._seasonsLoaded = false;
+          await loadTasks();
+          if (currentTaskId) selectTask(currentTaskId);
         }
-
-        const task = taskList.find(t => t.id === currentTaskId);
-        if (task) task._seasonsLoaded = false;
-        await loadTasks();
-        if (currentTaskId) selectTask(currentTaskId);
-      } catch (e) {
-        alert(`推送补缺失败: ${e.message}`);
-      }
+      });
     }
-
+    
     // ── 11. 目录浏览器（真实 CD2 API）────────────────────────
     let currentBrowsePath = '';
     let selectedTargetPath = '';
@@ -2252,32 +2669,32 @@
         const folders = data.folders || [];
 
         if (data.error) {
-          folderList.innerHTML = `<div class="p-4 text-center text-xs text-red-500"><i class="fa-solid fa-exclamation-circle mr-1"></i>${data.error}</div>`;
+          folderList.innerHTML = `<div class="p-4 text-center text-xs text-red-500"><i class="fa-solid fa-exclamation-circle mr-1"></i>${escapeHtml(data.error)}</div>`;
           return;
         }
 
         folderList.innerHTML = `
           <div class="px-2 py-1.5 mb-1 bg-slate-50 dark:bg-slate-900 text-slate-500 text-[11px] flex justify-between items-center rounded">
             <span>点击文件夹进入下级，或点击右侧按钮直接选定为初检目标</span>
-            <button onclick="pickCurrentFolder('${currentBrowsePath}')" class="px-2 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-semibold hover:bg-indigo-700">
+            <button data-path="${encodeURIComponent(currentBrowsePath)}" onclick="pickCurrentFolder(decodeURIComponent(this.dataset.path))" class="px-2 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-semibold hover:bg-indigo-700">
               选定当前整级目录
             </button>
           </div>
           ${folders.length === 0 ? '<div class="p-3 text-center text-xs text-slate-400">此目录下无子文件夹</div>' :
             folders.map(f => `
               <div class="flex items-center justify-between p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer transition group">
-                <div class="flex items-center space-x-2 flex-1 min-w-0" onclick="drillDownFolder('${f.path}')">
+                <div class="flex items-center space-x-2 flex-1 min-w-0" data-path="${encodeURIComponent(f.path)}" onclick="drillDownFolder(decodeURIComponent(this.dataset.path))">
                   <i class="fa-solid fa-folder text-amber-500 text-sm"></i>
-                  <span class="text-xs text-slate-700 dark:text-slate-200 font-medium truncate">${f.name}</span>
+                  <span class="text-xs text-slate-700 dark:text-slate-200 font-medium truncate">${escapeHtml(f.name)}</span>
                 </div>
-                <button onclick="pickCurrentFolder('${f.path}')" class="px-2.5 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-indigo-500 hover:text-white text-[11px] text-slate-600 dark:text-slate-300 font-medium transition">
+                <button data-path="${encodeURIComponent(f.path)}" onclick="pickCurrentFolder(decodeURIComponent(this.dataset.path))" class="px-2.5 py-1 rounded bg-slate-100 dark:bg-slate-800 hover:bg-indigo-500 hover:text-white text-[11px] text-slate-600 dark:text-slate-300 font-medium transition">
                   选定此项
                 </button>
               </div>
             `).join('')}
         `;
       } catch (e) {
-        folderList.innerHTML = `<div class="p-4 text-center text-xs text-red-500"><i class="fa-solid fa-exclamation-circle mr-1"></i>加载失败: ${e.message}</div>`;
+        folderList.innerHTML = `<div class="p-4 text-center text-xs text-red-500"><i class="fa-solid fa-exclamation-circle mr-1"></i>加载失败: ${escapeHtml(e.message)}</div>`;
       }
     }
 
@@ -2571,7 +2988,7 @@
 
             <div class="flex flex-col items-end space-y-2 flex-shrink-0">
               ${confBadge}
-              <button onclick="triggerDeleteSingleSub(${s.id}, '${s.name.replace(/'/g, "\\'")}')" class="text-slate-400 hover:text-red-500 text-xs p-1 transition" title="立即退订此条目">
+              <button onclick="triggerDeleteSingleSub(${s.id})" class="text-slate-400 hover:text-red-500 text-xs p-1 transition" title="立即退订此条目">
                 <i class="fa-solid fa-trash-can"></i>
               </button>
             </div>
@@ -2580,7 +2997,9 @@
       }).join('');
     }
 
-    async function triggerDeleteSingleSub(subId, name) {
+    async function triggerDeleteSingleSub(subId) {
+      const sub = allSubscriptions.find(s => s.id === subId);
+      const name = sub ? sub.name : `订阅 #${subId}`;
       if (!confirm(`确定在 MoviePilot 中退订【${name}】吗？\n此操作仅取消追更，本地已下载的影视文件不会被删除。`)) return;
       try {
         await api(`/api/moviepilot/subscriptions/${subId}`, { method: 'DELETE' });
@@ -2786,18 +3205,44 @@
         return;
       }
 
-      const subIds = toClean.map(s => s.id);
-      try {
-        const res = await api('/api/moviepilot/subscriptions/batch-delete', {
-          method: 'POST',
-          body: JSON.stringify({ sub_ids: subIds })
-        });
-        alert(res.message || `成功退订 ${subIds.length} 项订阅！`);
-        closeModal('subCleanModal');
-        await loadSubscriptions();
-      } catch (e) {
-        alert(`批量退订失败: ${e.message}`);
-      }
+      closeModal('subCleanModal');
+
+      const items = toClean.map(s => ({
+        id: s.id,
+        name: `${s.title || '影视'}${s.season ? ` S${s.season}` : ''}`,
+        reason: s.clean_reason || '已完结/无更新'
+      }));
+
+      await runBatchPipeline({
+        title: `批量退订 MoviePilot 订阅 (${items.length} 项)`,
+        subtitle: `正在按【${currentPreviewData.mode_name}】模式逐项退订并同步 MP...`,
+        iconClass: 'fa-tags',
+        iconWrapClass: 'bg-amber-100 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400',
+        barGradientClass: 'from-amber-500 to-rose-600',
+        items,
+        processItem: async (item, i, total, appendLog) => {
+          appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🏷️ 正在退订: <b>【${item.name}】</b> (原因: ${item.reason})...</span>`);
+          try {
+            const res = await api('/api/moviepilot/subscriptions/batch-delete', {
+              method: 'POST',
+              body: JSON.stringify({ sub_ids: [item.id], titles: [item.name] })
+            });
+            if (res.ok) {
+              appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 退订成功: 【${item.name}】</span>`);
+              return { success: true };
+            } else {
+              appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 退订失败: 【${item.name}】${res.message || '接口调用异常'}</span>`);
+              return { success: false };
+            }
+          } catch (err) {
+            appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 退订异常: 【${item.name}】${err.message}</span>`);
+            return { success: false };
+          }
+        },
+        onFinish: async () => {
+          await loadSubscriptions();
+        }
+      });
     }
 
     async function loadTransferQueue() {
@@ -2992,21 +3437,20 @@
     }
     // ── 13. 页面初始化 ───────────────────────────────────────
     (async function init() {
-      // 加载配置根路径
+      // 并发加速首屏初始握手：优先并发加载任务列表、健康检查与配置，消灭首屏等待闪烁
       try {
-        configRoots = await api('/api/system/config/roots');
-      } catch (e) { console.warn('加载配置失败:', e); }
+        await Promise.allSettled([
+          loadTasks(),
+          checkHealth(),
+          api('/api/system/config/roots').then(r => { configRoots = r; }).catch(e => console.warn('加载配置根路径失败:', e))
+        ]);
+      } catch (e) {
+        console.error('初始化握手失败:', e);
+      }
 
-      // 健康检查
-      await checkHealth();
-
-      // 加载任务列表
-      await loadTasks();
-
-      // 如果没有任务，选中第一个
+      // 如果没有任务，重置视图为等待状态
       if (taskList.length === 0) {
-        document.getElementById('currentTaskTitle').textContent = '暂无任务';
-        document.getElementById('currentTaskPath').textContent = '点击「新建初检任务」开始';
+        clearTaskDetailView();
       }
     })();
   </script>
