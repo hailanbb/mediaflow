@@ -84,7 +84,7 @@
           <div>
             <div class="flex items-center gap-2">
               <span class="text-base font-bold tracking-tight text-slate-900 dark:text-white">MediaFlow</span>
-              <span id="appVersionBadge" class="text-[11px] px-2 py-0.5 rounded-full font-medium bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800/60">v2.5.13</span>
+              <span id="appVersionBadge" class="text-[11px] px-2 py-0.5 rounded-full font-medium bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800/60">v2.5.15</span>
             </div>
             <!-- 完善后的命名 -->
             <p class="text-[11px] text-slate-500 dark:text-slate-400 hidden sm:block">智能媒体库整理与归档工作台</p>
@@ -2169,12 +2169,13 @@
         iconWrapClass: 'bg-purple-100 dark:bg-purple-950/70 text-purple-600 dark:text-purple-400',
         barGradientClass: 'from-purple-500 to-indigo-600',
         items,
-        processItem: async (item, i, total, appendLog) => {
+        processItem: async (item, i, total, appendLog, abortSignal) => {
           appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🗑️ 正在清理源端残留: <b>【${item.name}】</b>...</span>`);
           try {
             const res = await api('/api/archive/clean-source-redundant', {
               method: 'POST',
-              body: JSON.stringify({ season_record_ids: [item.id] })
+              body: JSON.stringify({ season_record_ids: [item.id] }),
+              signal: abortSignal
             });
             if (res.ok) {
               appendLog(`<span class="text-purple-400 font-bold">[${getNowTimestamp()}] ✓ 清理完成: 【${item.name}】源端残留目录已安全清除并刷新目录</span>`);
@@ -2358,24 +2359,39 @@
     function closeModal(id) { document.getElementById(id).classList.add('hidden'); }
 
     // ── 10. 通用批量操作流水线引擎 (Universal Batch Pipeline) ────────
-    let isBatchPipelineCancelled = false;
-    let batchPipelineOnFinish = null;
+    let activeBatchSession = null;
 
     function cancelBatchPipeline() {
-      isBatchPipelineCancelled = true;
+      if (!activeBatchSession) return;
+      activeBatchSession.isCancelled = true;
+      try {
+        activeBatchSession.abortController.abort();
+      } catch (e) {
+        console.warn('AbortController abort error:', e);
+      }
       const dlCancelBtn = document.getElementById('dlCancelBtn');
+      const dlCloseBtn = document.getElementById('dlCloseBtn');
+      const dlProgressSubtitle = document.getElementById('dlProgressSubtitle');
+
       if (dlCancelBtn) {
         dlCancelBtn.disabled = true;
-        dlCancelBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-xs mr-1"></i> 正在安全停机...';
+        dlCancelBtn.innerHTML = '<i class="fa-solid fa-ban text-xs mr-1 text-slate-400"></i> 已停止派发';
+      }
+      if (dlProgressSubtitle) {
+        dlProgressSubtitle.textContent = '已停止派发新项，正在确认在途操作回执...（可直接关闭窗口）';
+      }
+      if (dlCloseBtn) {
+        dlCloseBtn.disabled = false;
+        dlCloseBtn.classList.remove('opacity-40', 'cursor-not-allowed');
       }
     }
     function cancelBatchDownload() { cancelBatchPipeline(); }
 
     async function finishBatchPipeline() {
       closeModal('downloadProgressModal');
-      if (typeof batchPipelineOnFinish === 'function') {
-        const fn = batchPipelineOnFinish;
-        batchPipelineOnFinish = null;
+      if (activeBatchSession && typeof activeBatchSession.onFinish === 'function') {
+        const fn = activeBatchSession.onFinish;
+        activeBatchSession.onFinish = null;
         await fn();
       }
     }
@@ -2401,12 +2417,23 @@
       barGradientClass,
       items,
       processItem,
-      onFinish
+      onFinish,
+      concurrency = 1
     }) {
       if (!items || items.length === 0) return;
 
-      isBatchPipelineCancelled = false;
-      batchPipelineOnFinish = onFinish;
+      // 为本次运行分配独立批次上下文与控制器，彻底隔离各批次状态
+      const currentBatchId = 'batch_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+      const abortController = new AbortController();
+      const session = {
+        id: currentBatchId,
+        abortController,
+        isCancelled: false,
+        onFinish,
+        items,
+        total: items.length
+      };
+      activeBatchSession = session;
 
       openModal('downloadProgressModal');
 
@@ -2447,64 +2474,144 @@
       if (logContainer) logContainer.innerHTML = '';
       if (progressPercent) progressPercent.textContent = '0%';
       if (progressStats) progressStats.textContent = `0 / ${items.length}`;
-      if (dlProgressFooterHint) dlProgressFooterHint.textContent = '流水线执行中，请保持页面打开（可最小化浏览器）...';
+      if (dlProgressFooterHint) dlProgressFooterHint.textContent = '流水线执行中，请保持页面打开（可随时关闭窗口后台收尾）...';
+
+      function isCurrentBatch() {
+        return activeBatchSession && activeBatchSession.id === session.id;
+      }
 
       function appendLog(htmlContent) {
-        if (!logContainer) return;
+        if (!isCurrentBatch() || !logContainer) return;
         const div = document.createElement('div');
         div.innerHTML = htmlContent;
         logContainer.appendChild(div);
         logContainer.scrollTop = logContainer.scrollHeight;
       }
 
-      appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🚀 批量流水线启动，共选定 <b>${items.length}</b> 个任务项，开始逐项执行...</span>`);
+      const poolLimit = Math.max(1, Math.min(concurrency || 1, items.length));
+      appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🚀 批量流水线启动，共选定 <b>${items.length}</b> 个任务季（工作槽: ${poolLimit}），开始执行...</span>`);
 
-      let successCount = 0;
-      let failCount = 0;
-      let skippedCount = 0;
+      let successCount = 0;       // 成功季数
+      let skippedCount = 0;       // 暂缓/跳过季数
+      let cancelledCount = 0;     // 已取消季数
+      let failCount = 0;          // 失败季数
+      let submittedTorrents = 0;  // 提交种子任务总数
+      let completedCount = 0;     // 已结算项数
+      let cursor = 0;
+      const activeTitles = new Set();
 
-      for (let i = 0; i < items.length; i++) {
-        if (isBatchPipelineCancelled) {
-          appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] 🛑 用户已手动中止后续任务，已处理 ${i}/${items.length} 项。</span>`);
-          break;
-        }
-
-        const item = items[i];
-        const itemDisplayName = item.name || `项目 #${i + 1}`;
-
-        const pct = Math.round(((i + 1) / items.length) * 100);
+      function updateUIProgress() {
+        if (!isCurrentBatch()) return;
+        const pct = Math.round((completedCount / items.length) * 100);
         if (progressBar) progressBar.style.width = `${pct}%`;
         if (progressPercent) progressPercent.textContent = `${pct}%`;
-        if (progressStats) progressStats.textContent = `${i + 1} / ${items.length}`;
-        if (currentItemText) currentItemText.textContent = `[${i + 1}/${items.length}] 正在处理: ${itemDisplayName}`;
-
-        try {
-          const res = await processItem(item, i, items.length, appendLog);
-          if (res && res.success) {
-            successCount++;
-          } else if (res && res.skipped) {
-            skippedCount++;
+        if (progressStats) progressStats.textContent = `${completedCount} / ${items.length}`;
+        if (currentItemText) {
+          if (activeTitles.size > 0) {
+            currentItemText.textContent = `[${completedCount}/${items.length}] 正在处理: ${Array.from(activeTitles).slice(0, 2).join(' | ')}`;
           } else {
-            failCount++;
+            currentItemText.textContent = `[${completedCount}/${items.length}] 任务调度中...`;
           }
-        } catch (err) {
-          failCount++;
-          appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] 💥 执行异常: 【${itemDisplayName}】${err.message || err}</span>`);
         }
-
-        await new Promise(r => setTimeout(r, 100));
       }
 
-      const cancelText = isBatchPipelineCancelled ? ' (已提前中止)' : '';
-      appendLog(`<div class="pt-2 border-t border-slate-800 text-xs font-bold text-slate-300">` +
-        `[${getNowTimestamp()}] 🏁 流水线执行结束${cancelText}: 成功 <span class="text-emerald-400">${successCount}</span> 项 | ` +
-        `暂缓/跳过 <span class="text-amber-400">${skippedCount}</span> 项 | ` +
-        `失败 <span class="text-rose-400">${failCount}</span> 项 / 共 ${items.length} 项</div>`);
+      async function worker() {
+        while (cursor < items.length) {
+          if (session.isCancelled) {
+            break;
+          }
+          const i = cursor++;
+          const item = items[i];
+          const itemDisplayName = item.name || `项目 #${i + 1}`;
+          activeTitles.add(itemDisplayName);
+          updateUIProgress();
 
-      if (dlProgressSubtitle) dlProgressSubtitle.textContent = `流水线执行已完结: 成功 ${successCount} 项, 失败 ${failCount} 项`;
-      if (currentItemText) currentItemText.textContent = `全部完成 (${successCount}/${items.length})`;
-      if (dlProgressFooterHint) dlProgressFooterHint.textContent = '执行完毕，点击右侧按钮应用变更并刷新';
-      if (dlCancelBtn) dlCancelBtn.disabled = true;
+          try {
+            const res = await processItem(item, i, items.length, appendLog, session.abortController.signal);
+            if (!isCurrentBatch()) return;
+
+            if (res && res.success) {
+              successCount++;
+              if (res.submitted_count) {
+                submittedTorrents += res.submitted_count;
+              } else if (res.submitted && Array.isArray(res.submitted)) {
+                submittedTorrents += res.submitted.length;
+              } else {
+                submittedTorrents += 1;
+              }
+            } else if (res && res.skipped) {
+              skippedCount++;
+            } else if (res && res.cancelled) {
+              cancelledCount++;
+            } else {
+              failCount++;
+            }
+          } catch (err) {
+            if (!isCurrentBatch()) return;
+            if (err.name === 'AbortError' || session.isCancelled) {
+              cancelledCount++;
+              appendLog(`<span class="text-amber-400">[${getNowTimestamp()}] ⏸️ 任务已停止派发: 【${itemDisplayName}】</span>`);
+            } else {
+              failCount++;
+              appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] 💥 执行异常: 【${itemDisplayName}】${err.message || err}</span>`);
+            }
+          } finally {
+            activeTitles.delete(itemDisplayName);
+            completedCount++;
+            updateUIProgress();
+          }
+        }
+      }
+
+      const workers = [];
+      for (let w = 0; w < poolLimit; w++) {
+        workers.push(worker());
+      }
+      await Promise.all(workers);
+
+      // 若用户提前中止，未进入 Worker 队列的剩余项全部归入已取消，保证各类之和严格等于总季数
+      const unhandled = items.length - completedCount;
+      if (unhandled > 0) {
+        cancelledCount += unhandled;
+        completedCount = items.length;
+        updateUIProgress();
+      }
+
+      if (!isCurrentBatch()) return;
+
+      if (session.isCancelled) {
+        appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] 🛑 用户已手动中止后续任务，已处理并确认 ${completedCount - unhandled}/${items.length} 季，剩余 ${unhandled} 季已移出待办。</span>`);
+      }
+
+      const cancelText = session.isCancelled ? ' (已提前中止)' : '';
+      const torrentNote = submittedTorrents > 0 ? ` (共提交 <span class="text-indigo-400 font-bold">${submittedTorrents}</span> 个种子)` : '';
+      appendLog(`<div class="pt-2 border-t border-slate-800 text-xs font-bold text-slate-300">` +
+        `[${getNowTimestamp()}] 🏁 流水线执行结束${cancelText}: 成功 <span class="text-emerald-400">${successCount}</span> 季${torrentNote} | ` +
+        `暂缓 <span class="text-amber-400">${skippedCount}</span> 季 | ` +
+        (cancelledCount > 0 ? `已取消 <span class="text-slate-400">${cancelledCount}</span> 季 | ` : '') +
+        `失败 <span class="text-rose-400">${failCount}</span> 季 / 共 ${items.length} 季</div>`);
+
+      if (dlProgressSubtitle) {
+        dlProgressSubtitle.textContent = session.isCancelled
+          ? `已停止派发，已发出项目结果已确认: 成功 ${successCount} 季${torrentNote}, 失败 ${failCount} 季`
+          : `流水线执行已完结: 成功 ${successCount} 季${torrentNote}, 失败 ${failCount} 季`;
+      }
+      if (currentItemText) {
+        currentItemText.textContent = session.isCancelled
+          ? `已中止 (有效完成 ${successCount}/${items.length} 季)`
+          : `全部完成 (${successCount}/${items.length} 季)`;
+      }
+      if (dlProgressFooterHint) {
+        dlProgressFooterHint.textContent = session.isCancelled
+          ? '流水线已安全停止，点击右侧按钮应用变更并刷新'
+          : '执行完毕，点击右侧按钮应用变更并刷新';
+      }
+      if (dlCancelBtn) {
+        dlCancelBtn.disabled = true;
+        dlCancelBtn.innerHTML = session.isCancelled
+          ? '<i class="fa-solid fa-ban text-xs mr-1 text-slate-400"></i> 已中止'
+          : '<i class="fa-solid fa-stop text-xs mr-1 text-slate-400"></i> 中止任务';
+      }
       if (dlCloseBtn) {
         dlCloseBtn.disabled = false;
         dlCloseBtn.classList.remove('opacity-40', 'cursor-not-allowed');
@@ -2525,21 +2632,30 @@
         iconWrapClass: 'bg-emerald-100 dark:bg-emerald-950/70 text-emerald-600 dark:text-emerald-400',
         barGradientClass: 'from-emerald-500 to-teal-600',
         items,
-        processItem: async (item, i, total, appendLog) => {
+        processItem: async (item, i, total, appendLog, abortSignal) => {
           appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 📦 正在归档: <b>【${item.name}】</b>...</span>`);
           try {
             const res = await api('/api/archive/execute', {
               method: 'POST',
-              body: JSON.stringify({ season_record_ids: [item.id] })
+              body: JSON.stringify({ season_record_ids: [item.id] }),
+              signal: abortSignal
             });
             if (res.ok) {
-              appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 归档成功: 【${item.name}】${res.message || '已搬移至归档库并同步削刮资产'}</span>`);
+              if (res.message && (res.message.includes('待核实') || res.message.includes('残留') || res.message.includes('附件') || res.message.includes('留存'))) {
+                appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ⚠️ 归档待核实: 【${item.name}】${res.message}</span>`);
+              } else {
+                appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 归档成功: 【${item.name}】${res.message || '已搬移至归档库并同步削刮资产'}</span>`);
+              }
               return { success: true };
             } else {
               appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 归档受阻: 【${item.name}】${res.message || '未满足归档条件'}</span>`);
               return { success: false };
             }
           } catch (err) {
+            if (abortSignal && abortSignal.aborted) {
+              appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ⏹ 归档已中止: 【${item.name}】未开始已取消</span>`);
+              return { success: false, aborted: true };
+            }
             appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 归档失败: 【${item.name}】${err.message}</span>`);
             return { success: false };
           }
@@ -2566,13 +2682,15 @@
         iconClass: 'fa-broom',
         iconWrapClass: 'bg-amber-100 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400',
         barGradientClass: 'from-amber-500 to-orange-600',
+        concurrency: 2,
         items,
-        processItem: async (item, i, total, appendLog) => {
+        processItem: async (item, i, total, appendLog, abortSignal) => {
           appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🧹 正在清理冗余: <b>【${item.name}】</b>...</span>`);
           try {
             const res = await api('/api/archive/clean', {
               method: 'POST',
-              body: JSON.stringify({ season_record_ids: [item.id] })
+              body: JSON.stringify({ season_record_ids: [item.id] }),
+              signal: abortSignal
             });
             if (res.ok) {
               appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 清理成功: 【${item.name}】${res.message || '冗余版本已淘汰，外挂字幕与海报已保护'}</span>`);
@@ -2608,13 +2726,15 @@
         iconClass: 'fa-cloud-arrow-down',
         iconWrapClass: 'bg-blue-100 dark:bg-blue-900/40 text-blue-600 dark:text-blue-400',
         barGradientClass: 'from-blue-500 to-indigo-600',
+        concurrency: 3,
         items,
-        processItem: async (item, i, total, appendLog) => {
+        processItem: async (item, i, total, appendLog, abortSignal) => {
           appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🔍 正在检索 MP 补缺做种: <b>【${item.name}】</b>...</span>`);
           try {
             const res = await api('/api/moviepilot/download-gap-fill', {
               method: 'POST',
-              body: JSON.stringify({ season_record_ids: [item.id], record_ids: [item.id] })
+              body: JSON.stringify({ season_record_ids: [item.id], record_ids: [item.id] }),
+              signal: abortSignal
             });
 
             if (res.skipped === true) {
@@ -2646,7 +2766,7 @@
                 for (const note of res.skip_reasons || []) {
                   appendLog(`<span class="text-amber-400">${escapeHtml(note)}</span>`);
                 }
-                return { success: true };
+                return { success: true, submitted_count: successes.length };
               } else {
                 const failReason = (failures[0] && (failures[0].reason || failures[0].message)) || res.message || '未找到合适种子';
                 appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 推送失败: 【${escapeHtml(item.name)}】(${escapeHtml(failReason)})</span>`);

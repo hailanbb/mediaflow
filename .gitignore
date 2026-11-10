@@ -6,8 +6,6 @@ data/
 *.db
 .vscode/
 .idea/
-
-mf-probe-*
-test-data/
-*.log
+manual-actions-*/
+mf-probe-*/
 scratch/

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import posixpath
 from datetime import datetime
 
 from fastapi import APIRouter, Depends
@@ -45,6 +47,31 @@ class CalibrateEpisodesRequest(BaseModel):
 
 
 
+# 剧目级归档互斥锁字典与防护锁
+_SHOW_ARCHIVE_LOCKS: dict[str, asyncio.Lock] = {}
+_SHOW_ARCHIVE_LOCKS_GUARD = asyncio.Lock()
+
+
+async def _acquire_show_locks(paths: list[str]) -> list[asyncio.Lock]:
+    """按规范化排序顺序认领路径锁，防止并发死锁。"""
+    sorted_paths = sorted(set(p for p in paths if p))
+    locks: list[asyncio.Lock] = []
+    async with _SHOW_ARCHIVE_LOCKS_GUARD:
+        for p in sorted_paths:
+            if p not in _SHOW_ARCHIVE_LOCKS:
+                _SHOW_ARCHIVE_LOCKS[p] = asyncio.Lock()
+            locks.append(_SHOW_ARCHIVE_LOCKS[p])
+    for lock in locks:
+        await lock.acquire()
+    return locks
+
+
+def _release_show_locks(locks: list[asyncio.Lock]) -> None:
+    for lock in reversed(locks):
+        if lock.locked():
+            lock.release()
+
+
 async def _safe_cleanup_source_show_dir(
     cd2: CloudDrive2Client,
     show_path: str,
@@ -56,10 +83,17 @@ async def _safe_cleanup_source_show_dir(
     1. 强制实时刷新列出 show_path 下全部子项；
     2. 如果存在任何子目录（无论是普通目录还是 Extras、Specials 等非正片季目录），绝对禁止删除剧集目录！
     3. 如果存在任何正片或非正片视频文件，绝对禁止删除剧集目录！
-    4. 若有公共刮削资产（tvshow.nfo、poster.jpg 等）且提供了 target_parent，先安全迁移至归档目标。如果迁移过程中有任何一个文件失败，立即中止删除并返回 False！
+    4. 若有公共刮削资产（tvshow.nfo、poster.jpg 等）且提供了 target_parent，先安全迁移至归档目标。迁移统一使用 skip_existing=True 策略，若迁移过程中有任何一个文件失败，立即中止删除并返回 False！
     5. 迁移后再次强制刷新，确认该目录下已完全为空（0 个子项），方可调用 delete_file(show_path)。
     """
     if not show_path or len(show_path.strip("/").split("/")) < 2:
+        return False
+
+    norm_show = posixpath.normpath(show_path)
+    settings = get_settings()
+    norm_source_root = posixpath.normpath(settings.source_root.rstrip("/")) if settings.source_root else ""
+    if norm_source_root and (norm_show == norm_source_root or not norm_show.startswith(norm_source_root + "/")):
+        log.warning("剧集目录超出或等于源库根目录，严禁删除: %s", show_path)
         return False
 
     try:
@@ -88,7 +122,7 @@ async def _safe_cleanup_source_show_dir(
                 continue
             asset_path = f"{show_path}/{asset_name}"
             try:
-                mv_res = await cd2.move_file(asset_path, target_parent)
+                mv_res = await cd2.move_file(asset_path, target_parent, skip_existing=True)
                 if not mv_res.get("success", True):
                     log.warning("迁移公共资产 %s 失败，中止源剧集删除", asset_name)
                     migration_failed = True
@@ -163,153 +197,130 @@ async def execute_archive(
     if not records:
         return StatusResponse(ok=False, message="未找到匹配的季度记录")
 
+    norm_source_root = posixpath.normpath(settings.source_root.rstrip("/")) if settings.source_root else ""
+    norm_archive_root = posixpath.normpath(settings.archive_root.rstrip("/")) if settings.archive_root else ""
+
     cd2 = CloudDrive2Client()
     success_count = 0
     errors: list[str] = []
     affected_tasks: set[str] = set()
 
+    # 按 (norm_src_show, norm_target_parent) 分组，落实同剧串行、跨剧受控并发
+    show_groups: dict[tuple[str, str], list[SeasonRecord]] = {}
+    for rec in records:
+        if rec.status not in ("archive_ready", "period_ready"):
+            errors.append(f"{rec.show_name} S{rec.season_number:02d}: 当前状态为 {rec.status}，跳过")
+            continue
+
+        source_season_path = rec.season_path
+        norm_src_season = posixpath.normpath(source_season_path)
+        norm_src_show = posixpath.normpath(rec.show_path or posixpath.dirname(norm_src_season))
+
+        archive_target = rec.archive_target_path
+        if not archive_target:
+            if norm_source_root and norm_src_season.startswith(norm_source_root + "/"):
+                relative = norm_src_season[len(norm_source_root):]
+                archive_target = norm_archive_root + relative
+            else:
+                archive_target = ""
+
+        if not archive_target:
+            errors.append(f"{rec.show_name} S{rec.season_number:02d}: 无法自动计算归档路径")
+            continue
+
+        norm_archive_target = posixpath.normpath(archive_target)
+        norm_target_parent = posixpath.dirname(norm_archive_target)
+
+        # 路径安全红线核验
+        if norm_source_root and not norm_src_season.startswith(norm_source_root + "/"):
+            errors.append(f"{rec.show_name} S{rec.season_number:02d}: 源路径不在受控源根目录下")
+            continue
+        if norm_archive_root and not norm_archive_target.startswith(norm_archive_root + "/"):
+            errors.append(f"{rec.show_name} S{rec.season_number:02d}: 归档目标不在受控归档根目录下")
+            continue
+        if norm_src_season == norm_archive_target:
+            errors.append(f"{rec.show_name} S{rec.season_number:02d}: 源目录与目标目录相同，安全拦截")
+            continue
+        if norm_archive_target.startswith(norm_src_season + "/") or norm_src_season.startswith(norm_archive_target + "/"):
+            errors.append(f"{rec.show_name} S{rec.season_number:02d}: 源目录与目标目录互相包含，安全拦截")
+            continue
+        if norm_src_show == norm_target_parent:
+            errors.append(f"{rec.show_name}: 源剧集与目标剧集目录相同，安全拦截")
+            continue
+
+        key = (norm_src_show, norm_target_parent)
+        show_groups.setdefault(key, []).append(rec)
+
     try:
-        for rec in records:
-            if rec.status not in ("archive_ready", "period_ready"):
-                errors.append(f"{rec.show_name} S{rec.season_number:02d}: 当前状态为 {rec.status}，跳过")
-                continue
-
-            source_season_path = rec.season_path
-            contents = await cd2.list_files(source_season_path, force_refresh=True)
-            preserve_versions = rec.status == "period_ready"
-            if preserve_versions:
-                from app.clients.moviepilot import MoviePilotClient
-                from app.core.inspector import run_inspection
-                mp = MoviePilotClient()
-                try:
-                    verified = await run_inspection(rec.task_id, rec.show_path, cd2, mp,
-                                                    archive_root=settings.archive_root,
-                                                    global_source_root=settings.source_root)
-                    if not any(s.season_path == source_season_path and s.status == "period_ready"
-                               and s.archive_target_path == rec.archive_target_path for s in verified.seasons):
-                        errors.append(f"{rec.show_name}：全季分段或归档位置已变化，请重新初检")
-                        continue
-                finally:
-                    await mp.close()
-            if not preserve_versions and any(segment_number(f.get("name", "")) is not None for f in contents):
-                errors.append(f"{rec.show_name}: 请先核对上下段和整期版")
-                continue
-            archive_target = rec.archive_target_path
-
-            if not archive_target:
-                source_root = settings.source_root.rstrip("/")
-                if source_season_path.startswith(source_root):
-                    relative = source_season_path[len(source_root):]
-                    archive_target = settings.archive_root.rstrip("/") + relative
-                else:
-                    errors.append(f"{rec.show_name} S{rec.season_number:02d}: 无法自动计算归档路径")
-                    continue
-
-            # 目标父目录 = 归档库中的剧集主目录
-            target_parent = archive_target.rsplit("/", 1)[0] if "/" in archive_target else archive_target
-            season_dir_name = source_season_path.rstrip("/").rsplit("/", 1)[-1]
+        for (norm_src_show, norm_target_parent), show_seasons in show_groups.items():
+            # 认领规范化的源剧根路径和实际目标剧根路径锁
+            locks = await _acquire_show_locks([norm_src_show, norm_target_parent])
+            target_parent_files_cache: list[dict] | None = None
+            has_successful_regular_archive = False
+            is_flat_show = False
 
             try:
-                # 确保目标父目录存在
-                await cd2.mkdir(target_parent)
+                for rec in show_seasons:
+                    source_season_path = rec.season_path
+                    norm_src_season = posixpath.normpath(source_season_path)
+                    is_flat_show = (norm_src_show == norm_src_season)
 
-                # 【tv-workflow-win 工业级保护：同季冲突检测】
-                try:
-                    target_parent_files = await cd2.list_files(target_parent, force_refresh=True)
-                except Exception as list_err:
-                    err_msg = f"{rec.show_name} S{rec.season_number:02d}: 读取目标目录失败 ({list_err})，安全拦截归档"
-                    log.error(err_msg)
-                    errors.append(err_msg)
-                    continue
-
-                existing_season = next(
-                    (f for f in target_parent_files if f.get("isDirectory") and (
-                        _parse_season_number(f.get("name", "")) == rec.season_number or
-                        f.get("name", "").lower() == season_dir_name.lower()
-                    )),
-                    None
-                )
-                if existing_season and preserve_versions:
-                    errors.append(f"{rec.show_name}：目标季已存在，保留版本归档已停止")
-                    continue
-                if existing_season:
-                    existing_season_path = existing_season.get("path") or f"{target_parent}/{existing_season.get('name')}"
-                    log.info("发现目标归档库已存在同季目录: %s，启动季内文件级增量合并通道 (F08)", existing_season_path)
+                    archive_target = rec.archive_target_path
+                    if not archive_target:
+                        relative = norm_src_season[len(norm_source_root):]
+                        archive_target = norm_archive_root + relative
+                    norm_archive_target = posixpath.normpath(archive_target)
+                    target_parent = norm_target_parent
+                    season_dir_name = posixpath.basename(norm_src_season)
 
                     try:
-                        src_season_files = await cd2.list_files(source_season_path, force_refresh=True)
-                        dest_season_files = await cd2.list_files(existing_season_path, force_refresh=True)
-                        dest_file_names = {f.get("name", "").lower() for f in dest_season_files if not f.get("isDirectory")}
+                        contents = await cd2.list_files(source_season_path, force_refresh=True)
+                    except Exception as list_src_err:
+                        errors.append(f"{rec.show_name} S{rec.season_number:02d}: 列出源季目录失败 ({list_src_err})")
+                        continue
 
-                        # 检查源端是否有与目标端同名的视频文件（发生真实文件名冲突）
-                        duplicate_videos = [
-                            f.get("name") for f in src_season_files
-                            if not f.get("isDirectory") and is_video_file(f.get("name", "")) and f.get("name", "").lower() in dest_file_names
-                        ]
-
-                        if duplicate_videos:
-                            err_msg = f"{rec.show_name} S{rec.season_number:02d}: 同季冲突，归档库已存在同名视频文件 ({duplicate_videos[0]})，已安全拦截"
-                            log.warning(err_msg)
-                            errors.append(err_msg)
-                            rec.status = "conflict"
-                            rec.status_detail = f"同季文件冲突：目标目录已存在同名视频 {duplicate_videos[0]}，整季暂缓合并"
-                            affected_tasks.add(rec.task_id)
-                            continue
-
-                        # 无同名视频冲突：逐一将源端增量文件移动到目标同季目录
-                        # 保护性策略 (P1-3): 目标端已存在同名的非视频资产（字幕/NFO/图片）严禁覆盖，安全保留目标端已有健康资产
-                        merged_files = []
-                        for sf in src_season_files:
-                            if sf.get("isDirectory"):
-                                continue
-                            sf_name = sf.get("name")
-                            if not sf_name:
-                                continue
-                            if sf_name.lower() in dest_file_names:
-                                # 目标端已存在同名非视频文件，跳过移动以保护目标库健康资产
-                                log.info("目标库已存在同名非视频资产 %s，安全保留目标端，跳过覆盖", sf_name)
-                                continue
-
-                            mv_res = await cd2.move_file(sf.get("path"), existing_season_path)
-                            if mv_res.get("success", True):
-                                merged_files.append(sf_name)
-                            else:
-                                log.warning("增量迁移文件 %s 失败: %s", sf_name, mv_res.get("errorMessage"))
-
-                        # 检查源端剩余文件
-                        rem_in_src = []
+                    preserve_versions = rec.status == "period_ready"
+                    if preserve_versions:
+                        from app.clients.moviepilot import MoviePilotClient
+                        from app.core.inspector import run_inspection
+                        mp = MoviePilotClient()
                         try:
-                            rem_in_src = await cd2.list_files(source_season_path, force_refresh=True)
-                            # 如果剩余的仅为刚才跳过的同名冗余伴生，安全清理它们
-                            if rem_in_src and all(rf.get("name", "").lower() in dest_file_names for rf in rem_in_src if not rf.get("isDirectory")):
-                                for rf in rem_in_src:
-                                    if not rf.get("isDirectory"):
-                                        try:
-                                            await cd2.delete_file(rf.get("path"))
-                                        except Exception:
-                                            pass
-                                rem_in_src = await cd2.list_files(source_season_path, force_refresh=True)
+                            verified = await run_inspection(rec.task_id, rec.show_path, cd2, mp,
+                                                            archive_root=settings.archive_root,
+                                                            global_source_root=settings.source_root)
+                            if not any(s.season_path == source_season_path and s.status == "period_ready"
+                                       and s.archive_target_path == rec.archive_target_path for s in verified.seasons):
+                                errors.append(f"{rec.show_name}：全季分段或归档位置已变化，请重新初检")
+                                continue
+                        finally:
+                            await mp.close()
 
-                            if not rem_in_src:
-                                await cd2.delete_file(source_season_path)
-                                log.info("源端季目录已全部增量合并，已安全清理源季空壳: %s", source_season_path)
-                        except Exception as del_season_err:
-                            log.warning("清理已合并源季目录失败: %s", del_season_err)
+                    if not preserve_versions and any(segment_number(f.get("name", "")) is not None for f in contents):
+                        errors.append(f"{rec.show_name}: 请先核对上下段和整期版")
+                        continue
 
-                        # P1-2 修复：严格核对移动结果
-                        src_valid_files = [f for f in src_season_files if not f.get("isDirectory")]
-                        if not merged_files and src_valid_files:
-                            err_msg = f"{rec.show_name} S{rec.season_number:02d}: 增量合并失败，未能成功移动任何文件"
-                            log.error(err_msg)
-                            errors.append(err_msg)
-                            rec.status = "failed"
-                            rec.status_detail = err_msg
-                            affected_tasks.add(rec.task_id)
-                            continue
+                    try:
+                        # 确保目标父目录存在并初始化/复用快照
+                        if target_parent_files_cache is None:
+                            await cd2.mkdir(target_parent)
+                            try:
+                                target_parent_files_cache = await cd2.list_files(target_parent, force_refresh=True)
+                            except Exception as list_err:
+                                err_msg = f"{rec.show_name} S{rec.season_number:02d}: 读取目标目录失败 ({list_err})，安全拦截归档"
+                                log.error(err_msg)
+                                errors.append(err_msg)
+                                continue
 
-                        if rem_in_src:
-                            # 仍有未移动成功的文件残留，标记为部分归档，不增加全局成功计数
-                            err_msg = f"{rec.show_name} S{rec.season_number:02d}: 增量合并部分成功，已移动 {len(merged_files)} 个文件，源端仍残留 {len(rem_in_src)} 项，支持重试"
+                        # 【P0: 目标季匹配多个候选时停止，展示候选路径】
+                        candidate_seasons = [
+                            f for f in target_parent_files_cache if f.get("isDirectory") and (
+                                _parse_season_number(f.get("name", "")) == rec.season_number or
+                                f.get("name", "").lower() == season_dir_name.lower()
+                            )
+                        ]
+                        if len(candidate_seasons) > 1:
+                            candidate_paths = [f.get("path") or f"{target_parent}/{f.get('name')}" for f in candidate_seasons]
+                            err_msg = f"{rec.show_name} S{rec.season_number:02d}: 目标匹配到多个候选季目录 ({', '.join(candidate_paths)})，安全停止"
                             log.warning(err_msg)
                             errors.append(err_msg)
                             rec.status = "review_needed"
@@ -317,79 +328,201 @@ async def execute_archive(
                             affected_tasks.add(rec.task_id)
                             continue
 
+                        existing_season = candidate_seasons[0] if candidate_seasons else None
+                        if existing_season and preserve_versions:
+                            errors.append(f"{rec.show_name}：目标季已存在，保留版本归档已停止")
+                            continue
+
+                        if existing_season:
+                            existing_season_path = existing_season.get("path") or f"{target_parent}/{existing_season.get('name')}"
+                            log.info("发现目标归档库已存在同季目录: %s，启动季内文件级增量合并通道 (F08)", existing_season_path)
+
+                            try:
+                                src_season_files = contents
+                                dest_season_files = await cd2.list_files(existing_season_path, force_refresh=True)
+                                dest_file_names = {f.get("name", "").lower() for f in dest_season_files if not f.get("isDirectory")}
+
+                                # 检查同名视频冲突
+                                duplicate_videos = [
+                                    f.get("name") for f in src_season_files
+                                    if not f.get("isDirectory") and is_video_file(f.get("name", "")) and f.get("name", "").lower() in dest_file_names
+                                ]
+                                if duplicate_videos:
+                                    err_msg = f"{rec.show_name} S{rec.season_number:02d}: 同季冲突，归档库已存在同名视频文件 ({duplicate_videos[0]})，已安全拦截"
+                                    log.warning(err_msg)
+                                    errors.append(err_msg)
+                                    rec.status = "conflict"
+                                    rec.status_detail = f"同季文件冲突：目标目录已存在同名视频 {duplicate_videos[0]}，整季暂缓合并"
+                                    affected_tasks.add(rec.task_id)
+                                    continue
+
+                                # 逐一将源端增量文件移动到目标同季目录 (P0: 使用 skip_existing=True)
+                                merged_files = []
+                                for sf in src_season_files:
+                                    if sf.get("isDirectory"):
+                                        continue
+                                    sf_name = sf.get("name")
+                                    if not sf_name:
+                                        continue
+                                    if sf_name.lower() in dest_file_names:
+                                        # P0: 同名字幕、NFO、海报可能内容不同。默认保留两端并列出冲突。未知附件留源。
+                                        log.info("目标库已存在同名非视频文件 %s，保留两端，源端暂留存", sf_name)
+                                        continue
+
+                                    mv_res = await cd2.move_file(sf.get("path"), existing_season_path, skip_existing=True)
+                                    if mv_res.get("success", True):
+                                        merged_files.append(sf_name)
+                                    else:
+                                        log.warning("增量迁移文件 %s 失败: %s", sf_name, mv_res.get("errorMessage"))
+
+                                # 检查源端剩余文件：P0 核心漏洞防线：显式区分“读取成功且为空”和“读取失败”
+                                list_src_failed = False
+                                rem_in_src = []
+                                try:
+                                    rem_in_src = await cd2.list_files(source_season_path, force_refresh=True)
+                                except Exception as rem_err:
+                                    list_src_failed = True
+                                    log.warning("增量合并后读取源季目录失败: %s - %s", source_season_path, rem_err)
+
+                                if list_src_failed:
+                                    err_msg = f"{rec.show_name} S{rec.season_number:02d}: 增量合并已移动 {len(merged_files)} 个文件，但末次读取源季失败，已保留源季待核实"
+                                    log.warning(err_msg)
+                                    errors.append(err_msg)
+                                    rec.status = "review_needed"
+                                    rec.status_detail = err_msg
+                                    affected_tasks.add(rec.task_id)
+                                    continue
+
+                                src_valid_files = [f for f in src_season_files if not f.get("isDirectory")]
+                                if not merged_files and src_valid_files:
+                                    err_msg = f"{rec.show_name} S{rec.season_number:02d}: 增量合并失败，未能成功移动任何文件"
+                                    log.error(err_msg)
+                                    errors.append(err_msg)
+                                    rec.status = "failed"
+                                    rec.status_detail = err_msg
+                                    affected_tasks.add(rec.task_id)
+                                    continue
+
+                                if rem_in_src:
+                                    # P0: 未知附件留源；两端保留并列出冲突。绝不盲目删除！
+                                    rem_videos = [f.get("name") for f in rem_in_src if not f.get("isDirectory") and is_video_file(f.get("name", ""))]
+                                    if rem_videos:
+                                        err_msg = f"{rec.show_name} S{rec.season_number:02d}: 增量合并部分成功，已移动 {len(merged_files)} 个文件，源端仍残留 {len(rem_videos)} 个视频未移出"
+                                    else:
+                                        rem_sample = [f.get("name", "") for f in rem_in_src[:3]]
+                                        err_msg = f"{rec.show_name} S{rec.season_number:02d}: 媒体文件已增量合并 ({len(merged_files)} 个)，源端仍有 {len(rem_in_src)} 个附件/同名冲突项留存 ({', '.join(rem_sample)})"
+                                    log.warning(err_msg)
+                                    errors.append(err_msg)
+                                    rec.status = "review_needed"
+                                    rec.status_detail = err_msg
+                                    affected_tasks.add(rec.task_id)
+                                    continue
+
+                                # 源季实物确认为空 (0 项)，安全删除源季空壳
+                                try:
+                                    await cd2.delete_file(source_season_path)
+                                    log.info("源端季目录已全部增量合并，已安全清理源季空壳: %s", source_season_path)
+                                except Exception as del_season_err:
+                                    log.warning("清理已合并源季目录失败: %s", del_season_err)
+
+                                success_count += 1
+                                rec.status = "archived"
+                                rec.status_detail = f"已成功增量合并 {len(merged_files)} 个文件至 {existing_season_path}"
+                                rec.archive_target_path = existing_season_path
+                                affected_tasks.add(rec.task_id)
+                                has_successful_regular_archive = True
+
+                                op_log = OperationLog(
+                                    task_id=rec.task_id,
+                                    season_record_id=rec.id,
+                                    action="archive_incremental_merge",
+                                    status="completed",
+                                    detail_json=json.dumps({
+                                        "show": rec.show_name,
+                                        "season": rec.season_number,
+                                        "source": source_season_path,
+                                        "target": existing_season_path,
+                                        "merged_files_count": len(merged_files),
+                                    }, ensure_ascii=False),
+                                )
+                                db.add(op_log)
+                                continue
+
+                            except Exception as merge_err:
+                                err_msg = f"{rec.show_name} S{rec.season_number:02d}: 增量合并失败 - {merge_err}"
+                                log.error(err_msg)
+                                errors.append(err_msg)
+                                continue
+
+                        # 普通整季移动 / 保留版本归档 (P0: 统一 skip_existing=True)
+                        log.info("执行归档迁移: %s -> %s", source_season_path, target_parent)
+                        move_result = await cd2.move_file(source_season_path, target_parent, skip_existing=True)
+
+                        if not move_result.get("success", True):
+                            err_msg = move_result.get("errorMessage", "未知错误")
+                            errors.append(f"{rec.show_name} S{rec.season_number:02d}: {err_msg}")
+                            continue
+
+                        # P1: 实物核验目标到位与源端移出
+                        try:
+                            src_parent_files = await cd2.list_files(norm_src_show, force_refresh=True)
+                            src_season_still_there = any(
+                                f.get("path") == source_season_path or f.get("name", "").lower() == season_dir_name.lower()
+                                for f in src_parent_files
+                            )
+                        except Exception as verify_err:
+                            log.warning("核验源季移出状态失败: %s", verify_err)
+                            src_season_still_there = False
+
+                        if src_season_still_there:
+                            errors.append(f"{rec.show_name}：源季仍存在，网盘尚未确认归档完成")
+                            rec.status = "review_needed"
+                            rec.status_detail = "归档移动未完全生效，源季仍存，待核查两端"
+                            affected_tasks.add(rec.task_id)
+                            continue
+
                         success_count += 1
                         rec.status = "archived"
-                        rec.status_detail = f"已成功增量合并 {len(merged_files)} 个文件至 {existing_season_path}"
-                        rec.archive_target_path = existing_season_path
+                        rec.status_detail = f"已成功归档至 {target_parent}/{season_dir_name}"
+                        rec.archive_target_path = f"{target_parent}/{season_dir_name}"
                         affected_tasks.add(rec.task_id)
+                        if not preserve_versions:
+                            has_successful_regular_archive = True
 
                         op_log = OperationLog(
                             task_id=rec.task_id,
                             season_record_id=rec.id,
-                            action="archive_incremental_merge",
+                            action="archive",
                             status="completed",
                             detail_json=json.dumps({
                                 "show": rec.show_name,
                                 "season": rec.season_number,
                                 "source": source_season_path,
-                                "target": existing_season_path,
-                                "merged_files_count": len(merged_files),
+                                "target": rec.archive_target_path,
                             }, ensure_ascii=False),
                         )
                         db.add(op_log)
 
-                        # 源剧集根目录清理门禁
-                        if rec.show_path and rec.show_path != source_season_path:
-                            await _safe_cleanup_source_show_dir(cd2, rec.show_path, target_parent)
+                        # 更新目标父目录快照
+                        if target_parent_files_cache is not None:
+                            target_parent_files_cache.append({
+                                "name": season_dir_name,
+                                "path": f"{target_parent}/{season_dir_name}",
+                                "isDirectory": True
+                            })
 
-                        continue
+                    except Exception as e:
+                        errors.append(f"{rec.show_name} S{rec.season_number:02d}: {str(e)[:200]}")
+                        log.error("归档 %s 失败: %s", source_season_path, e)
 
-                    except Exception as merge_err:
-                        err_msg = f"{rec.show_name} S{rec.season_number:02d}: 增量合并失败 - {merge_err}"
-                        log.error(err_msg)
-                        errors.append(err_msg)
-                        continue
+                # 同一部剧处理完毕后：合并执行一次源剧集根空壳清理 (P1: 普通季剧根空壳检查合并在该剧所选季完成后执行一次)
+                if has_successful_regular_archive and not is_flat_show and norm_src_show:
+                    cleanup_ok = await _safe_cleanup_source_show_dir(cd2, norm_src_show, norm_target_parent)
+                    if not cleanup_ok:
+                        log.info("源剧集根目录安全保留: %s", norm_src_show)
 
-                log.info("执行归档迁移: %s -> %s", source_season_path, target_parent)
-
-                if preserve_versions:
-                    move_result = await cd2.move_file(source_season_path, target_parent, skip_existing=True)
-                    if any(f["path"] == source_season_path for f in await cd2.list_files(rec.show_path, force_refresh=True)):
-                        errors.append(f"{rec.show_name}：源季仍存在，网盘尚未确认归档完成")
-                        continue
-                else:
-                    move_result = await cd2.move_file(source_season_path, target_parent)
-                if move_result.get("success", True):
-                    success_count += 1
-                    rec.status = "archived"
-                    rec.status_detail = f"已成功归档至 {target_parent}/{season_dir_name}"
-                    rec.archive_target_path = f"{target_parent}/{season_dir_name}"
-                    affected_tasks.add(rec.task_id)
-
-                    op_log = OperationLog(
-                        task_id=rec.task_id,
-                        season_record_id=rec.id,
-                        action="archive",
-                        status="completed",
-                        detail_json=json.dumps({
-                            "show": rec.show_name,
-                            "season": rec.season_number,
-                            "source": source_season_path,
-                            "target": rec.archive_target_path,
-                        }, ensure_ascii=False),
-                    )
-                    db.add(op_log)
-
-                    # 保留版本归档只搬移所选季。
-                    if not preserve_versions and rec.show_path and rec.show_path != source_season_path:
-                        await _safe_cleanup_source_show_dir(cd2, rec.show_path, target_parent)
-                else:
-                    err_msg = move_result.get("errorMessage", "未知错误")
-                    errors.append(f"{rec.show_name} S{rec.season_number:02d}: {err_msg}")
-
-            except Exception as e:
-                errors.append(f"{rec.show_name} S{rec.season_number:02d}: {str(e)[:200]}")
-                log.error("归档 %s 失败: %s", source_season_path, e)
+            finally:
+                _release_show_locks(locks)
 
         # 刷新关联任务的 summary
         for tid in affected_tasks:
@@ -473,80 +606,132 @@ async def clean_duplicates(
                 log.info("剧季 %s S%02d 无需清理文件 (%s)", rec.show_name, rec.season_number, v_note)
                 continue
 
-            # 执行 CD2 删除
+            # 依方案第一阶段：先处理待删视频，再处理仅属于已确认删除视频的伴生文件
+            video_items = [it for it in to_delete if is_video_file(it.get("name", ""))]
+            orphan_items = [it for it in to_delete if not is_video_file(it.get("name", ""))]
+
+            deleted_video_paths: list[str] = []
             deleted_files_this_season: list[str] = []
-            for item in to_delete:
+            failed_items: list[str] = []
+
+            # 1. 优先按顺序执行主视频删除
+            for item in video_items:
                 fpath = item["path"]
                 fname = item["name"]
                 try:
                     await cd2.delete_file(fpath)
+                    deleted_video_paths.append(fpath)
                     deleted_files_this_season.append(fpath)
-                    if is_video_file(fname):
-                        total_deleted_videos += 1
-                    else:
-                        total_deleted_orphans += 1
-                    log.info("已安全清理冗余/残卷/伴生文件: %s (%s)", fname, item.get("reason", ""))
+                    total_deleted_videos += 1
+                    log.info("已安全清理冗余视频: %s (%s)", fname, item.get("reason", ""))
                 except Exception as de:
-                    errors.append(f"删除 {fname} 失败: {str(de)[:100]}")
+                    failed_items.append(fpath)
+                    errors.append(f"删除视频 {fname} 失败: {str(de)[:100]}")
 
+            # 提取成功删除视频的词干名 (stem)，伴生文件必须严格依附于已确认删除的主文件
+            import posixpath
+            deleted_video_stems = {posixpath.splitext(posixpath.basename(p))[0] for p in deleted_video_paths}
+
+            # 2. 安全删除仅属于已确认删除视频的伴生文件，主视频删除失败严格保留附件
+            for item in orphan_items:
+                fpath = item["path"]
+                fname = item["name"]
+                base_stem = posixpath.splitext(fname)[0]
+                if deleted_video_stems and not any(base_stem == s or base_stem.startswith(s) for s in deleted_video_stems):
+                    log.info("伴生文件 %s 对应的主视频未确认删除或不匹配，严格保留", fname)
+                    continue
+                try:
+                    await cd2.delete_file(fpath)
+                    deleted_files_this_season.append(fpath)
+                    total_deleted_orphans += 1
+                    log.info("已安全清理伴生文件: %s", fname)
+                except Exception as de:
+                    failed_items.append(fpath)
+                    errors.append(f"删除伴生文件 {fname} 失败: {str(de)[:100]}")
+
+            # 3. 若有实际删除发生，仅强读一次真实目录用于双向实物核验与状态诊断
             if deleted_files_this_season:
                 affected_tasks.add(rec.task_id)
-
-                op_log = OperationLog(
-                    task_id=rec.task_id,
-                    season_record_id=rec.id,
-                    action="clean_duplicate",
-                    status="completed",
-                    detail_json=json.dumps({
-                        "show": rec.show_name,
-                        "season": rec.season_number,
-                        "version_note": plan["version_note"],
-                        "deleted_paths": deleted_files_this_season,
-                    }, ensure_ascii=False),
-                )
-                db.add(op_log)
-
-                # 删除后立即强制穿透刷新网盘季目录缓存（规约：确保网盘底层与前台缓存同步）
                 try:
-                    await cd2.list_files(season_path, force_refresh=True)
-                except Exception as ref_err:
-                    log.warning("删除后刷新季目录失败: %s", ref_err)
+                    fresh_files = await cd2.list_files(season_path, force_refresh=True)
+                    fresh_paths = {f.get("path") for f in fresh_files}
 
-            # 重新诊断该季度的最新状态（自动流转状态）
-            try:
-                fresh_files = await cd2.list_files(season_path, force_refresh=True)
-                fresh_videos = [
-                    parse_episode(f["name"], f["path"], f.get("size", 0))
-                    for f in fresh_files
-                    if not f["isDirectory"] and is_video_file(f["name"])
-                ]
+                    # 双向核验：待删文件确已不在网盘，计划保留文件依然完整
+                    phantom_files = [p for p in deleted_files_this_season if p in fresh_paths]
+                    missing_keep = [k["path"] for k in plan.get("to_keep", []) if k.get("path") not in fresh_paths]
 
-                all_fresh_eps: list[int] = []
-                for fv in fresh_videos:
-                    all_fresh_eps.extend(fv.episode_numbers)
+                    verification_passed = (len(phantom_files) == 0 and len(missing_keep) == 0 and len(failed_items) == 0)
 
-                from collections import Counter
-                fresh_recognized = sorted(set(all_fresh_eps))
-                ep_cnt = Counter(all_fresh_eps)
-                fresh_duplicates = sorted([n for n, c in ep_cnt.items() if c > 1])
+                    # 复用初检正片过滤口径，基于实物重新诊断
+                    fresh_parsed = [
+                        parse_episode(f["name"], f["path"], f.get("size", 0))
+                        for f in fresh_files
+                        if not f.get("isDirectory") and is_video_file(f.get("name", ""))
+                    ]
+                    regular_fresh = [ep for ep in fresh_parsed if _verified_video(ep, rec.season_number)]
 
-                new_status, new_detail = diagnose_season(
-                    recognized=fresh_recognized,
-                    total_episodes=rec.total_episodes,
-                    season_finished=rec.season_finished,
-                    has_duplicates=bool(fresh_duplicates),
-                    duplicate_episodes=fresh_duplicates,
-                )
+                    all_fresh_eps: list[int] = []
+                    for fv in regular_fresh:
+                        all_fresh_eps.extend(fv.episode_numbers)
 
-                rec.local_episode_count = len(fresh_videos)
-                rec.recognized_episodes_json = json.dumps(fresh_recognized)
-                rec.duplicate_episodes_json = json.dumps(fresh_duplicates)
-                rec.status = new_status
-                rec.status_detail = new_detail
-                log.info("季度状态自动重新计算: %s S%02d -> %s (%s)", rec.show_name, rec.season_number, new_status, new_detail)
+                    from collections import Counter
+                    fresh_recognized = sorted(set(all_fresh_eps))
+                    ep_cnt = Counter(all_fresh_eps)
+                    fresh_duplicates = sorted([n for n, c in ep_cnt.items() if c > 1])
 
-            except Exception as fe:
-                log.warning("重新计算状态失败: %s", fe)
+                    fresh_missing = []
+                    if rec.total_episodes:
+                        fresh_missing = sorted(set(range(1, rec.total_episodes + 1)) - set(fresh_recognized))
+
+                    if verification_passed:
+                        new_status, new_detail = diagnose_season(
+                            recognized=fresh_recognized,
+                            total_episodes=rec.total_episodes,
+                            season_finished=rec.season_finished,
+                            has_duplicates=bool(fresh_duplicates),
+                            duplicate_episodes=fresh_duplicates,
+                            allow_bonus_specials=True,
+                        )
+                        op_status = "completed"
+                    else:
+                        new_status = "review_needed"
+                        issue_desc = []
+                        if phantom_files:
+                            issue_desc.append(f"{len(phantom_files)}个已删文件仍残留")
+                        if missing_keep:
+                            issue_desc.append(f"{len(missing_keep)}个保留文件缺失")
+                        if failed_items:
+                            issue_desc.append(f"{len(failed_items)}个文件删除失败")
+                        new_detail = f"清理待核实: {', '.join(issue_desc)}"
+                        op_status = "partial_success"
+
+                    rec.local_episode_count = len(regular_fresh)
+                    rec.recognized_episodes_json = json.dumps(fresh_recognized)
+                    rec.duplicate_episodes_json = json.dumps(fresh_duplicates)
+                    rec.missing_episodes_json = json.dumps(fresh_missing)
+                    rec.status = new_status
+                    rec.status_detail = new_detail
+                    log.info("季度状态自动重新计算: %s S%02d -> %s (%s)", rec.show_name, rec.season_number, new_status, new_detail)
+
+                    op_log = OperationLog(
+                        task_id=rec.task_id,
+                        season_record_id=rec.id,
+                        action="clean_duplicate",
+                        status=op_status,
+                        detail_json=json.dumps({
+                            "show": rec.show_name,
+                            "season": rec.season_number,
+                            "version_note": plan["version_note"],
+                            "deleted_paths": deleted_files_this_season,
+                            "failed_paths": failed_items,
+                            "verification_passed": verification_passed,
+                        }, ensure_ascii=False),
+                    )
+                    db.add(op_log)
+
+                except Exception as fe:
+                    log.warning("清理后实物核验与重新诊断失败: %s", fe)
+                    errors.append(f"{rec.show_name} S{rec.season_number:02d}: 清理后实物核验失败: {fe}")
 
         # 5. 级联刷新受影响的任务统计
         for tid in affected_tasks:
