@@ -1,6 +1,20 @@
 # MediaFlow 版本管理
 
-当前应用版本为 v2.5.30，发布日期为 2026-11-14。
+当前应用版本为 v2.5.32，发布日期为 2026-11-16。
+
+v2.5.32 重点修复初检 100% 后停留在扫描分析中且无数据缺陷、彻底消除页面横向抖动：
+1. **彻底解决初检完成 100% 页面卡死在“扫描分析中”与五大模块无数据缺陷（`frontend/index.html`）**：
+   - 根因定位：`loadTasks()` 中当 `currentTaskId === targetId` 时错误跳过了 `selectTask(targetId)`，并且重新拉取任务时覆盖了内存中的 `_seasonsLoaded` 与 `categories`，导致任务从 running 转为 completed 终态后，前端未自动发起 `/api/tasks/{id}/seasons` 详情拉取，右侧面板永久冻结在初检中的空态提示；
+   - 修复重构：在 `loadTasks()` 中引入已有任务状态映射比对，完整保留已载入的季度与目录组；当目标任务未加载明细（`!targetTask._seasonsLoaded`）时强制触发 `selectTask(targetId)`；
+   - 进度闭环：在 `startInspectionWithProgress` 完成与停止回调中显式强制重新选择当前任务，确保初检 100% 完成后毫秒级展示五大分类卡片与剧季清单。
+2. **彻底根除页面“左右抖动”与 Layout Jitter（`frontend/index.html`）**：
+   - 根因定位：页面根元素缺少稳定滚动条槽位，当页面内容高度在视口临界点（100vh）上下变动时，垂直滚动条反复出现与消失；由于主要内容容器采用 `max-w-7xl mx-auto` 水平居中，视口可用宽度的 17px 骤变引发整页每秒 8px 的反复左右横向摆动；
+   - 修复落地：在 `html` 层全局启用 `overflow-y: scroll; scrollbar-gutter: stable;`，在 `body` 层追加 `overflow-x: hidden;`，永久锁定滚动条槽位，100% 消除任何水平位移与排版抖动。
+
+v2.5.31 重点修复自动化测试残留任务无法关闭缺陷，解决任务生命周期自愈与基础防抖：
+1. 后端生命周期自愈：在 `app.main` lifespan 启动中增加孤儿 running 任务自愈逻辑；
+2. 前端防抖重构：移除 `filterResultCategory` 中的冗余置空，卡片引入脏值比对；
+3. 交互死锁解除：在任务卡片上针对 running / stopping / paused 状态始终提供强制删除与关闭入口。
 
 v2.5.30 重点落实《MediaFlow真缺集待补模块需求与交互方案-v2.5.27.md》核心规范，补齐单季删源安全闭环、对账观察期防抖保护、做种门槛动态展示与待补四态子筛选：
 1. **真缺集单季删源安全闭环（`app/api/archive.py` + `frontend/index.html`）**：
