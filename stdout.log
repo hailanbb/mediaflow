@@ -1,0 +1,26 @@
+2026-11-16 11:27:28,377 INFO sqlalchemy.engine.Engine BEGIN (implicit)
+2026-11-16 11:27:28,380 INFO sqlalchemy.engine.Engine PRAGMA main.table_info("directory_groups")
+2026-11-16 11:27:28,382 INFO sqlalchemy.engine.Engine [raw sql] ()
+2026-11-16 11:27:28,385 INFO sqlalchemy.engine.Engine PRAGMA main.table_info("gap_fill_episodes")
+2026-11-16 11:27:28,388 INFO sqlalchemy.engine.Engine [raw sql] ()
+2026-11-16 11:27:28,390 INFO sqlalchemy.engine.Engine PRAGMA main.table_info("gap_fill_season_runs")
+2026-11-16 11:27:28,392 INFO sqlalchemy.engine.Engine [raw sql] ()
+2026-11-16 11:27:28,394 INFO sqlalchemy.engine.Engine PRAGMA main.table_info("metadata_cache")
+2026-11-16 11:27:28,394 INFO sqlalchemy.engine.Engine [raw sql] ()
+2026-11-16 11:27:28,394 INFO sqlalchemy.engine.Engine PRAGMA main.table_info("operation_logs")
+2026-11-16 11:27:28,394 INFO sqlalchemy.engine.Engine [raw sql] ()
+2026-11-16 11:27:28,394 INFO sqlalchemy.engine.Engine PRAGMA main.table_info("season_records")
+2026-11-16 11:27:28,394 INFO sqlalchemy.engine.Engine [raw sql] ()
+2026-11-16 11:27:28,394 INFO sqlalchemy.engine.Engine PRAGMA main.table_info("season_mappings")
+2026-11-16 11:27:28,402 INFO sqlalchemy.engine.Engine [raw sql] ()
+2026-11-16 11:27:28,402 INFO sqlalchemy.engine.Engine PRAGMA main.table_info("tasks")
+2026-11-16 11:27:28,402 INFO sqlalchemy.engine.Engine [raw sql] ()
+2026-11-16 11:27:28,406 INFO sqlalchemy.engine.Engine PRAGMA table_info(season_records)
+2026-11-16 11:27:28,406 INFO sqlalchemy.engine.Engine [raw sql] ()
+2026-11-16 11:27:28,408 INFO sqlalchemy.engine.Engine COMMIT
+2026-11-16 11:27:28,410 INFO sqlalchemy.engine.Engine BEGIN (implicit)
+2026-11-16 11:27:28,417 INFO sqlalchemy.engine.Engine SELECT tasks.id, tasks.name, tasks.source_path, tasks.media_type, tasks.status, tasks.created_at, tasks.updated_at, tasks.summary_json 
+FROM tasks 
+WHERE tasks.status IN (?, ?, ?)
+2026-11-16 11:27:28,417 INFO sqlalchemy.engine.Engine [generated in 0.00054s] ('running', 'stopping', 'paused')
+2026-11-16 11:27:28,419 INFO sqlalchemy.engine.Engine ROLLBACK
