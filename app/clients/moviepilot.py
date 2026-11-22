@@ -238,6 +238,96 @@ class MoviePilotClient:
             return res["data"]
         return []
 
+    @staticmethod
+    def flatten_transfer_queue(queue: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """将 MoviePilot v2 嵌套的 media + season + tasks[] 整理队列展开为扁平任务列表。"""
+        flat: list[dict[str, Any]] = []
+        if not isinstance(queue, list):
+            return flat
+        for group in queue:
+            if not isinstance(group, dict):
+                continue
+            tasks = group.get("tasks")
+            if isinstance(tasks, list) and tasks:
+                media = group.get("media") or {}
+                season = group.get("season")
+                for t in tasks:
+                    if not isinstance(t, dict):
+                        continue
+                    fi = t.get("fileitem") or {}
+                    flat.append({
+                        "title": media.get("title") or t.get("title") or fi.get("name") or "",
+                        "season": season,
+                        "state": t.get("state") or group.get("state") or "running",
+                        "source_path": fi.get("path") or t.get("source_path") or t.get("src") or "",
+                        "storage": fi.get("storage") or "local",
+                        "size": fi.get("size") or 0,
+                        "downloader": t.get("downloader") or "",
+                        "download_hash": t.get("download_hash") or "",
+                    })
+            else:
+                flat.append(group)
+        return flat
+
+    async def get_system_version(self) -> str:
+        """读取 MoviePilot 运行版本号（只读，用于能力与版本展示）。"""
+        for ep in ("/api/v1/system/version", "/api/v1/system/env"):
+            try:
+                res = await self._get(ep)
+                if isinstance(res, dict):
+                    data = res.get("data")
+                    if isinstance(data, str) and data.strip():
+                        return data.strip()
+                    if isinstance(data, dict):
+                        for key in ("VERSION", "version", "APP_VERSION", "app_version"):
+                            if data.get(key):
+                                return str(data[key]).strip()
+                    if res.get("version"):
+                        return str(res["version"]).strip()
+            except Exception:
+                continue
+        return ""
+
+    async def list_storage_dir(
+        self,
+        storage: str,
+        dir_path: str,
+    ) -> tuple[bool, list[dict[str, Any]], str]:
+        """调用 MoviePilot 原生 POST /api/v1/storage/list 列举远程存储目录（支持 local/u115/smb 等）。
+
+        返回 (ok, entries, error_message)：
+        - ok=False 代表网络/超时/鉴权/5xx 等存储异常，绝不能解释为“文件不存在”；
+        - ok=True 代表存储健康且正常返回目录清单（空目录或不存在的目录返回 []）。
+        """
+        import posixpath
+
+        norm_dir = str(dir_path or "").replace("\\", "/").strip()
+        if not norm_dir:
+            return False, [], "空目录路径"
+        if not norm_dir.endswith("/"):
+            norm_dir += "/"
+        name = posixpath.basename(norm_dir.rstrip("/")) or "/"
+        payload = {
+            "storage": storage or "local",
+            "type": "dir",
+            "path": norm_dir,
+            "name": name,
+        }
+        try:
+            res = await self._post("/api/v1/storage/list", json=payload)
+            if isinstance(res, list):
+                return True, [x for x in res if isinstance(x, dict)], ""
+            if isinstance(res, dict):
+                if res.get("success") is False:
+                    return False, [], str(res.get("message") or "storage/list 返回失败")
+                data = res.get("data")
+                if isinstance(data, list):
+                    return True, [x for x in data if isinstance(x, dict)], ""
+                return True, [], ""
+            return False, [], f"storage/list 未知返回结构: {type(res).__name__}"
+        except Exception as exc:
+            return False, [], f"{type(exc).__name__}: {exc}"
+
     # ── 转移历史管理 ──────────────────────────────────────
     async def get_transfer_history(
         self,
@@ -282,18 +372,65 @@ class MoviePilotClient:
             records = res
         return {"total": total, "list": records}
 
-    async def get_manual_target_path(self, in_path: str) -> dict[str, Any]:
-        """根据源文件路径调用 MoviePilot 匹配目标配置与推荐目标路径。"""
+    async def get_manual_target_path(
+        self,
+        fileitem: dict[str, Any] | str,
+        storage: str = "local",
+    ) -> dict[str, Any]:
+        """根据源 FileItem 调用 MoviePilot v2.15.6 POST /api/v1/transfer/manual/target-path 匹配目标目录配置。"""
+        import posixpath
+
+        if isinstance(fileitem, str):
+            norm = str(fileitem).replace("\\", "/").strip()
+            name = posixpath.basename(norm)
+            stem, ext = posixpath.splitext(name)
+            fi_obj: dict[str, Any] = {
+                "storage": storage or "local",
+                "type": "file",
+                "path": norm,
+                "name": name,
+                "basename": stem,
+                "extension": ext.lstrip("."),
+            }
+        else:
+            fi_obj = dict(fileitem)
         try:
-            return await self._post("/api/v1/transfer/manual/target-path", json={"in_path": in_path})
+            return await self._post("/api/v1/transfer/manual/target-path", json={"fileitem": fi_obj})
         except Exception as e:
             log.warning("MoviePilot target-path 匹配失败: %s", e)
             return {"success": False, "message": str(e)}
 
-    async def recommend_episode_format(self, in_path: str) -> dict[str, Any]:
-        """请求 MoviePilot 推荐集号格式。"""
+    async def get_manual_transfer_history(self, logid: int) -> dict[str, Any]:
+        """查询手动整理命中的已有成功历史（评估重整与冲突风险）。"""
         try:
-            return await self._post("/api/v1/transfer/episode-format/recommend", json={"in_path": in_path})
+            return await self._post("/api/v1/transfer/manual/history", json={"logid": int(logid)})
+        except Exception as e:
+            log.warning("MoviePilot manual/history 查询失败: %s", e)
+            return {"success": False, "message": str(e)}
+
+    async def recommend_episode_format(
+        self,
+        fileitem_or_path: dict[str, Any] | str,
+        storage: str = "local",
+    ) -> dict[str, Any]:
+        """请求 MoviePilot 推荐集号格式。"""
+        import posixpath
+
+        if isinstance(fileitem_or_path, str):
+            norm = str(fileitem_or_path).replace("\\", "/").strip()
+            name = posixpath.basename(norm)
+            payload: dict[str, Any] = {
+                "fileitem": {
+                    "storage": storage or "local",
+                    "type": "file",
+                    "path": norm,
+                    "name": name,
+                }
+            }
+        else:
+            payload = {"fileitem": dict(fileitem_or_path)}
+        try:
+            return await self._post("/api/v1/transfer/episode-format/recommend", json=payload)
         except Exception as e:
             log.warning("MoviePilot episode-format/recommend 失败: %s", e)
             return {"success": False, "message": str(e)}
@@ -345,6 +482,8 @@ class MoviePilotClient:
         season: int | None = None,
         episodes: set[int] | list[int] | None = None,
         explicit_only: bool = False,
+        tmdb_id: int | str | None = None,
+        title_aliases: list[str] | None = None,
     ) -> list[dict]:
         """按剧名、季号和集数查找重叠的转移历史记录。
 
@@ -353,16 +492,41 @@ class MoviePilotClient:
             season: 目标季号（如 1）
             episodes: 目标集数集合（如 {14}）。若为 None 或空，代表整季所有集数。
             explicit_only: 为 True 且提供目标集数时，仅匹配有明确集号且完全落入 target_eps 内的冲突记录，保护已有集或整季历史不被误删。
+            tmdb_id: 可选 TMDB ID，若历史记录自带 tmdbid 且不一致则跳过以防误删同名异剧。
+            title_aliases: 可选附加剧名别名列表，用于覆盖中英文/原名差异。
         """
-        all_items = await self.get_all_transfer_history_for_title(title)
+        queries: list[str] = []
+        for t in [title, *(title_aliases or [])]:
+            t_clean = str(t or "").strip()
+            if t_clean and t_clean not in queries:
+                queries.append(t_clean)
+
+        all_items: list[dict] = []
+        seen_ids: set[Any] = set()
+        for q_title in queries:
+            items = await self.get_all_transfer_history_for_title(q_title)
+            for it in items or []:
+                it_id = it.get("id")
+                if it_id is not None:
+                    if it_id in seen_ids:
+                        continue
+                    seen_ids.add(it_id)
+                all_items.append(it)
         if not all_items:
             return []
 
         target_season = season
         target_eps = set(episodes) if episodes is not None else None
+        target_tmdb = str(tmdb_id).strip() if tmdb_id is not None and str(tmdb_id).strip() else ""
         matched: list[dict] = []
 
         for item in all_items:
+            # 0. TMDB ID 防错配校验
+            if target_tmdb:
+                item_tmdb = item.get("tmdbid") or item.get("tmdb_id")
+                if item_tmdb is not None and str(item_tmdb).strip() and str(item_tmdb).strip() != target_tmdb:
+                    continue
+
             # 1. 季号匹配
             if target_season is not None:
                 item_seasons = parse_season_str(item.get("seasons"))
@@ -387,9 +551,11 @@ class MoviePilotClient:
     async def clear_transfer_history_for_episodes(
         self,
         title: str,
-        season: int,
+        season: int | None = None,
         episodes: set[int] | list[int] | None = None,
         explicit_only: bool = False,
+        tmdb_id: int | str | None = None,
+        title_aliases: list[str] | None = None,
     ) -> dict[str, Any]:
         """针对指定剧集与评估下载的集数，查找并【仅删除转移记录】（绝对不删实体文件）。
 
@@ -402,6 +568,8 @@ class MoviePilotClient:
             season=season,
             episodes=target_eps,
             explicit_only=explicit_only,
+            tmdb_id=tmdb_id,
+            title_aliases=title_aliases,
         )
         protected_count = 0
         if explicit_only and target_eps:
@@ -410,6 +578,8 @@ class MoviePilotClient:
                 season=season,
                 episodes=target_eps,
                 explicit_only=False,
+                tmdb_id=tmdb_id,
+                title_aliases=title_aliases,
             )
             matched_ids = {item.get("id") for item in conflicting if item.get("id") is not None}
             protected_count = sum(1 for item in broad if item.get("id") not in matched_ids)

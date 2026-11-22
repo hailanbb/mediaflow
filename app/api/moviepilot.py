@@ -125,74 +125,171 @@ class BatchUpdateStatusRequest(BaseModel):
 
 class SubscriptionCleanPreviewRequest(BaseModel):
     media_type: str = "all"  # "all" | "tv" | "movie"
-    mode: str = "safe"       # tv: "safe" | "short_tv" | "stalled" | "deep"
-                             # movie: "safe" | "old_zombie" | "douban" | "deep"
+    mode: str = "safe"       # tv: "safe" | "never_downloaded" | "partial_stalled" | "short_tv" | "low_quality" | "stalled" | "deep"
+                             # movie: "safe" | "old_zombie" | "low_quality" | "douban" | "deep"
+
+
+class SubscriptionCd2SyncRequest(BaseModel):
+    scope: str = "all"  # "all" | "tv" | "movie"
+
+
+class UnifiedSubscriptionQueryRequest(BaseModel):
+    search_resources: bool = True
+    reuse_resource_cache: bool = True
+
+
+class BatchResourceAuditRequest(BaseModel):
+    media_type: str = "tv"           # "tv" | "movie"
+    bucket: str = "partial_stalled"  # tv: "partial_stalled" | "never_downloaded" | "all_stalled" ; movie: "old_zombie" | "never_downloaded"
+    sub_ids: list[int] | None = None
+    limit: int = 40
+
+
+class BatchSubscriptionGapFillRequest(BaseModel):
+    audit_id: str | None = "unified"
+    sub_ids: list[int]
 
 
 @router.get("/subscriptions")
-async def list_subscriptions(media_type: str | None = None) -> dict:
-    """获取 MP 订阅列表并附加规则引擎智能诊断（支持电影/电视剧分离）。"""
+async def list_subscriptions(
+    media_type: str | None = None,
+    cached_only: bool = False,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """获取订阅治理数据（支持 cached_only=True 秒读上次统一查询快照，绝不自动触发耗时远程请求）。"""
+    from app.services.subscription_governance_service import (
+        assemble_subscriptions_payload,
+        get_cached_or_empty_subscriptions_payload,
+    )
+    if cached_only:
+        return await get_cached_or_empty_subscriptions_payload(db, media_type=media_type)
+
     _check_mp_configured()
     mp = MoviePilotClient()
     try:
-        subs = await mp.list_subscriptions()
-        eval_result = evaluate_subscriptions(subs)
-        
-        # 组装标准化输出
-        items_out = []
-        for s, diag in zip(subs, eval_result["items"]):
-            if media_type and diag.media_type != media_type:
-                continue
-
-            items_out.append({
-                "id": diag.sub_id,
-                "name": diag.name,
-                "year": diag.year,
-                "media_type": diag.media_type,
-                "season": diag.season,
-                "total_episodes": diag.total_episodes,
-                "current_episodes": diag.completed_episodes,
-                "lack_episodes": diag.lack_episodes,
-                "state": diag.state,
-                "username": diag.username,
-                "tmdb_id": s.get("tmdbid") or s.get("tmdb_id"),
-                "poster": s.get("backdrop") or s.get("poster") or "",
-                
-                # 智能清理决策字段
-                "clean_eligible": diag.clean_eligible,
-                "clean_confidence": diag.clean_confidence,
-                "clean_rule": diag.clean_rule,
-                "clean_rule_name": diag.clean_rule_name,
-                "clean_reason": diag.clean_reason,
-                "days_inactive": diag.days_inactive,
-                "created_days_ago": diag.created_days_ago,
-                "is_protected": diag.is_protected,
-                "is_short_tv": diag.is_short_tv,
-                "is_douban_sync": diag.is_douban_sync,
-                "release_stage": diag.release_stage,
-                "in_library_status": diag.in_library_status,
-                "version_target_satisfied": diag.version_target_satisfied,
-            })
-
-        # 统计汇总
-        overall = eval_result["overall"]
-        tv_stats = eval_result["tv"]
-        movie_stats = eval_result["movie"]
-
-        return {
-            "overall": overall,
-            "tv": tv_stats,
-            "movie": movie_stats,
-            # 兼容字段
-            "total": overall["total"],
-            "high_confidence_count": overall["high"],
-            "medium_confidence_count": overall["medium"],
-            "protected_count": overall["protected"],
-            "clean_eligible_total": overall["clean_eligible"],
-            "subscriptions": items_out,
-        }
+        raw_subs = await mp.list_subscriptions()
+        payload = await assemble_subscriptions_payload(db, raw_subs, save_as_snapshot=True)
+        if media_type:
+            payload = dict(payload)
+            payload["subscriptions"] = [
+                x for x in payload["subscriptions"] if x.get("media_type") == media_type
+            ]
+        return payload
     finally:
         await mp.close()
+
+
+@router.post("/subscriptions/unified-query")
+async def trigger_unified_subscriptions_query(
+    body: UnifiedSubscriptionQueryRequest | None = None,
+) -> dict:
+    """启动统一三阶段订阅数据采集流水线（MoviePilot 订阅 + CD2 实盘库存 + 断更/老片站点补缺资源）。"""
+    _check_mp_configured()
+    from app.database import async_session
+    from app.services.subscription_governance_service import start_unified_subscription_query
+    search_res = True if body is None else bool(body.search_resources)
+    reuse_cache = True if body is None else bool(body.reuse_resource_cache)
+    return start_unified_subscription_query(
+        async_session,
+        search_resources=search_res,
+        reuse_resource_cache=reuse_cache,
+    )
+
+
+@router.get("/subscriptions/unified-query/status")
+async def get_unified_subscriptions_query_status(
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """查询统一三阶段订阅数据采集进度与快照版本号。"""
+    from app.services.subscription_governance_service import (
+        get_unified_query_status,
+        load_unified_snapshot,
+    )
+    await load_unified_snapshot(db)
+    return get_unified_query_status()
+
+
+@router.post("/subscriptions/unified-query/abort")
+async def abort_unified_subscriptions_query() -> dict:
+    """停止进行中的统一查询（保留已采集的 MoviePilot、CD2 与站点资源数据）。"""
+    from app.services.subscription_governance_service import abort_unified_subscription_query
+    return abort_unified_subscription_query()
+
+
+@router.get("/subscriptions/batch-action/status")
+async def get_subscription_batch_action_status() -> dict:
+    """查询当前批量操作（批量取消订阅 / 批量补缺下载 / 批量变更状态）的实时进度。"""
+    from app.services.subscription_governance_service import get_batch_action_status
+    return get_batch_action_status()
+
+
+@router.post("/subscriptions/sync-cd2")
+async def sync_subscriptions_cd2(body: SubscriptionCd2SyncRequest | None = None) -> dict:
+    """触发后台异步 CD2 全盘实盘库存同步（电影入库判定与剧集实存集数均以 CD2 为准）。"""
+    _check_mp_configured()
+    from app.database import async_session
+    from app.services.subscription_cd2_index import trigger_cd2_sync_background
+    scope = (body.scope if body else "all") or "all"
+    return trigger_cd2_sync_background(async_session, scope=scope)
+
+
+@router.get("/subscriptions/sync-cd2/status")
+async def get_subscriptions_cd2_sync_status(db: AsyncSession = Depends(get_db)) -> dict:
+    """查询 CD2 实盘库存同步任务进度与当前持久化快照概要。"""
+    from app.services.subscription_cd2_index import get_cd2_sync_status, load_cd2_snapshot
+    await load_cd2_snapshot(db)
+    return get_cd2_sync_status()
+
+
+@router.post("/subscriptions/batch-resource-audit")
+async def start_subscription_batch_audit(
+    body: BatchResourceAuditRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """启动异步批量资源梳理（复用补缺选种引擎，筛查断更停滞剧集或往年老片死种的可用资源）。"""
+    _check_mp_configured()
+    from app.database import async_session
+    from app.services.subscription_governance_service import start_batch_resource_audit
+    return await start_batch_resource_audit(
+        db,
+        async_session,
+        media_type=body.media_type,
+        bucket=body.bucket,
+        sub_ids=body.sub_ids,
+        limit=body.limit,
+    )
+
+
+@router.get("/subscriptions/batch-resource-audit/{audit_id}")
+async def poll_subscription_batch_audit(audit_id: str) -> dict:
+    """轮询批量资源梳理进度与分组结果（可补缺 vs 无源待退订）。"""
+    from app.services.subscription_governance_service import get_batch_audit_status
+    res = get_batch_audit_status(audit_id)
+    if res is None:
+        raise HTTPException(404, "未找到对应的梳理会话")
+    return res
+
+
+@router.post("/subscriptions/batch-resource-audit/{audit_id}/abort")
+async def abort_subscription_batch_audit_endpoint(audit_id: str) -> dict:
+    """优雅中止进行中的批量资源梳理任务，已扫出结果完整保留。"""
+    from app.services.subscription_governance_service import abort_batch_resource_audit
+    return abort_batch_resource_audit(audit_id)
+
+
+@router.post("/subscriptions/batch-gap-fill-push")
+async def push_subscription_batch_gap_fill(
+    body: BatchSubscriptionGapFillRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """对批量梳理筛出的合格作品，一键批量推送补缺下载至 MoviePilot。"""
+    _check_mp_configured()
+    from app.services.subscription_governance_service import execute_batch_subscription_gap_fill
+    return await execute_batch_subscription_gap_fill(
+        db,
+        audit_id=body.audit_id,
+        sub_ids=body.sub_ids,
+    )
 
 
 @router.post("/subscriptions/{sub_id}/status", response_model=StatusResponse)
@@ -216,6 +313,8 @@ async def update_single_subscription_status(
         )
         db.add(op_log)
         await db.commit()
+        from app.services.subscription_governance_service import mutate_unified_snapshot_on_state_change
+        await mutate_unified_snapshot_on_state_change(db, [sub_id], body.state)
         return StatusResponse(ok=True, message=f"已成功将订阅 #{sub_id} 变更为 {state_name}")
     except Exception as exc:
         return StatusResponse(ok=False, message=f"变更订阅状态失败: {exc}")
@@ -235,20 +334,51 @@ async def batch_update_subscription_status(
     _check_mp_configured()
     mp = MoviePilotClient()
     from app.models.operation import OperationLog
+    from app.services.subscription_governance_service import (
+        mutate_unified_snapshot_on_state_change,
+        update_batch_action_progress,
+    )
     success_count = 0
     fail_count = 0
     errors: list[str] = []
+    total_count = len(body.sub_ids)
+    state_name = "暂停观察 (S)" if body.state == "S" else ("活跃追更 (R)" if body.state == "R" else f"待定 ({body.state})")
+
+    update_batch_action_progress(
+        action_type="status_update",
+        action_label=f"批量设为{state_name}",
+        status="running",
+        total=total_count,
+        processed=0,
+        success_count=0,
+        fail_count=0,
+        progress_pct=5,
+        current_title="",
+        message=f"正在批量更新 {total_count} 项订阅状态为 {state_name}...",
+    )
 
     try:
-        for sid in body.sub_ids:
+        for idx, sid in enumerate(body.sub_ids):
+            update_batch_action_progress(
+                processed=idx,
+                current_title=f"订阅 #{sid}",
+                progress_pct=8 + int(88 * idx / max(1, total_count)),
+                message=f"正在变更状态 ({idx + 1}/{total_count})：订阅 #{sid}...",
+            )
             try:
                 await mp.update_subscription_status(sid, body.state)
                 success_count += 1
             except Exception as e:
                 fail_count += 1
                 errors.append(f"订阅 #{sid}: {e}")
+            update_batch_action_progress(
+                processed=idx + 1,
+                success_count=success_count,
+                fail_count=fail_count,
+                progress_pct=10 + int(88 * (idx + 1) / max(1, total_count)),
+                message=f"已变更状态 ({idx + 1}/{total_count}) · 成功 {success_count} / 失败 {fail_count}",
+            )
 
-        state_name = "暂停观察 (S)" if body.state == "S" else ("活跃追更 (R)" if body.state == "R" else f"待定 ({body.state})")
         if success_count > 0:
             op_log = OperationLog(
                 action="batch_update_subscription_status",
@@ -257,26 +387,47 @@ async def batch_update_subscription_status(
             )
             db.add(op_log)
             await db.commit()
+            await mutate_unified_snapshot_on_state_change(db, body.sub_ids, body.state)
 
         msg = f"批量变更状态完成：成功 {success_count} 项设置为 {state_name}"
         if fail_count > 0:
             msg += f"，失败 {fail_count} 项"
+        update_batch_action_progress(
+            status="completed",
+            processed=total_count,
+            success_count=success_count,
+            fail_count=fail_count,
+            progress_pct=100,
+            message=msg,
+        )
         return StatusResponse(ok=success_count > 0, message=msg)
     finally:
         await mp.close()
 
 
 @router.get("/subscriptions/{sub_id}/mediaserver-check")
-async def check_subscription_mediaserver(sub_id: int) -> dict:
-    """实时核查单个订阅在媒体服务器中的入库实情（区分电视剧季集映射与电影入库）。"""
+async def check_subscription_mediaserver(
+    sub_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """实时核查单个订阅的入库实情（优先以 CD2 实盘为准，无 CD2 配置时降级至媒体服务器）。"""
     _check_mp_configured()
+    from app.services.subscription_cd2_index import check_single_subscription_cd2
     from app.services.subscription_service import subscription, is_movie_sub
+    settings = get_settings()
     mp = MoviePilotClient()
     try:
         sub = await subscription(mp, sub_id)
         if not sub:
             raise HTTPException(404, "订阅不存在")
 
+        # 优先执行 CD2 实盘核验（2.4 & 3.1：以 CD2 为准）
+        if settings.cd2_url and (settings.source_root or settings.archive_root):
+            cd2_res = await check_single_subscription_cd2(db, sub)
+            if cd2_res.get("checked"):
+                return cd2_res
+
+        # 兜底：无 CD2 配置时查询 MoviePilot 媒体服务器索引
         tid = int(sub.get("tmdbid") or sub.get("tmdb_id") or 0)
         title = str(sub.get("name") or sub.get("title") or "")
         year = str(sub.get("year") or "")
@@ -289,6 +440,7 @@ async def check_subscription_mediaserver(sub_id: int) -> dict:
             chk = await mp.check_mediaserver_movie_exists(tid, title=title, year=year)
             return {
                 "ok": chk.get("checked", False),
+                "source": "mediaserver",
                 "media_type": "movie",
                 "in_library": chk.get("exists", False),
                 "details": chk,
@@ -301,23 +453,29 @@ async def check_subscription_mediaserver(sub_id: int) -> dict:
             season_eps = eps_map.get(season, [])
             return {
                 "ok": chk.get("checked", False),
+                "source": "mediaserver",
                 "media_type": "tv",
                 "season": season,
                 "in_library_episodes": season_eps,
                 "count": len(season_eps),
-                "message": f"S{str(season).padStart if False else str(season).zfill(2)} 已入库 {len(season_eps)} 集" if season_eps else "媒体服务器中未见该季入库集数",
+                "message": f"S{str(season).zfill(2)} 已入库 {len(season_eps)} 集" if season_eps else "媒体服务器中未见该季入库集数",
             }
     finally:
         await mp.close()
 
 
 @router.post("/subscriptions/clean-preview")
-async def preview_subscription_cleanup(body: SubscriptionCleanPreviewRequest) -> dict:
-    """生成订阅清理审计预案，按媒体类型（电视剧 vs 电影）与所选模式精准筛选。"""
+async def preview_subscription_cleanup(
+    body: SubscriptionCleanPreviewRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """生成订阅清理审计预案，按媒体类型（电视剧 vs 电影）与精细化策略模式筛选（叠加 CD2 实盘真相）。"""
     _check_mp_configured()
+    from app.services.subscription_cd2_index import enrich_subscriptions_with_cd2_and_cache
     mp = MoviePilotClient()
     try:
-        subs = await mp.list_subscriptions()
+        raw_subs = await mp.list_subscriptions()
+        subs, cd2_meta = await enrich_subscriptions_with_cd2_and_cache(db, raw_subs)
         eval_result = evaluate_subscriptions(subs)
 
         matched = []
@@ -331,43 +489,53 @@ async def preview_subscription_cleanup(body: SubscriptionCleanPreviewRequest) ->
             # 2. 差异化策略规则匹配
             if body.media_type == "movie":
                 if body.mode == "safe":
-                    # 仅已完成入库电影 (场景 F01, F02, F10)
-                    mode_desc = "电影安全清理 (仅已核实入库完成)"
+                    mode_desc = "电影安全清理 (CD2 核实已入库完成)"
                     if diag.clean_rule == "completed":
                         matched.append(diag)
                 elif body.mode == "old_zombie":
-                    # 仅往年老片长期无源死种 (场景 F03, F14)
-                    mode_desc = "往年下映老片无源清理"
-                    if diag.clean_rule == "zombie":
+                    mode_desc = "往年老片无源死种清理 (建议先筛查可用资源)"
+                    if diag.clean_rule in ("zombie", "douban_stale"):
+                        matched.append(diag)
+                elif body.mode == "low_quality":
+                    mode_desc = "异常特征电影清理 (无封面/繁体/小语种/无中文名)"
+                    if (diag.clean_rule == "low_quality" or (diag.is_low_quality and diag.clean_rule != "completed")) and not diag.is_protected:
                         matched.append(diag)
                 elif body.mode == "douban":
-                    # 豆瓣榜单推选无源
-                    mode_desc = "豆瓣推选长期无源清理"
+                    mode_desc = "榜单同步长期无源清理"
                     if diag.is_douban_sync and diag.clean_rule in ("douban_stale", "zombie", "completed"):
                         matched.append(diag)
-                else:  # deep 电影全量建议清理 (严格排除待映保护与手动收藏意图)
-                    mode_desc = "电影深度清理 (已入库 + 往年死种，锁定待映与收藏)"
-                    if diag.clean_rule in ("completed", "zombie", "douban_stale") and not diag.is_protected:
+                else:  # deep
+                    mode_desc = "电影深度清理 (已入库 + 异常特征 + 往年死种，锁定待映与收藏)"
+                    if diag.clean_rule in ("completed", "zombie", "douban_stale", "low_quality") and not diag.is_protected:
                         matched.append(diag)
 
             elif body.media_type == "tv":
                 if body.mode == "safe":
-                    # 仅全季完结无缺集 (场景 T01, T02)
-                    mode_desc = "电视剧安全清理 (仅全季已齐完结)"
+                    mode_desc = "电视剧安全清理 (CD2 全季已齐完结)"
                     if diag.clean_rule == "completed":
                         matched.append(diag)
+                elif body.mode == "never_downloaded":
+                    mode_desc = "零进度死种清理 (自订阅起实存 0 集)"
+                    if diag.clean_rule == "zombie":
+                        matched.append(diag)
+                elif body.mode == "partial_stalled":
+                    mode_desc = "部分已下·断更停滞 (强烈建议先用补缺模块批量梳理)"
+                    if diag.clean_rule == "stalled":
+                        matched.append(diag)
                 elif body.mode == "short_tv":
-                    # 仅短剧/微短剧虚标停滞 (场景 T06)
-                    mode_desc = "短剧/微短剧停滞清理"
+                    mode_desc = "微短剧/短剧停滞清理"
                     if diag.clean_rule == "short_tv_stalled":
                         matched.append(diag)
+                elif body.mode == "low_quality":
+                    mode_desc = "异常特征剧集清理 (无封面/繁体/小语种/无中文名)"
+                    if (diag.clean_rule == "low_quality" or (diag.is_low_quality and diag.clean_rule != "completed")) and not diag.is_protected:
+                        matched.append(diag)
                 elif body.mode == "stalled":
-                    # 仅正剧中途断更停滞
-                    mode_desc = "剧集中途断更停滞清理"
+                    mode_desc = "剧集断更与零进度死种清理"
                     if diag.clean_rule in ("stalled", "zombie"):
                         matched.append(diag)
-                else:  # deep 电视剧全量建议清理 (排除连载中和洗版保护)
-                    mode_desc = "电视剧深度清理 (全季完结 + 短剧停滞 + 断更停滞)"
+                else:  # deep
+                    mode_desc = "电视剧深度清理 (全季完结 + 异常特征 + 零进度死种 + 短剧停滞)"
                     if diag.clean_confidence in ("high", "medium") and not diag.is_protected:
                         matched.append(diag)
 
@@ -377,7 +545,7 @@ async def preview_subscription_cleanup(body: SubscriptionCleanPreviewRequest) ->
                     if diag.clean_confidence == "high":
                         matched.append(diag)
                 else:
-                    mode_desc = "全局深度清理 (含停滞与往年死种，保护新片与连载)"
+                    mode_desc = "全局深度清理 (含停滞、异常特征与往年死种，保护新片与连载)"
                     if diag.clean_confidence in ("high", "medium") and not diag.is_protected:
                         matched.append(diag)
 
@@ -407,12 +575,24 @@ async def preview_subscription_cleanup(body: SubscriptionCleanPreviewRequest) ->
                 "clean_rule_name": m.clean_rule_name,
                 "clean_reason": m.clean_reason,
                 "is_short_tv": m.is_short_tv,
+                "short_drama_reason": m.short_drama_reason,
                 "username": m.username,
                 "release_stage": m.release_stage,
                 "in_library_status": m.in_library_status,
                 "total_episodes": m.total_episodes,
                 "completed_episodes": m.completed_episodes,
                 "lack_episodes": m.lack_episodes,
+                "stalled_kind": m.stalled_kind,
+                "can_gap_fill": m.can_gap_fill,
+                "is_low_quality": m.is_low_quality,
+                "low_quality_flags": m.low_quality_flags,
+                "low_quality_reasons": m.low_quality_reasons,
+                "data_source": m.data_source,
+                "cd2_verified": m.cd2_verified,
+                "cd2_source_episodes": m.cd2_source_episodes,
+                "cd2_archive_episodes": m.cd2_archive_episodes,
+                "cd2_paths": m.cd2_paths,
+                "mp_completed_episodes": m.mp_completed_episodes,
                 "progress": f"{m.completed_episodes}/{m.total_episodes or '?'}" if m.media_type == "tv" else (m.year or "电影"),
             }
             for m in matched
@@ -424,6 +604,7 @@ async def preview_subscription_cleanup(body: SubscriptionCleanPreviewRequest) ->
             "mode_name": mode_desc,
             "matched_count": len(matched),
             "total_evaluated": len(eval_result["items"]),
+            "cd2_meta": cd2_meta,
             "to_clean": clean_items,
             "subscriptions": clean_items,  # 兼容字段
             "to_delete": clean_items,      # 兼容字段
@@ -444,20 +625,41 @@ async def batch_delete_subscriptions(
 
     _check_mp_configured()
     from app.models.operation import OperationLog
+    from app.services.subscription_governance_service import (
+        mutate_unified_snapshot_on_delete,
+        update_batch_action_progress,
+    )
     mp = MoviePilotClient()
     success_count = 0
     fail_count = 0
     errors: list[str] = []
+    total_count = len(body.sub_ids)
+
+    update_batch_action_progress(
+        action_type="unsubscribe",
+        action_label="批量取消订阅",
+        status="running",
+        total=total_count,
+        processed=0,
+        success_count=0,
+        fail_count=0,
+        progress_pct=5,
+        current_title="",
+        message=f"正在准备批量取消 {total_count} 项订阅，正在同步校验订阅状态...",
+    )
 
     try:
-        # 获取当前订阅列表建立 id -> name 映射
+        # 一次性获取当前订阅列表建立 id -> sub_dict 映射（避免在循环中重复请求 N 次 list_subscriptions）
         sub_name_map: dict[int, str] = {}
+        sub_obj_map: dict[int, dict] = {}
         try:
             current_subs = await mp.list_subscriptions()
             for cs in current_subs:
-                cs_id = cs.get("id")
+                cs_id = cs.get("id") or cs.get("sub_id")
                 if cs_id is not None:
-                    sub_name_map[int(cs_id)] = cs.get("name") or cs.get("title") or ""
+                    cid = int(cs_id)
+                    sub_obj_map[cid] = cs
+                    sub_name_map[cid] = cs.get("name") or cs.get("title") or ""
         except Exception as map_err:
             log.warning("获取订阅列表映射失败: %s", map_err)
 
@@ -466,10 +668,16 @@ async def batch_delete_subscriptions(
                 sub_name_map.get(sid)
                 or (body.titles[idx] if body.titles and idx < len(body.titles) else f"订阅#{sid}")
             )
+            update_batch_action_progress(
+                processed=idx,
+                current_title=title,
+                progress_pct=10 + int(86 * idx / max(1, total_count)),
+                message=f"正在取消订阅 ({idx + 1}/{total_count})：《{title}》...",
+            )
             mp_deleted = False
             try:
                 from app.services.subscription_service import subscription
-                current_sub = await subscription(mp, sid)
+                current_sub = sub_obj_map.get(int(sid)) if sub_obj_map else await subscription(mp, sid)
                 if not current_sub or (not getattr(body, "force", False) and diagnose_subscription(current_sub).is_protected):
                     raise ValueError("订阅已不存在或处于保护状态，请重新核查")
                 await mp.delete_subscription(sid)
@@ -483,32 +691,53 @@ async def batch_delete_subscriptions(
                 success_count += 1
             except Exception as e:
                 if mp_deleted:
-                    # MP 已成功退订，但本地数据库审计写入异常，避免用户误判未完成而重复提交
                     success_count += 1
                     errors.append(f"退订 {title} 在 MP 已生效，但本地审计日志写入失败: {e}")
                 else:
                     fail_count += 1
                     errors.append(f"退订 {title} 失败: {e}")
 
+            update_batch_action_progress(
+                processed=idx + 1,
+                success_count=success_count,
+                fail_count=fail_count,
+                progress_pct=12 + int(86 * (idx + 1) / max(1, total_count)),
+                message=f"已取消订阅 ({idx + 1}/{total_count})：《{title}》 (成功 {success_count} · 失败 {fail_count})",
+            )
+
         if success_count > 0:
             await db.commit()
+            await mutate_unified_snapshot_on_delete(db, body.sub_ids)
 
         msg = f"批量清理完成：成功退订 {success_count} 项"
         if fail_count > 0:
             msg += f"，失败 {fail_count} 项"
 
+        update_batch_action_progress(
+            status="completed",
+            processed=total_count,
+            success_count=success_count,
+            fail_count=fail_count,
+            progress_pct=100,
+            message=msg,
+        )
         return StatusResponse(ok=success_count > 0, message=msg)
     finally:
         await mp.close()
 
 
 @router.delete("/subscriptions/{sub_id}", response_model=StatusResponse)
-async def delete_subscription(sub_id: int) -> StatusResponse:
+async def delete_subscription(
+    sub_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> StatusResponse:
     """取消指定订阅。"""
     _check_mp_configured()
     mp = MoviePilotClient()
     try:
         await mp.delete_subscription(sub_id)
+        from app.services.subscription_governance_service import mutate_unified_snapshot_on_delete
+        await mutate_unified_snapshot_on_delete(db, [sub_id])
         return StatusResponse(ok=True, message=f"订阅 {sub_id} 已取消")
     except Exception as e:
         return StatusResponse(ok=False, message=str(e))
@@ -543,18 +772,26 @@ class TransferRepairScanRequest(BaseModel):
     page_size: int = 50
 
 
+class TransferRepairBaselineResetRequest(BaseModel):
+    clear_existing_items: bool = True
+    custom_baseline_id: int | None = None
+
+
 class TransferRepairExecuteRequest(BaseModel):
     item_ids: list[str]
+    skip_preview: bool = False
 
 
 class TransferRepairPlanUpdateRequest(BaseModel):
     title: str | None = None
     media_type: str | None = None
+    tmdb_id: int | None = None
     season_number: int | None = None
     episode_numbers: list[int] | None = None
     part: str | None = None
     is_special: bool | None = None
     special_type: str | None = None
+    special_handling: str | None = "standard"
     remember_scope: str | None = None
     numbering_mode: str | None = "standard"
     episode_offset: int | None = 0
@@ -586,7 +823,7 @@ async def scan_transfer_repair(
     req: TransferRepairScanRequest | None = None,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """启动 MoviePilot 整理失败扫描并执行智能诊断 (R01, R02, R29)。"""
+    """启动 MoviePilot 整理失败扫描并执行真实存储核查与智能诊断 (R01, R02, R29)。"""
     from app.services.transfer_repair_service import scan_new_failures
     _check_mp_configured()
     mp = MoviePilotClient()
@@ -598,11 +835,31 @@ async def scan_transfer_repair(
         await mp.close()
 
 
+@router.post("/transfer-repair/baseline/reset")
+async def reset_transfer_repair_baseline_endpoint(
+    req: TransferRepairBaselineResetRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """重新锚定接管基线至 MoviePilot 最新失败 ID（可同步清理误导入旧记录）。"""
+    from app.services.transfer_repair_service import reset_baseline
+    _check_mp_configured()
+    mp = MoviePilotClient()
+    try:
+        clear_items = req.clear_existing_items if req else True
+        custom_id = req.custom_baseline_id if req else None
+        res = await reset_baseline(db, mp, clear_existing_items=clear_items, custom_baseline_id=custom_id)
+        if not res.get("ok"):
+            raise HTTPException(502, res.get("message") or "基线重设失败")
+        return res
+    finally:
+        await mp.close()
+
+
 @router.get("/transfer-repair/summary")
 async def get_transfer_repair_summary_endpoint(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """获取整理修复仪表盘统计数据 (R01, R29)。"""
+    """获取整理修复仪表盘统计数据与基线健康度 (R01, R29)。"""
     from app.services.transfer_repair_service import get_repair_summary
     mp = MoviePilotClient() if get_settings().mp_url else None
     try:
@@ -617,13 +874,22 @@ async def list_transfer_repair_items(
     tab: str = "pending",
     category: str | None = None,
     keyword: str | None = None,
-    limit: int = 50,
+    group_by: str = "work",
+    limit: int = 100,
     offset: int = 0,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """获取整理修复项列表。"""
+    """获取整理修复项列表与作品/故障组聚合视图。"""
     from app.services.transfer_repair_service import get_repair_items
-    return await get_repair_items(db, tab=tab, category=category, keyword=keyword, limit=limit, offset=offset)
+    return await get_repair_items(
+        db,
+        tab=tab,
+        category=category,
+        keyword=keyword,
+        group_by=group_by,
+        limit=limit,
+        offset=offset,
+    )
 
 
 @router.get("/transfer-repair/items/{item_id}")
@@ -631,7 +897,7 @@ async def get_transfer_repair_item_detail(
     item_id: str,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """获取单个修复项详情、证据快照与计划预览。"""
+    """获取单个修复项完整详情、原识别与新识别对比、真实证据快照与核验进度。"""
     from app.models.transfer_repair import TransferRepairItem
     item = await db.get(TransferRepairItem, item_id)
     if not item:
@@ -641,6 +907,15 @@ async def get_transfer_repair_item_detail(
         "source_path": item.source_path,
         "file_basename": item.file_basename,
         "file_size": item.file_size,
+        "src_storage": item.src_storage or item.storage or "local",
+        "dest_storage": item.dest_storage or item.target_storage or "",
+        "latest_history_id": item.latest_history_id,
+        "history_ids": json.loads(item.mp_history_ids_json or "[]"),
+        "mp_title": item.mp_title,
+        "mp_seasons": item.mp_seasons,
+        "mp_episodes": item.mp_episodes,
+        "mp_mode": item.mp_mode,
+        "mp_date": item.mp_date,
         "title": item.title,
         "media_type": item.media_type,
         "tmdb_id": item.tmdb_id,
@@ -649,19 +924,76 @@ async def get_transfer_repair_item_detail(
         "part": item.part,
         "is_special": item.is_special,
         "special_type": item.special_type,
+        "target_path": item.target_path,
         "status": item.status,
         "error_category": item.error_category,
         "main_block_reason": item.main_block_reason,
+        "failure_group_key": item.failure_group_key,
         "raw_error": item.raw_error,
         "resolution_code": item.resolution_code,
         "skip_reason": item.skip_reason,
         "plan": json.loads(item.plan_json or "{}"),
         "plan_hash": item.plan_hash,
+        "evidence": json.loads(item.evidence_json or "{}"),
+        "target_verify": json.loads(item.target_verify_json or "{}"),
+        "preview": json.loads(item.preview_json or "{}"),
+        "last_execution": json.loads(item.last_execution_json or "{}"),
+        "verification": json.loads(item.verification_json or "{}"),
         "is_protected": item.is_protected,
         "retry_count": item.retry_count,
+        "submitted_at": item.submitted_at.isoformat() if item.submitted_at else None,
+        "resolved_at": item.resolved_at.isoformat() if item.resolved_at else None,
         "created_at": item.created_at.isoformat() if item.created_at else None,
         "updated_at": item.updated_at.isoformat() if item.updated_at else None,
     }
+
+
+@router.post("/transfer-repair/items/{item_id}/recheck")
+async def recheck_transfer_repair_item_endpoint(
+    item_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """对单条修复项执行只读重诊断（不等同重新整理，第 10.3 节）。"""
+    from app.services.transfer_repair_service import recheck_single_item
+    _check_mp_configured()
+    mp = MoviePilotClient()
+    try:
+        res = await recheck_single_item(db, mp, item_id)
+        if not res.get("ok"):
+            raise HTTPException(400, res.get("message"))
+        return res
+    finally:
+        await mp.close()
+
+
+@router.post("/transfer-repair/items/{item_id}/preview")
+async def preview_transfer_repair_item_endpoint(
+    item_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """实时调用 MoviePilot preview=true 生成逐文件差异预览（R17）。"""
+    from app.services.transfer_repair_service import preview_repair_item
+    _check_mp_configured()
+    mp = MoviePilotClient()
+    try:
+        return await preview_repair_item(db, mp, item_id)
+    finally:
+        await mp.close()
+
+
+@router.post("/transfer-repair/items/{item_id}/verify")
+async def verify_transfer_repair_item_endpoint(
+    item_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """手动触发已提交任务的落地核验（检查 MP 历史与目标存储实物，第 7.3 节）。"""
+    from app.services.transfer_repair_service import verify_repair_item
+    _check_mp_configured()
+    mp = MoviePilotClient()
+    try:
+        return await verify_repair_item(db, mp, item_id)
+    finally:
+        await mp.close()
 
 
 @router.post("/transfer-repair/items/{item_id}/plan")
@@ -683,12 +1015,12 @@ async def execute_transfer_repairs(
     req: TransferRepairExecuteRequest,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """批量提交明确计划执行整理并验证 (R03, R16)。"""
+    """批量提交明确计划执行预览校验、整理并进入落地核验 (R03, R16, R17)。"""
     from app.services.transfer_repair_service import execute_repair_plans
     _check_mp_configured()
     mp = MoviePilotClient()
     try:
-        return await execute_repair_plans(db, mp, req.item_ids)
+        return await execute_repair_plans(db, mp, req.item_ids, skip_preview=req.skip_preview)
     finally:
         await mp.close()
 
@@ -708,7 +1040,8 @@ async def toggle_item_protect(
         item.status = "protected"
         item.main_block_reason = "用户已手动设置保护，暂停自动修复"
     else:
-        item.status = "ready" if item.plan_hash else "diagnosing"
+        plan = json.loads(item.plan_json or "{}")
+        item.status = "ready" if plan.get("safe_to_execute") else "diagnosing"
     item.updated_at = datetime.now(timezone.utc)
     await db.commit()
     return {"ok": True, "is_protected": item.is_protected, "status": item.status}
@@ -718,12 +1051,20 @@ async def toggle_item_protect(
 async def get_transfer_repair_settings(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """获取媒体整理自动化设置与基线。"""
+    """获取媒体整理自动化设置与基线（始终携带 mp_client 防止 0 基线固化）。"""
     from app.services.transfer_repair_service import get_or_create_baseline
-    baseline = await get_or_create_baseline(db)
+    mp = MoviePilotClient() if get_settings().mp_url else None
+    try:
+        baseline = await get_or_create_baseline(db, mp)
+    finally:
+        if mp:
+            await mp.close()
     return {
         "instance_id": baseline.instance_id,
+        "baseline_status": baseline.baseline_status,
         "baseline_history_id": baseline.baseline_history_id,
+        "baseline_date": baseline.baseline_date,
+        "mp_version": baseline.mp_version,
         "takeover_at": baseline.takeover_at.isoformat() if baseline.takeover_at else None,
         "is_enabled": baseline.is_enabled,
         "auto_repair_enabled": baseline.auto_repair_enabled,
@@ -741,19 +1082,24 @@ async def update_transfer_repair_settings(
 ) -> dict[str, Any]:
     """更新媒体整理自动化设置。"""
     from app.services.transfer_repair_service import get_or_create_baseline
-    baseline = await get_or_create_baseline(db)
+    mp = MoviePilotClient() if get_settings().mp_url else None
+    try:
+        baseline = await get_or_create_baseline(db, mp)
+    finally:
+        if mp:
+            await mp.close()
     if req.is_enabled is not None:
         baseline.is_enabled = req.is_enabled
     if req.auto_repair_enabled is not None:
         baseline.auto_repair_enabled = req.auto_repair_enabled
     if req.max_concurrency is not None:
-        baseline.max_concurrency = req.max_concurrency
+        baseline.max_concurrency = max(1, min(int(req.max_concurrency), 5))
     if req.batch_quota is not None:
-        baseline.batch_quota = req.batch_quota
+        baseline.batch_quota = max(1, min(int(req.batch_quota), 50))
     if req.retry_budget is not None:
-        baseline.retry_budget = req.retry_budget
+        baseline.retry_budget = max(1, min(int(req.retry_budget), 5))
     if req.scan_interval_minutes is not None:
-        baseline.scan_interval_minutes = req.scan_interval_minutes
+        baseline.scan_interval_minutes = max(1, min(int(req.scan_interval_minutes), 1440))
     baseline.updated_at = datetime.now(timezone.utc)
     await db.commit()
     return {"ok": True, "message": "设置已保存"}
