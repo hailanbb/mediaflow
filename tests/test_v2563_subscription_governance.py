@@ -1295,6 +1295,137 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
         finally:
             sgs._audit_jobs.pop(fake_audit_id, None)
 
+    async def test_19_downloadable_cache_ttl_and_fallback_live_retry(self):
+        from datetime import datetime
+        from unittest.mock import AsyncMock, patch
+        from app.database import async_session
+        from app.services import subscription_governance_service as sgs
+
+        # 1. 校验 downloadable 缓存 4 小时 TTL 判定
+        now = datetime(2026, 11, 24, 14, 0, 0)
+        self.assertTrue(sgs._is_downloadable_cache_fresh({"checked_at": "2026-11-24 11:30:00"}, now=now))
+        self.assertFalse(sgs._is_downloadable_cache_fresh({"checked_at": "2026-11-23 10:39:58"}, now=now))
+        self.assertFalse(sgs._is_downloadable_cache_fresh({}, now=now))
+
+        # 2. 校验推送失败后自动实时重搜：剧 A 换到馒头重试成功并清 MP 转移记录；剧 B 重搜无源记录站点报错并更新缓存
+        fake_audit_id = "audit-test-v2572"
+        sgs._audit_jobs[fake_audit_id] = {
+            "items": [
+                {
+                    "id": 9301,
+                    "name": "冬去春来",
+                    "media_type": "tv",
+                    "tmdb_id": 291470,
+                    "season": 1,
+                    "total_episodes": 32,
+                    "missing_episodes": [31, 32],
+                    "cd2_verified": True,
+                    "audit_status": "downloadable",
+                    "_selected_payloads": [
+                        {
+                            "media_info": {"title": "冬去春来"},
+                            "torrent_info": {"site_name": "天空", "title": "Expired.HDSky.S01", "enclosure": "https://hdsky.me/download.php?id=605328&t=expired"},
+                        }
+                    ],
+                },
+                {
+                    "id": 9302,
+                    "name": "朱迪正义",
+                    "media_type": "tv",
+                    "tmdb_id": 114294,
+                    "season": 4,
+                    "total_episodes": 120,
+                    "missing_episodes": [107],
+                    "cd2_verified": True,
+                    "audit_status": "downloadable",
+                    "_selected_payloads": [
+                        {
+                            "media_info": {"title": "朱迪正义"},
+                            "torrent_info": {"site_name": "天空", "title": "Expired.Judy.S04", "enclosure": "https://hdsky.me/download.php?id=637319&t=expired"},
+                        }
+                    ],
+                },
+            ]
+        }
+
+        async def _mock_submit(m_info, t_info):
+            if "hdsky.me" in str(t_info.get("enclosure") or ""):
+                return {"success": False, "message": "种子下载失败或链接已过期"}
+            return {"success": True, "message": "已入列"}
+
+        async def _mock_reaudit(sub, **kwargs):
+            if int(sub.get("id") or 0) == 9301:
+                return {
+                    "id": 9301,
+                    "name": "冬去春来",
+                    "media_type": "tv",
+                    "tmdb_id": 291470,
+                    "season": 1,
+                    "audit_status": "downloadable",
+                    "plan_summary": "[馒头] 选定 1 个种子",
+                    "selected_torrents": [{"site_name": "馒头", "title": "Fresh.MTeam.S01"}],
+                    "checked_at": "2026-11-24 14:00:00",
+                    "_selected_payloads": [
+                        {
+                            "media_info": {"title": "冬去春来"},
+                            "torrent_info": {"site_name": "馒头", "title": "Fresh.MTeam.S01", "enclosure": "https://m-team.cc/dl?id=999"},
+                        }
+                    ],
+                }
+            return {
+                "id": 9302,
+                "name": "朱迪正义",
+                "media_type": "tv",
+                "tmdb_id": 114294,
+                "season": 4,
+                "audit_status": "no_resource",
+                "reason": "全网补缺站点未搜到 S04 种子",
+                "checked_at": "2026-11-24 14:00:00",
+                "_selected_payloads": [],
+            }
+
+        mp_mock = AsyncMock()
+        mp_mock.get_active_downloads = AsyncMock(return_value=[])
+        mp_mock.submit_download = AsyncMock(side_effect=_mock_submit)
+        mp_mock.clear_transfer_history_for_episodes = AsyncMock(return_value={"cleared_count": 2, "records": []})
+        mp_mock.close = AsyncMock()
+        tmdb_mock = AsyncMock()
+        tmdb_mock.close = AsyncMock()
+
+        try:
+            with (
+                patch("app.services.subscription_governance_service.MoviePilotClient", return_value=mp_mock),
+                patch("app.services.subscription_governance_service.TMDBClient", return_value=tmdb_mock),
+                patch("app.services.subscription_governance_service.resolve_category_gap_fill_sites", new=AsyncMock(return_value={"ready": True})),
+                patch("app.services.subscription_governance_service._audit_single_subscription_item", new=AsyncMock(side_effect=_mock_reaudit)),
+            ):
+                async with async_session() as db:
+                    res = await sgs.execute_batch_subscription_gap_fill(
+                        db, audit_id=fake_audit_id, sub_ids=[9301, 9302]
+                    )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["pushed_count"], 1)
+            self.assertEqual(res["retried_success_count"], 1)
+            self.assertEqual(res["failed_count"], 1)
+            self.assertEqual(res["cleared_transfer_count"], 2)
+            self.assertIn("缓存失效已自动重搜换种成功", res["message"])
+
+            by_id = {d["sub_id"]: d for d in res["details"]}
+            self.assertTrue(by_id[9301]["ok"])
+            self.assertTrue(by_id[9301]["retried_live"])
+            self.assertFalse(by_id[9302]["ok"])
+            self.assertIn("天空", by_id[9302]["sites"])
+            self.assertIn("种子下载失败或链接已过期", by_id[9302]["error"])
+            self.assertIn("实时重搜结果", by_id[9302]["error"])
+
+            # 前端报错透出函数守卫
+            html = (Path(__file__).resolve().parent.parent / "frontend" / "index.html").read_text(encoding="utf-8")
+            self.assertIn("_formatGapFillPushAlert", html)
+            self.assertIn("失败明细：", html)
+        finally:
+            sgs._audit_jobs.pop(fake_audit_id, None)
+
 
 if __name__ == "__main__":
     unittest.main()

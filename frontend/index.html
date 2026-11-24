@@ -9137,6 +9137,21 @@
       container.scrollTop = preserveScroll ? prevScrollTop : 0;
     }
 
+    function _formatGapFillPushAlert(res, fallbackMsg) {
+      const baseMsg = (res && res.message) || fallbackMsg || '推送完成';
+      const details = Array.isArray(res && res.details) ? res.details : [];
+      const failed = details.filter(d => d && d.ok === false);
+      if (failed.length === 0) return baseMsg;
+      const lines = failed.slice(0, 10).map(d => {
+        const siteTag = (Array.isArray(d.sites) && d.sites.length > 0) ? `[${d.sites.join('/')}] ` : '';
+        return `• ${d.name || ('#' + d.sub_id)} ${siteTag}：${d.error || 'MP 拒绝提交'}`;
+      });
+      if (failed.length > 10) {
+        lines.push(`... 另有 ${failed.length - 10} 部失败`);
+      }
+      return `${baseMsg}\n\n失败明细：\n${lines.join('\n')}`;
+    }
+
     async function pushSingleSubGapFill(subId) {
       const target = allSubscriptions.find(s => s.id === subId);
       const title = target ? target.name : `#${subId}`;
@@ -9146,7 +9161,7 @@
           method: 'POST',
           body: JSON.stringify({ audit_id: 'unified', sub_ids: [subId] })
         });
-        alert(res.message || '推送完成');
+        alert(_formatGapFillPushAlert(res, '推送完成'));
         await loadSubscriptions({ cachedOnly: true });
       } catch (e) {
         alert('补缺下载推送失败: ' + e.message);
@@ -10429,7 +10444,7 @@
           body: JSON.stringify({ audit_id: currentSubAuditId || 'unified', sub_ids: ids })
         });
         stopSubBatchActionPoll('subAuditProgressBox');
-        alert(res.message || '批量补缺推送完成');
+        alert(_formatGapFillPushAlert(res, '批量补缺推送完成'));
         auditSelectedDownloadIds.clear();
         if (!currentSubAuditId || currentSubAuditId === 'unified') {
           await loadSubscriptions({ cachedOnly: true });
