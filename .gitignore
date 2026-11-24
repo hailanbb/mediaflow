@@ -11,3 +11,5 @@ mf-probe-*/
 scratch/
 
 .test-deps/
+.wrangler/
+.dev.vars
