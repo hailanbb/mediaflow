@@ -216,6 +216,35 @@
     .dark .sub-pill-warn { background: rgba(69, 26, 3, 0.45); color: #fcd34d; border-color: #92400e; }
     .sub-pill-muted { background: #f1f5f9; color: #64748b; font-weight: 500; }
     .dark .sub-pill-muted { background: #1e293b; color: #94a3b8; }
+    .sub-pill-arch { background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe; font-weight: 600; }
+    .dark .sub-pill-arch { background: rgba(30, 27, 75, 0.6); color: #a5b4fc; border-color: #3730a3; }
+
+    .sub-cd2-paths { display: flex; flex-wrap: wrap; align-items: center; gap: 0.375rem; }
+    .sub-cd2-path-btn {
+      display: inline-flex; align-items: center; gap: 0.3rem; max-width: 100%;
+      padding: 0.175rem 0.5rem; border-radius: 0.375rem; font-size: 11px; line-height: 1.35;
+      border: 1px solid #e2e8f0; background: #f8fafc; color: #475569; cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+    .sub-cd2-path-btn:hover { background: #eef2ff; border-color: #c7d2fe; color: #3730a3; }
+    .dark .sub-cd2-path-btn { background: rgba(15, 23, 42, 0.7); border-color: #334155; color: #cbd5e1; }
+    .dark .sub-cd2-path-btn:hover { background: rgba(30, 27, 75, 0.65); border-color: #4f46e5; color: #c7d2fe; }
+    .sub-cd2-path-btn.is-copied { background: #ecfdf5; border-color: #6ee7b7; color: #047857; }
+    .dark .sub-cd2-path-btn.is-copied { background: rgba(2, 44, 34, 0.7); border-color: #059669; color: #6ee7b7; }
+    .sub-cd2-path-tag {
+      flex-shrink: 0; font-size: 10px; font-weight: 700; padding: 0 0.3rem; border-radius: 0.25rem;
+      background: #e2e8f0; color: #334155;
+    }
+    .dark .sub-cd2-path-tag { background: #1e293b; color: #cbd5e1; }
+    .sub-cd2-path-archive .sub-cd2-path-tag { background: #e0e7ff; color: #3730a3; }
+    .dark .sub-cd2-path-archive .sub-cd2-path-tag { background: rgba(49, 46, 129, 0.75); color: #c7d2fe; }
+    .sub-cd2-path-source .sub-cd2-path-tag { background: #d1fae5; color: #065f46; }
+    .dark .sub-cd2-path-source .sub-cd2-path-tag { background: rgba(6, 78, 59, 0.75); color: #6ee7b7; }
+    .sub-cd2-path-text {
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+    }
+    .sub-cd2-path-copy { flex-shrink: 0; font-size: 10px; opacity: 0.65; }
 
     .sub-conf {
       display: inline-flex; align-items: center; padding: 0.125rem 0.5rem; border-radius: 9999px;
@@ -8730,6 +8759,87 @@
       el.innerHTML = "";
     }
 
+    function _classifyCd2Path(rawPath) {
+      const p = String(rawPath || '').trim();
+      const srcRoot = String((subCd2Meta && subCd2Meta.source_root) || '').replace(/\/+$/, '');
+      const archRoot = String((subCd2Meta && subCd2Meta.archive_root) || '').replace(/\/+$/, '');
+
+      // 优先按长度降序匹配根目录（避免 /nas 误匹配 /nas.finish 前缀）
+      const candidates = [];
+      if (archRoot) candidates.push({ kind: 'archive', label: '归档库', root: archRoot });
+      if (srcRoot && srcRoot !== archRoot) candidates.push({ kind: 'source', label: '源目录', root: srcRoot });
+      candidates.sort((a, b) => b.root.length - a.root.length);
+
+      for (const c of candidates) {
+        if (p === c.root || p.startsWith(c.root + '/')) {
+          return {
+            kind: c.kind,
+            label: c.label,
+            relPath: p === c.root ? p : p.slice(c.root.length + 1),
+          };
+        }
+      }
+      if (/\.finish(\/|$)/i.test(p)) {
+        return { kind: 'archive', label: '归档库', relPath: p };
+      }
+      return { kind: 'cd2', label: 'CD2', relPath: p };
+    }
+
+    function _renderSubCd2PathsHtml(paths) {
+      if (!Array.isArray(paths) || paths.length === 0) return '';
+      const cleanPaths = [...new Set(paths.map(x => String(x || '').trim()).filter(Boolean))];
+      if (cleanPaths.length === 0) return '';
+
+      const shown = cleanPaths.slice(0, 3);
+      const btns = shown.map(raw => {
+        const info = _classifyCd2Path(raw);
+        return `<button type="button" class="sub-cd2-path-btn sub-cd2-path-${info.kind}" data-copy-path="${escapeHtml(raw)}" title="点击复制完整 CD2 路径：${escapeHtml(raw)}" onclick="copySubCd2Path(this)"><i class="fa-regular fa-folder-open flex-shrink-0"></i><span class="sub-cd2-path-tag">${info.label}</span><span class="sub-cd2-path-text">${escapeHtml(info.relPath)}</span><i class="fa-regular fa-copy sub-cd2-path-copy"></i></button>`;
+      }).join('');
+      const more = cleanPaths.length > shown.length
+        ? `<span class="sub-chip sub-chip-meta">+${cleanPaths.length - shown.length} 处</span>`
+        : '';
+      return `<div class="sub-cd2-paths">${btns}${more}</div>`;
+    }
+
+    function copySubCd2Path(btn) {
+      if (!btn) return;
+      const fullPath = btn.getAttribute('data-copy-path') || '';
+      if (!fullPath) return;
+
+      const markCopied = () => {
+        btn.classList.add('is-copied');
+        const copyIcon = btn.querySelector('.sub-cd2-path-copy');
+        if (copyIcon) copyIcon.className = 'fa-solid fa-check sub-cd2-path-copy';
+        clearTimeout(btn._copyResetTimer);
+        btn._copyResetTimer = setTimeout(() => {
+          btn.classList.remove('is-copied');
+          if (copyIcon) copyIcon.className = 'fa-regular fa-copy sub-cd2-path-copy';
+        }, 1600);
+      };
+
+      const fallbackCopy = () => {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = fullPath;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          markCopied();
+        } catch (err) {
+          console.warn('复制 CD2 路径失败:', err);
+        }
+      };
+
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(fullPath).then(markCopied).catch(fallbackCopy);
+      } else {
+        fallbackCopy();
+      }
+    }
+
     function _buildSubscriptionCardHtml(s, idx) {
       let typeBadge = '';
       if (s.media_type === 'tv') {
@@ -8763,12 +8873,21 @@
       let progressHtml = '';
       if (s.media_type === 'tv') {
         if (s.cd2_verified) {
-          let epText = `${s.current_episodes ?? 0} / ${s.total_episodes || '?'} 集`;
+          const curEp = Number(s.current_episodes ?? 0);
+          const srcEp = Number(s.cd2_source_episodes ?? 0);
+          const archEp = Number(s.cd2_archive_episodes ?? 0);
+          let epText = `${curEp} / ${s.total_episodes || '?'} 集`;
           if (s.lack_episodes != null) epText += ` (缺 ${s.lack_episodes} 集)`;
           if (s.cd2_source_episodes != null || s.cd2_archive_episodes != null) {
-            epText += ` [源${s.cd2_source_episodes || 0}·归档${s.cd2_archive_episodes || 0}]`;
+            epText += ` [源${srcEp}·归档${archEp}]`;
           }
-          progressHtml = `<span class="sub-chip sub-pill-ok">CD2 已收录</span> <span class="sub-ep-text">${epText}</span>`;
+          const statusPill = curEp > 0
+            ? `<span class="sub-chip sub-pill-ok">CD2 已收录</span>`
+            : `<span class="sub-chip sub-pill-muted">CD2 未收录</span>`;
+          const archOnlyPill = (curEp > 0 && srcEp === 0 && archEp > 0)
+            ? ` <span class="sub-chip sub-pill-arch" title="该剧集文件仅位于受保护的归档库，执行退订+删源时将仅退订并保留归档文件">仅在归档库</span>`
+            : '';
+          progressHtml = `${statusPill}${archOnlyPill} <span class="sub-ep-text">${epText}</span>`;
         } else {
           progressHtml = `<span class="sub-chip sub-pill-warn">CD2 未核验</span> <span class="text-slate-400 text-[11px]">请点击「查询最新订阅数据」（总 ${s.total_episodes || '?'} 集）</span>`;
         }
@@ -8803,6 +8922,7 @@
         resourceBoxHtml = `<div class="sub-res-none">⚪ 站点搜寻结论：${escapeHtml(s.resource_reason || '全网补缺站点暂无合格资源（建议取消订阅）')}</div>`;
       }
 
+      const cd2PathsHtml = _renderSubCd2PathsHtml(s.cd2_paths);
       const posterUrl = _subPosterUrl(s.poster);
       const isDeferred = idx >= 8;
       const imgLoadingAttr = idx < 6 ? 'loading="eager"' : 'loading="lazy" fetchpriority="low"';
@@ -8826,8 +8946,9 @@
               <div class="sub-meta-row">
                 <span class="inline-flex items-center gap-1 font-medium"><i class="fa-solid fa-circle text-[6px] ${stateColor}"></i>${stateName}</span>
                 <span class="sub-sep">|</span>
-                <span class="inline-flex items-center gap-1.5">${progressHtml}</span>
+                <span class="inline-flex items-center gap-1.5 flex-wrap">${progressHtml}</span>
               </div>
+              ${cd2PathsHtml}
               <div class="sub-reason">
                 <i class="fa-solid fa-circle-info text-indigo-400 text-xs mt-0.5 flex-shrink-0"></i>
                 <span>${escapeHtml(s.clean_reason)}</span>
@@ -9073,7 +9194,7 @@
         },
         short_tv: {
           title: '🟣 疑似短剧 · 批量取消订阅+删源',
-          sub: '以下为多维识别出的疑似短剧（已排除动漫、纪录片与多季综艺）；确认执行后将取消订阅并彻底删除 CD2 受控源目录对应季文件夹与空剧集目录',
+          sub: '以下为多维识别出的疑似短剧（已排除动漫、纪录片与多季综艺）；确认执行后将取消订阅并彻底删除 CD2 受控源目录对应季文件夹与空剧集目录（仅在归档库的条目将自动跳过删源、保留归档文件）',
         },
         low_quality: {
           title: currentMediaTab === 'tv' ? '⚠️ 异常特征 · 批量取消订阅+删源' : '⚠️ 异常特征 · 批量取消订阅',
@@ -9569,9 +9690,21 @@
       const stateColor = stateCode === 'R' ? 'text-emerald-500' : (stateCode === 'P' ? 'text-amber-500' : 'text-slate-400');
       const stateName = stateCode === 'R' ? '运行中' : (stateCode === 'P' ? '已暂停' : '已停止');
 
+      const willCleanupSource = Boolean(currentPreviewData && currentPreviewData.cleanup_source);
+      const compEp = Number(item.completed_episodes ?? 0);
+      const srcEp = Number(item.cd2_source_episodes ?? 0);
+      const archEp = Number(item.cd2_archive_episodes ?? 0);
+
       let libraryBadge = '';
       if (!item.cd2_verified) {
         libraryBadge = `<span class="sub-chip sub-pill-warn">CD2 未核验</span>`;
+      } else if (!isMovie) {
+        libraryBadge = compEp > 0
+          ? `<span class="sub-chip sub-pill-ok"><i class="fa-solid fa-check text-[10px] mr-1"></i>CD2 已收录</span>`
+          : `<span class="sub-chip sub-pill-muted">CD2 未收录</span>`;
+        if (compEp > 0 && srcEp === 0 && archEp > 0) {
+          libraryBadge += ` <span class="sub-chip sub-pill-arch" title="归档成品库受严格保护">${willCleanupSource ? '仅在归档库（退订后保留归档文件）' : '仅在归档库'}</span>`;
+        }
       } else if (item.in_library_status === 'in_library') {
         libraryBadge = `<span class="sub-chip sub-pill-ok"><i class="fa-solid fa-check text-[10px] mr-1"></i>CD2 已入库</span>`;
       } else {
@@ -9581,8 +9714,13 @@
       let progressDesc = '';
       if (!isMovie) {
         if (item.cd2_verified) {
-          progressDesc = `CD2 已收录 ${item.completed_episodes ?? 0} / ${item.total_episodes ?? '?'} 集`;
+          progressDesc = compEp > 0
+            ? `CD2 已收录 ${compEp} / ${item.total_episodes ?? '?'} 集`
+            : `CD2 未收录（0 / ${item.total_episodes ?? '?'} 集）`;
           if (item.lack_episodes != null) progressDesc += ` (缺 ${item.lack_episodes} 集)`;
+          if (item.cd2_source_episodes != null || item.cd2_archive_episodes != null) {
+            progressDesc += ` [源${srcEp}·归档${archEp}]`;
+          }
         } else {
           progressDesc = `CD2 未核验（总 ${item.total_episodes ?? '?'} 集）`;
         }
@@ -9592,6 +9730,8 @@
         else if (item.release_stage === 'digital_pending') progressDesc = '数字版待发';
         else progressDesc = item.year ? `${item.year} 年公映` : '电影';
       }
+
+      const modalCd2PathsHtml = _renderSubCd2PathsHtml(item.cd2_paths);
 
       const confBorder = item.clean_confidence === 'high'
         ? 'border-emerald-200 dark:border-emerald-900/40 bg-emerald-50/50 dark:bg-emerald-950/20'
@@ -9653,6 +9793,7 @@
               <span class="sub-sep">|</span>
               <span class="sub-ep-text"><i class="fa-solid fa-layer-group text-slate-400 mr-1"></i>${progressDesc}</span>
             </div>
+            ${modalCd2PathsHtml}
             <div class="text-xs p-2 rounded-lg border ${confBorder} text-slate-700 dark:text-slate-300 flex items-start gap-2">
               <span class="font-bold flex-shrink-0 text-amber-700 dark:text-amber-400">【${escapeHtml(item.clean_rule_name)}】</span>
               <span class="leading-normal flex-1">${escapeHtml(item.clean_reason)}</span>
@@ -9865,14 +10006,14 @@
       const barEl = document.getElementById(barId);
       if (boxEl) boxEl.classList.remove('hidden');
       if (msgEl) msgEl.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1.5"></i><span>${escapeHtml(initialMsg || '正在执行批量操作...')}</span>`;
-      if (pctEl) pctEl.textContent = '5%';
-      if (barEl) barEl.style.width = '5%';
+      if (pctEl) pctEl.textContent = '0%';
+      if (barEl) barEl.style.width = '0%';
 
       async function _poll() {
         try {
           const st = await api('/api/moviepilot/subscriptions/batch-action/status');
           if (st && (st.status === 'running' || st.status === 'completed')) {
-            const pct = st.progress_pct ?? 5;
+            const pct = st.progress_pct ?? 0;
             const total = st.total || 0;
             const proc = st.processed || 0;
             if (msgEl && st.message) {
@@ -10267,7 +10408,7 @@
         return;
       }
       const ids = Array.from(auditSelectedDownloadIds);
-      if (!confirm(`确认将已勾选的 ${ids.length} 部作品的优选种子一键批量推送至 MoviePilot 下载？`)) return;
+      if (!confirm(`确认将已勾选的 ${ids.length} 部作品的优选种子一键批量推送至 MoviePilot 下载？\n\n说明：电视剧补缺推送成功后，将自动清理 MoviePilot「媒体整理」中对应季的旧转移记录（仅删记录，绝不删实体文件），防止下载完成后被跳过整理。`)) return;
 
       const btn = document.getElementById('subAuditPushGapFillBtn');
       const txt = document.getElementById('subAuditPushBtnText');

@@ -352,7 +352,7 @@ async def batch_update_subscription_status(
         processed=0,
         success_count=0,
         fail_count=0,
-        progress_pct=5,
+        progress_pct=0,
         current_title="",
         message=f"正在批量更新 {total_count} 项订阅状态为 {state_name}...",
     )
@@ -362,8 +362,8 @@ async def batch_update_subscription_status(
             update_batch_action_progress(
                 processed=idx,
                 current_title=f"订阅 #{sid}",
-                progress_pct=8 + int(88 * idx / max(1, total_count)),
-                message=f"正在变更状态 ({idx + 1}/{total_count})：订阅 #{sid}...",
+                progress_pct=int(100 * idx / max(1, total_count)),
+                message=f"正在变更第 {idx + 1}/{total_count} 项（已完成 {idx} 项）：订阅 #{sid}...",
             )
             try:
                 await mp.update_subscription_status(sid, body.state)
@@ -375,8 +375,8 @@ async def batch_update_subscription_status(
                 processed=idx + 1,
                 success_count=success_count,
                 fail_count=fail_count,
-                progress_pct=10 + int(88 * (idx + 1) / max(1, total_count)),
-                message=f"已变更状态 ({idx + 1}/{total_count}) · 成功 {success_count} / 失败 {fail_count}",
+                progress_pct=min(99, int(100 * (idx + 1) / max(1, total_count))),
+                message=f"已完成变更 {idx + 1}/{total_count} 项 · 成功 {success_count} / 失败 {fail_count}",
             )
 
         if success_count > 0:
@@ -658,7 +658,7 @@ async def batch_delete_subscriptions(
         processed=0,
         success_count=0,
         fail_count=0,
-        progress_pct=5,
+        progress_pct=0,
         current_title="",
         message=f"正在准备{action_label}（共 {total_count} 项），正在同步校验订阅状态...",
     )
@@ -686,8 +686,8 @@ async def batch_delete_subscriptions(
             update_batch_action_progress(
                 processed=idx,
                 current_title=title,
-                progress_pct=10 + int(86 * idx / max(1, total_count)),
-                message=f"正在执行{action_label} ({idx + 1}/{total_count})：《{title}》...",
+                progress_pct=int(100 * idx / max(1, total_count)),
+                message=f"正在执行第 {idx + 1}/{total_count} 项（已完成 {idx} 项）{action_label}：《{title}》...",
             )
             mp_deleted = False
             cleanup_info: dict | None = None
@@ -741,8 +741,8 @@ async def batch_delete_subscriptions(
                 processed=idx + 1,
                 success_count=success_count,
                 fail_count=fail_count,
-                progress_pct=12 + int(86 * (idx + 1) / max(1, total_count)),
-                message=f"已处理 ({idx + 1}/{total_count})：《{title}》 (退订成功 {success_count}{extra_prog} · 失败 {fail_count})",
+                progress_pct=min(99, int(100 * (idx + 1) / max(1, total_count))),
+                message=f"已完成 {idx + 1}/{total_count} 项：《{title}》 (退订成功 {success_count}{extra_prog} · 失败 {fail_count})",
             )
 
         if success_count > 0:

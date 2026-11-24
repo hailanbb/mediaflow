@@ -1091,6 +1091,210 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(src_season, deleted_paths)
                 self.assertIn(show_dir, deleted_paths)
 
+    async def test_17_cd2_zero_episode_label_and_path_display(self):
+        from datetime import datetime
+        from app.core.subscription_cleaner import diagnose_tv_subscription
+        from app.database import async_session
+        from app.services.subscription_cd2_index import (
+            enrich_subscriptions_with_cd2_and_cache,
+            save_cd2_snapshot,
+        )
+
+        now = datetime(2026, 11, 24, 12, 0, 0)
+        # 1. 疑似短剧且 CD2 实盘为 0 集：严禁出现「CD2 已收录」，必须明确「CD2 未收录」
+        d_short_zero = diagnose_tv_subscription(
+            {
+                "id": 9101,
+                "name": "重生的钿女",
+                "year": "2026",
+                "type": "电视剧",
+                "season": 1,
+                "total_episode": 99,
+                "lack_episode": 99,
+                "state": "R",
+                "username": "豆瓣榜单",
+                "date": "2026-09-01 00:00:00",
+                "last_update": "2026-10-01 00:00:00",
+                "cd2_verified": True,
+                "cd2_source_episodes": 0,
+                "cd2_archive_episodes": 0,
+                "cd2_total_episodes": 0,
+                "cd2_paths": [],
+            },
+            now=now,
+        )
+        self.assertEqual(d_short_zero.clean_rule, "short_tv_stalled")
+        self.assertIn("CD2 未收录（0/99 集）", d_short_zero.clean_reason)
+        self.assertNotIn("CD2 已收录", d_short_zero.clean_reason)
+
+        # 2. 疑似短剧且 CD2 归档库实存 60 集：保留「CD2 已收录 60/99 集」
+        d_short_arch = diagnose_tv_subscription(
+            {
+                "id": 9102,
+                "name": "等一场巴黎的风",
+                "year": "2026",
+                "type": "电视剧",
+                "season": 1,
+                "total_episode": 99,
+                "lack_episode": 39,
+                "state": "R",
+                "username": "豆瓣榜单",
+                "date": "2026-01-01 00:00:00",
+                "last_update": "2026-02-01 00:00:00",
+                "cd2_verified": True,
+                "cd2_source_episodes": 0,
+                "cd2_archive_episodes": 60,
+                "cd2_total_episodes": 60,
+                "cd2_avg_video_mb": 12.9,
+                "cd2_paths": ["/nas.finish/电视剧/国产剧/等一场巴黎的风 (2026) [tmdbid=314453]/Season 1"],
+            },
+            now=now,
+        )
+        self.assertEqual(d_short_arch.clean_rule, "short_tv_stalled")
+        self.assertIn("CD2 已收录 60/99 集", d_short_arch.clean_reason)
+
+        # 3. 零进度死种与异常特征 0 集：同样明确「CD2 未收录（实存 0 集）」
+        d_zombie = diagnose_tv_subscription(
+            {
+                "id": 9103,
+                "name": "普通老剧",
+                "year": "2024",
+                "type": "电视剧",
+                "season": 1,
+                "total_episode": 24,
+                "lack_episode": 24,
+                "state": "R",
+                "username": "豆瓣榜单",
+                "date": "2026-08-01 00:00:00",
+                "last_update": "2026-09-01 00:00:00",
+                "cd2_verified": True,
+                "cd2_source_episodes": 0,
+                "cd2_archive_episodes": 0,
+                "cd2_total_episodes": 0,
+                "cd2_paths": [],
+            },
+            now=now,
+        )
+        self.assertEqual(d_zombie.clean_rule, "zombie")
+        self.assertIn("CD2 未收录（实存 0 集）", d_zombie.clean_reason)
+        self.assertNotIn("CD2 已收录", d_zombie.clean_reason)
+
+        # 4. cd2_meta 透传 source_root 与 archive_root
+        async with async_session() as db:
+            await save_cd2_snapshot(
+                db,
+                {
+                    "version": 1,
+                    "synced_at": "2026-11-24 12:00:00",
+                    "source_root": "/115/Library_incs/nas",
+                    "archive_root": "/115/Library_incs/nas.finish",
+                    "tv_scanned_ok": True,
+                    "movie_scanned_ok": True,
+                    "tv_by_key": {},
+                    "tv_by_title": {},
+                    "movie_by_tmdb": {},
+                    "movie_by_title": {},
+                },
+            )
+            _, meta = await enrich_subscriptions_with_cd2_and_cache(db, [])
+            self.assertEqual(meta.get("source_root"), "/115/Library_incs/nas")
+            self.assertEqual(meta.get("archive_root"), "/115/Library_incs/nas.finish")
+
+        # 5. 前端徽章、归档库提示与路径一键复制守卫
+        html = (Path(__file__).resolve().parent.parent / "frontend" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("CD2 未收录", html)
+        self.assertIn("仅在归档库", html)
+        self.assertIn("退订后保留归档文件", html)
+        self.assertIn("_classifyCd2Path", html)
+        self.assertIn("_renderSubCd2PathsHtml", html)
+        self.assertIn("copySubCd2Path", html)
+
+    async def test_18_batch_gap_fill_progress_active_dedup_and_clear_transfer(self):
+        from unittest.mock import AsyncMock, patch
+        from app.database import async_session
+        from app.services import subscription_governance_service as sgs
+
+        # 1. 校验电视剧活跃下载队列匹配：按 TMDB+季精确匹配、忽略纯做种、不混淆季号
+        active_list = [
+            {"state": "downloading", "tmdb_id": 77001, "season": 1, "title": "已在途断更剧 S01"},
+            {"state": "seeding", "tmdb_id": 77002, "season": 1, "title": "仅做种剧集 S01"},
+            {"state": "downloading", "title": "喜剧之王单口季 S02E03.mkv"},
+        ]
+        self.assertTrue(sgs._is_tv_season_in_active_downloads(active_list, "77001", "已在途断更剧", 1))
+        self.assertFalse(sgs._is_tv_season_in_active_downloads(active_list, "77001", "已在途断更剧", 2))
+        self.assertFalse(sgs._is_tv_season_in_active_downloads(active_list, "77002", "仅做种剧集", 1))
+        self.assertTrue(sgs._is_tv_season_in_active_downloads(active_list, "", "喜剧之王单口季", 2))
+        self.assertFalse(sgs._is_tv_season_in_active_downloads(active_list, "", "喜剧之王单口季", 1))
+
+        # 2. 校验批量补缺推送：无虚高起点偏置、跳过活跃队列条目、TV 推送成功后自动清 MP 转移记录
+        fake_audit_id = "audit-test-v2571"
+        sgs._audit_jobs[fake_audit_id] = {
+            "items": [
+                {
+                    "id": 9201,
+                    "name": "测试补缺剧A",
+                    "media_type": "tv",
+                    "tmdb_id": 77002,
+                    "season": 1,
+                    "audit_status": "downloadable",
+                    "_selected_payloads": [
+                        {"media_info": {"title": "测试补缺剧A"}, "torrent_info": {"title": "Test.A.S01.1080p"}}
+                    ],
+                },
+                {
+                    "id": 9202,
+                    "name": "已在途断更剧",
+                    "media_type": "tv",
+                    "tmdb_id": 77001,
+                    "season": 1,
+                    "audit_status": "downloadable",
+                    "_selected_payloads": [
+                        {"media_info": {"title": "已在途断更剧"}, "torrent_info": {"title": "Active.S01.1080p"}}
+                    ],
+                },
+            ]
+        }
+
+        progress_trace = []
+        orig_update = sgs.update_batch_action_progress
+
+        def _capture_progress(**kwargs):
+            snap = orig_update(**kwargs)
+            progress_trace.append((snap["processed"], snap["total"], snap["progress_pct"], snap["message"]))
+            return snap
+
+        mp_mock = AsyncMock()
+        mp_mock.get_active_downloads = AsyncMock(return_value=active_list)
+        mp_mock.submit_download = AsyncMock(return_value={"success": True, "message": "ok"})
+        mp_mock.clear_transfer_history_for_episodes = AsyncMock(return_value={"cleared_count": 3, "records": []})
+        mp_mock.close = AsyncMock()
+
+        try:
+            with (
+                patch("app.services.subscription_governance_service.MoviePilotClient", return_value=mp_mock),
+                patch("app.services.subscription_governance_service.update_batch_action_progress", side_effect=_capture_progress),
+            ):
+                async with async_session() as db:
+                    res = await sgs.execute_batch_subscription_gap_fill(
+                        db, audit_id=fake_audit_id, sub_ids=[9201, 9202]
+                    )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["pushed_count"], 1)
+            self.assertEqual(res["skipped_active_count"], 1)
+            self.assertEqual(res["cleared_transfer_count"], 3)
+            self.assertIn("同步清理 MP 媒体整理中 3 条历史转移记录", res["message"])
+            self.assertIn("跳过 1 部已在活跃下载队列中", res["message"])
+            mp_mock.submit_download.assert_awaited_once()
+            mp_mock.clear_transfer_history_for_episodes.assert_awaited_once()
+            # 确认进度百分比无 5%/8% 虚高：第 1 部推送前为 0%，完成后为 50%，全部完成为 100%
+            pcts = [p[2] for p in progress_trace]
+            self.assertEqual(pcts[0], 0)
+            self.assertEqual(pcts[1], 0)
+            self.assertIn(50, pcts)
+            self.assertEqual(pcts[-1], 100)
+        finally:
+            sgs._audit_jobs.pop(fake_audit_id, None)
+
 
 if __name__ == "__main__":
     unittest.main()

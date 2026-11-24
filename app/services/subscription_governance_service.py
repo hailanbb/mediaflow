@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
@@ -124,10 +125,12 @@ def update_batch_action_progress(
         _batch_action_state["success_count"] = success_count
     if fail_count is not None:
         _batch_action_state["fail_count"] = fail_count
+    eff_total = _batch_action_state.get("total") or 0
     if progress_pct is not None:
         _batch_action_state["progress_pct"] = max(0, min(100, int(progress_pct)))
-    elif total and processed is not None:
-        _batch_action_state["progress_pct"] = min(99, int(100 * processed / max(1, total)))
+    elif eff_total > 0 and processed is not None:
+        raw_pct = int(100 * processed / max(1, eff_total))
+        _batch_action_state["progress_pct"] = 100 if _batch_action_state.get("status") == "completed" else min(99, max(0, raw_pct))
     if current_title is not None:
         _batch_action_state["current_title"] = current_title
     if message is not None:
@@ -747,6 +750,65 @@ def _is_movie_in_active_downloads(
     return False
 
 
+_ACTIVE_TV_SEASON_RE = re.compile(
+    r"(?:^|[^a-z0-9])s0*(\d{1,2})(?:[^0-9]|$)|第\s*0*(\d{1,2})\s*季",
+    re.IGNORECASE,
+)
+
+
+def _is_tv_season_in_active_downloads(
+    active_downloads: list[dict[str, Any]],
+    tmdb_id: str,
+    title: str,
+    season: int,
+) -> bool:
+    """检查指定剧集与季号是否已在 MoviePilot 活跃下载队列中（忽略已完成/纯做种任务）。"""
+    title_cf = (title or "").strip().casefold()
+    for dl in active_downloads:
+        if not isinstance(dl, dict):
+            continue
+        st = str(dl.get("state") or dl.get("status") or "").lower()
+        if st in ("seeding", "uploading", "completed", "finished", "done"):
+            continue
+        media_obj = (
+            dl.get("media")
+            if isinstance(dl.get("media"), dict)
+            else (dl.get("media_info") if isinstance(dl.get("media_info"), dict) else {})
+        )
+        dl_tid = str(
+            dl.get("tmdb_id")
+            or dl.get("tmdbid")
+            or media_obj.get("tmdb_id")
+            or media_obj.get("tmdbid")
+            or ""
+        ).strip()
+        dl_name = str(dl.get("title") or dl.get("name") or media_obj.get("title") or "").strip()
+        dl_name_cf = dl_name.casefold()
+
+        identity_match = False
+        if tmdb_id and dl_tid and dl_tid == tmdb_id:
+            identity_match = True
+        elif not dl_tid and title_cf and len(title_cf) >= 2 and title_cf in dl_name_cf:
+            identity_match = True
+        if not identity_match:
+            continue
+
+        raw_sn = dl.get("season") if dl.get("season") is not None else media_obj.get("season")
+        dl_season: int | None = None
+        if raw_sn is not None and str(raw_sn).strip().isdigit():
+            dl_season = int(str(raw_sn).strip())
+        else:
+            m_sn = _ACTIVE_TV_SEASON_RE.search(dl_name)
+            if m_sn:
+                dl_season = int(m_sn.group(1) or m_sn.group(2))
+        if dl_season is not None:
+            if dl_season == season:
+                return True
+        elif season == 1:
+            return True
+    return False
+
+
 def _sanitize_audit_item_for_response(item: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in item.items() if k != "_selected_payloads"}
 
@@ -888,6 +950,11 @@ async def _audit_single_subscription_item(
                 return base_item
             else:
                 sn = season or 1
+                if _is_tv_season_in_active_downloads(active_downloads, tid_str, name, sn):
+                    base_item["audit_status"] = "already_queued"
+                    base_item["reason"] = f"该剧 S{sn:02d} 当前已在 MoviePilot 活跃下载队列中，已自动跳过防重复推送"
+                    return base_item
+
                 total_eps = diag.total_episodes or 0
                 if total_eps <= 0 or total_eps == 99:
                     try:
@@ -1752,30 +1819,81 @@ async def execute_batch_subscription_gap_fill(
         processed=0,
         success_count=0,
         fail_count=0,
-        progress_pct=5,
+        progress_pct=0,
         current_title="",
         message=f"正在准备向 MoviePilot 批量推送 {total_targets} 部作品的补缺下载任务...",
     )
 
     mp = MoviePilotClient()
     pushed_count = 0
+    skipped_active_count = 0
     failed_count = 0
+    cleared_transfer_total = 0
     details: list[dict[str, Any]] = []
 
     try:
+        active_downloads: list[dict[str, Any]] = []
+        try:
+            dl_res = await mp.get_active_downloads()
+            if isinstance(dl_res, list):
+                active_downloads = dl_res
+        except Exception as dl_err:
+            log.warning("批量补缺推送前获取 MP 活跃下载队列失败（继续执行推送）: %s", dl_err)
+
         for idx, item in enumerate(targets):
             item_name = str(item.get("name") or f"#{item.get('id')}")
+            item_is_movie = str(item.get("media_type") or "").lower() == "movie"
+            item_tid = str(item.get("tmdb_id") or item.get("tmdbid") or "").strip()
+            item_season = int(item.get("season") or 1) if not item_is_movie else None
+
             update_batch_action_progress(
                 processed=idx,
                 current_title=item_name,
-                progress_pct=8 + int(88 * idx / max(1, total_targets)),
-                message=f"正在推送补缺下载 ({idx + 1}/{total_targets})：《{item_name}》...",
+                progress_pct=int(100 * idx / max(1, total_targets)),
+                message=f"正在推送第 {idx + 1}/{total_targets} 部（已完成 {idx} 部）：《{item_name}》...",
             )
+
+            # 推送前活跃队列二次防重：已在下载中的作品直接跳过，避免重复下种
+            already_active = (
+                _is_movie_in_active_downloads(active_downloads, item_tid, item_name)
+                if item_is_movie
+                else _is_tv_season_in_active_downloads(active_downloads, item_tid, item_name, item_season or 1)
+            )
+            if already_active:
+                skipped_active_count += 1
+                item["audit_status"] = "already_queued"
+                item["reason"] = (
+                    "该电影当前已在 MoviePilot 活跃下载队列中，已跳过重复推送"
+                    if item_is_movie
+                    else f"该剧 S{(item_season or 1):02d} 当前已在 MoviePilot 活跃下载队列中，已跳过重复推送"
+                )
+                _store_item_in_resource_cache(res_cache, item)
+                details.append({
+                    "sub_id": item["id"],
+                    "name": item["name"],
+                    "ok": True,
+                    "skipped_active": True,
+                    "pushed": 0,
+                    "cleared_transfer_count": 0,
+                })
+                update_batch_action_progress(
+                    processed=idx + 1,
+                    success_count=pushed_count,
+                    fail_count=failed_count,
+                    progress_pct=min(99, int(100 * (idx + 1) / max(1, total_targets))),
+                    message=f"已处理 {idx + 1}/{total_targets} 部：《{item_name}》已在队列中跳过 (已推 {pushed_count} · 跳过 {skipped_active_count} · 失败 {failed_count})",
+                )
+                continue
+
             sub_pushed = 0
             sub_errs: list[str] = []
+            payload_titles: list[str] = []
             for payload in item.get("_selected_payloads") or []:
                 m_info = payload.get("media_info") or {}
                 t_info = payload.get("torrent_info") or {}
+                m_title = str(m_info.get("title") or "").strip()
+                if m_title:
+                    payload_titles.append(m_title)
                 try:
                     reply = await mp.submit_download(m_info, t_info)
                     if isinstance(reply, dict) and reply.get("success") is True:
@@ -1788,10 +1906,50 @@ async def execute_batch_subscription_gap_fill(
                 except Exception as exc:
                     sub_errs.append(sanitize_text_no_secrets(str(exc)))
 
+            item_cleared_transfer = 0
             if sub_pushed > 0:
+                # 对齐独立补缺模块：电视剧推送成功后立即清理 MP「媒体整理」该季旧转移记录（仅删记录，绝不删实体文件）
+                if not item_is_movie and hasattr(mp, "clear_transfer_history_for_episodes"):
+                    try:
+                        aliases = list(dict.fromkeys([t for t in [item_name, *payload_titles] if t]))
+                        try:
+                            clean_res = await mp.clear_transfer_history_for_episodes(
+                                title=item_name,
+                                season=item_season or 1,
+                                episodes=None,
+                                explicit_only=False,
+                                tmdb_id=item_tid or None,
+                                title_aliases=aliases,
+                            )
+                        except TypeError:
+                            clean_res = await mp.clear_transfer_history_for_episodes(
+                                title=item_name,
+                                season=item_season or 1,
+                                episodes=None,
+                            )
+                        if isinstance(clean_res, dict):
+                            item_cleared_transfer = int(clean_res.get("cleared_count") or 0)
+                            cleared_transfer_total += item_cleared_transfer
+                            if item_cleared_transfer > 0:
+                                log.info(
+                                    "[订阅补缺 %s S%02d] 推送下载后已清理 MoviePilot「媒体整理」中 %d 条转移记录（仅删记录，不删实体文件）",
+                                    item_name,
+                                    item_season or 1,
+                                    item_cleared_transfer,
+                                )
+                    except Exception as clean_err:
+                        log.warning(
+                            "[订阅补缺 %s] 推送下载后清理 MoviePilot 转移历史记录异常（不阻断下载）: %s",
+                            item_name,
+                            clean_err,
+                        )
+
                 pushed_count += 1
                 item["audit_status"] = "already_queued"
-                item["reason"] = f"已成功推送 {sub_pushed} 个补缺种子至 MoviePilot 下载队列"
+                item["reason"] = (
+                    f"已成功推送 {sub_pushed} 个补缺种子至 MoviePilot 下载队列"
+                    + (f"（已清 {item_cleared_transfer} 条 MP 转移记录）" if item_cleared_transfer > 0 else "")
+                )
                 _store_item_in_resource_cache(res_cache, item)
                 db.add(OperationLog(
                     action="subscription_gap_fill_push",
@@ -1803,9 +1961,16 @@ async def execute_batch_subscription_gap_fill(
                         "media_type": item["media_type"],
                         "season": item.get("season"),
                         "pushed_torrents": sub_pushed,
+                        "cleared_transfer_count": item_cleared_transfer,
                     }, ensure_ascii=False),
                 ))
-                details.append({"sub_id": item["id"], "name": item["name"], "ok": True, "pushed": sub_pushed})
+                details.append({
+                    "sub_id": item["id"],
+                    "name": item["name"],
+                    "ok": True,
+                    "pushed": sub_pushed,
+                    "cleared_transfer_count": item_cleared_transfer,
+                })
             else:
                 failed_count += 1
                 details.append({
@@ -1819,15 +1984,19 @@ async def execute_batch_subscription_gap_fill(
                 processed=idx + 1,
                 success_count=pushed_count,
                 fail_count=failed_count,
-                progress_pct=10 + int(88 * (idx + 1) / max(1, total_targets)),
-                message=f"已完成推送 ({idx + 1}/{total_targets})：《{item_name}》 (成功 {pushed_count} · 失败 {failed_count})",
+                progress_pct=min(99, int(100 * (idx + 1) / max(1, total_targets))),
+                message=f"已完成 {idx + 1}/{total_targets} 部：《{item_name}》 (成功 {pushed_count} · 失败 {failed_count})",
             )
 
-        if pushed_count > 0:
+        if pushed_count > 0 or skipped_active_count > 0:
             await save_resource_audit_cache(db, res_cache)
             await db.commit()
 
         msg = f"批量补缺下载完成：成功推送 {pushed_count} 部作品至 MoviePilot 下载队列"
+        if cleared_transfer_total > 0:
+            msg += f"，并同步清理 MP 媒体整理中 {cleared_transfer_total} 条历史转移记录（仅删记录，绝不删实体文件）"
+        if skipped_active_count > 0:
+            msg += f"，跳过 {skipped_active_count} 部已在活跃下载队列中的作品"
         if failed_count > 0:
             msg += f"，失败 {failed_count} 部"
         update_batch_action_progress(
@@ -1839,8 +2008,10 @@ async def execute_batch_subscription_gap_fill(
             message=msg,
         )
         return {
-            "ok": pushed_count > 0,
+            "ok": pushed_count > 0 or skipped_active_count > 0,
             "pushed_count": pushed_count,
+            "skipped_active_count": skipped_active_count,
+            "cleared_transfer_count": cleared_transfer_total,
             "failed_count": failed_count,
             "message": msg,
             "details": details,
