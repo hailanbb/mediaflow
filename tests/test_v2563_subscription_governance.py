@@ -956,6 +956,141 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(src_season, deleted_paths)
                 self.assertIn(show_dir, deleted_paths)
 
+    def test_15_frontend_tab_switch_performance_guards(self):
+        html = (Path(__file__).resolve().parent.parent / "frontend" / "index.html").read_text(encoding="utf-8")
+        # 1. 清除阻塞 CSSOM 的字体 @import 与 Tailwind v3 非法类名
+        self.assertNotIn("@import url('https://fonts.googleapis.com", html)
+        self.assertNotIn("py-0.2", html)
+        self.assertNotIn("py-0.8", html)
+        self.assertNotIn("shadow-2xs", html)
+        # 2. CSS 渲染隔离与首屏外视口跳过渲染（含回退）
+        self.assertIn("sub-list-viewport", html)
+        self.assertIn("content-visibility: auto", html)
+        self.assertIn("@supports not (content-visibility: auto)", html)
+        # 3. O(1) 预索引、原位切标签高亮、分批渲染与主线程让步
+        self.assertIn("rebuildSubBucketIndex", html)
+        self.assertIn("updateSubFilterActiveStyles", html)
+        self.assertIn("SUB_LIST_INITIAL_BATCH", html)
+        self.assertIn("renderMoreSubscriptions", html)
+        self.assertIn("yieldToMain", html)
+        # 4. 封面懒加载与 w185 缩略图 + 弹窗原位勾选同步 + 防双重刷新
+        self.assertIn("_subPosterUrl", html)
+        self.assertIn('loading="lazy"', html)
+        self.assertIn('decoding="async"', html)
+        self.assertIn("_syncModalCheckboxDom", html)
+        self.assertIn("else if (!reloaded)", html)
+
+    async def test_16_batch_delete_cleanup_source_and_label_rename(self):
+        from unittest.mock import AsyncMock, patch
+        from app.api.moviepilot import BatchDeleteSubscriptionsRequest, batch_delete_subscriptions
+        from app.database import async_session
+        from app.services.subscription_cd2_index import save_cd2_snapshot
+
+        html = (Path(__file__).resolve().parent.parent / "frontend" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("🟣 疑似短剧", html)
+        self.assertNotIn("微短剧停滞", html)
+        self.assertIn("批量取消订阅+删源", html)
+        self.assertIn("isBatchCleanupSourceMode", html)
+        self.assertIn("cleanup_source: cleanupSource", html)
+
+        src_season = "/nas/电视剧/国产剧/测试断更剧 (2025) [tmdbid=88881]/Season 1"
+        show_dir = "/nas/电视剧/国产剧/测试断更剧 (2025) [tmdbid=88881]"
+        vid_file = {"name": "测试断更剧 - S01E01.mkv", "path": f"{src_season}/测试断更剧 - S01E01.mkv", "size": 500, "isDirectory": False}
+        nfo_file = {"name": "season.nfo", "path": f"{src_season}/season.nfo", "size": 80, "isDirectory": False}
+
+        sub_with_src = {"id": 8801, "name": "测试断更剧", "type": "电视剧", "season": 1, "tmdbid": 88881, "total_episode": 12, "completed_episode": 1, "lack_episode": 11, "state": "P", "date": "2025-01-01", "last_update": "2025-02-01"}
+        sub_zero_src = {"id": 8802, "name": "零进度测试剧", "type": "电视剧", "season": 1, "tmdbid": 88882, "total_episode": 12, "completed_episode": 0, "lack_episode": 12, "state": "P", "date": "2025-01-01", "last_update": "2025-02-01"}
+        sub_completed = {"id": 8803, "name": "全季完结测试剧", "type": "电视剧", "season": 1, "tmdbid": 88883, "total_episode": 10, "completed_episode": 10, "lack_episode": 0, "state": "P", "date": "2025-01-01", "last_update": "2025-02-01"}
+
+        fake_settings = type("Settings", (), {
+            "mp_url": "http://mp.local", "mp_token": "tok",
+            "source_root": "/nas", "archive_root": "/nas.finish", "library_root": "/nas.media",
+            "enable_multi_dir_governance": False,
+        })()
+
+        # 场景 A: 全季完结 cleanup_source=False -> 仅退订，绝不删源
+        mp_safe = AsyncMock()
+        mp_safe.list_subscriptions = AsyncMock(return_value=[sub_completed])
+        mp_safe.delete_subscription = AsyncMock(return_value={})
+        mp_safe.close = AsyncMock()
+        disk_safe = AsyncMock()
+        disk_safe.delete_file = AsyncMock(return_value={"success": True})
+        disk_safe.close = AsyncMock()
+
+        with (
+            patch("app.api.moviepilot._check_mp_configured"),
+            patch("app.api.moviepilot.MoviePilotClient", return_value=mp_safe),
+            patch("app.clients.clouddrive2.CloudDrive2Client", return_value=disk_safe),
+        ):
+            async with async_session() as db:
+                res_safe = await batch_delete_subscriptions(
+                    BatchDeleteSubscriptionsRequest(sub_ids=[8803], titles=["全季完结测试剧"], cleanup_source=False),
+                    db=db,
+                )
+                self.assertTrue(res_safe.ok)
+                self.assertIn("本地媒体文件完整保留", res_safe.message)
+                mp_safe.delete_subscription.assert_awaited_once_with(8803)
+                disk_safe.delete_file.assert_not_awaited()
+
+        # 场景 B: 批量退订+删源 cleanup_source=True -> 有源删全季+剧空目录，无源安全仅退订
+        mp_clean = AsyncMock()
+        mp_clean.list_subscriptions = AsyncMock(return_value=[sub_with_src, sub_zero_src])
+        mp_clean.delete_subscription = AsyncMock(return_value={})
+        mp_clean.close = AsyncMock()
+
+        deleted_paths = []
+        async def _mock_del(p):
+            deleted_paths.append(p)
+            return {"success": True}
+
+        disk_clean = AsyncMock()
+        disk_clean.list_files = AsyncMock(side_effect=[
+            [vid_file, nfo_file],  # 列出 Season 1
+            [],                    # 刷新 show_dir -> 为空
+            [],                    # 刷新分类目录
+        ])
+        disk_clean.delete_file = AsyncMock(side_effect=_mock_del)
+        disk_clean.close = AsyncMock()
+
+        with (
+            patch("app.api.moviepilot._check_mp_configured"),
+            patch("app.api.moviepilot.MoviePilotClient", return_value=mp_clean),
+            patch("app.clients.clouddrive2.CloudDrive2Client", return_value=disk_clean),
+            patch("app.services.subscription_service.get_settings", return_value=fake_settings),
+        ):
+            async with async_session() as db:
+                await save_cd2_snapshot(
+                    db,
+                    {
+                        "version": 1, "synced_at": "2026-11-24 10:00:00",
+                        "tv_scanned_ok": True, "movie_scanned_ok": True,
+                        "tv_by_key": {
+                            "88881:1": {
+                                "season": 1, "source_count": 1, "archive_count": 0, "total_count": 1,
+                                "merged_episodes": [1], "paths": [src_season],
+                            }
+                        },
+                        "tv_by_title": {}, "movie_by_tmdb": {}, "movie_by_title": {},
+                    },
+                )
+                res_clean = await batch_delete_subscriptions(
+                    BatchDeleteSubscriptionsRequest(
+                        sub_ids=[8801, 8802],
+                        titles=["测试断更剧", "零进度测试剧"],
+                        cleanup_source=True,
+                    ),
+                    db=db,
+                )
+                self.assertTrue(res_clean.ok)
+                self.assertIn("批量退订+删源完成：成功退订 2 项", res_clean.message)
+                self.assertIn("彻底清理 1 个源季目录", res_clean.message)
+                self.assertIn("移除 1 个空剧集目录", res_clean.message)
+                self.assertIn("1 项源端原本无文件，已安全仅退订", res_clean.message)
+                self.assertIn(vid_file["path"], deleted_paths)
+                self.assertIn(nfo_file["path"], deleted_paths)
+                self.assertIn(src_season, deleted_paths)
+                self.assertIn(show_dir, deleted_paths)
+
 
 if __name__ == "__main__":
     unittest.main()
