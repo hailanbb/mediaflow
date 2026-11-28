@@ -3304,7 +3304,7 @@
               pathA: s.season_path || '',
               pathB: s.archive_target_path || '',
               note: note,
-              dest: predictedNextLabel ? predictedNextLabel : (s.archive_target_path ? `→ ${s.archive_target_path}` : ''),
+              dest: '',
               mainCategory: catKey,
               reviewActionKind: reviewActionKind,
               reviewActions: Array.isArray(s.review_actions) ? s.review_actions : [],
@@ -4919,13 +4919,11 @@
                 </div>
                 <div class="text-xs text-slate-500 dark:text-slate-400 font-mono flex flex-col gap-1">
                   <span class="block break-all"><b>源端：</b>${escapeHtml(item.pathA || '')}</span>
-                  ${item.pathB ? `<span class="block break-all"><b>归档目标：</b>${escapeHtml(item.pathB)}</span>` : ''}
                   ${airingTimeHtml}
                 </div>
                 ${assocDirHtml}
                 <div class="text-[11px] text-slate-600 dark:text-slate-400 flex items-center gap-2 flex-wrap">
                   <span class="text-${badgeColor}-600 dark:text-${badgeColor}-400 font-medium">👉 ${escapeHtml(cleanSeasonStatusNote(item.note) || '')}</span>
-                  ${item.dest ? `<span>• ${escapeHtml(item.dest)}</span>` : ''}
                 </div>
                 ${gapSummaryLineHtml}
               </div>
@@ -5877,9 +5875,13 @@
       const sumEl = document.getElementById('mcCurrentSummary');
       if (sumEl) {
         const epSpan = allEps.length > 0 ? `E${String(allEps[0]).padStart(2, '0')}–E${String(allEps[allEps.length - 1]).padStart(2, '0')}（共 ${allEps.length} 集）` : '0 集';
+        const mcTid = String(item.tmdbId || '').trim();
+        const mcTmdbLink = /^\d+$/.test(mcTid)
+          ? `<a href="https://www.themoviedb.org/tv/${mcTid}" target="_blank" rel="noopener noreferrer" class="font-mono text-indigo-600 dark:text-indigo-400 hover:underline font-semibold">${escapeHtml(mcTid)} · 查看 TMDB 页面 <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i></a>`
+          : `<span class="font-mono">${escapeHtml(mcTid || '未标注')}</span>`;
         sumEl.innerHTML = `
           <div><b>当前目录:</b> <span class="font-mono">${escapeHtml(item.pathA || '')}</span></div>
-          <div><b>目录 TMDB ID:</b> <span class="font-mono">${escapeHtml(item.tmdbId || '未标注')}</span> · <b>季号:</b> <span class="font-mono">${escapeHtml(item.season)}</span> · <b>本轮已识别正片:</b> <span class="font-mono">${escapeHtml(epSpan)}</span></div>
+          <div><b>目录 TMDB ID:</b> ${mcTmdbLink} · <b>季号:</b> <span class="font-mono">${escapeHtml(item.season)}</span> · <b>本轮已识别正片:</b> <span class="font-mono">${escapeHtml(epSpan)}</span></div>
         `;
       }
 
@@ -7736,19 +7738,22 @@
       return reason || ({failed:'资料读取未完成', unavailable:'暂未取得可用资料', rejected:'候选未通过本季核验', empty:'本次搜索未命中'})[attempt.status] || '已完成一次查询';
     }
 
-    function renderDoubanLookup(lookup, adoptedId) {
+    function renderDoubanLookup(lookup, adoptedId, tmdbVerified = false) {
       const attempts = lookup.attempts || [];
       const labels = {adopted:'已取得并核验本季资料', failed:'本次未取得可用的本季资料', not_adopted:'候选未通过本季核验', not_found:'本次搜索未命中'};
       const status = lookup.status === 'not_adopted' && attempts.length && attempts.every(a=>a.status==='no_match') ? 'not_found' : lookup.status;
-      const headline = adoptedId ? '已取得并核验本季资料' : (labels[status] || '尚无本季查询记录');
+      const baseHeadline = adoptedId ? '已取得并核验本季资料' : (labels[status] || '尚无本季查询记录');
+      const headline = (!adoptedId && tmdbVerified && baseHeadline !== '尚无本季查询记录')
+        ? `${baseHeadline}（TMDB 季集资料已独立核实生效）`
+        : baseHeadline;
       const counts = new Map();
       for (const a of attempts.filter(a=>['failed','unavailable','blocked','rejected','ambiguous'].includes(a.status))) {
         const reason = readableLookupReason(a); counts.set(reason, (counts.get(reason)||0)+1);
       }
-      const channels = {douban_suggest:'豆瓣搜索建议',moviepilot_douban:'MoviePilot 豆瓣搜索',moviepilot_media:'MoviePilot 媒体详情',moviepilot_detail:'MoviePilot 豆瓣详情',douban_detail:'豆瓣条目核验',douban_search_page:'豆瓣条目搜索页',douban_classic_search:'豆瓣通用搜索页',douban:'豆瓣综合核验'};
-      return `<div><b>豆瓣资料：</b>${escapeHtml(headline)}${adoptedId && /^\d+$/.test(String(adoptedId)) ? ` · <a href="https://movie.douban.com/subject/${adoptedId}/" target="_blank" rel="noopener" class="underline">查看条目</a>` : ''}</div>
-        ${attempts.length ? `<details class="text-xs"><summary class="cursor-pointer">查询情况与诊断</summary>
-          ${!adoptedId ? `<div class="my-2">${[...counts.keys()].slice(0,3).map(x=>escapeHtml(x)).join('；') || '搜索已完成，尚未取得可匹配的本季资料'}。这不表示豆瓣没有收录。</div>` : ''}
+      const channels = {douban_suggest:'豆瓣搜索建议',moviepilot_douban:'MoviePilot 豆瓣搜索',moviepilot_media:'MoviePilot 媒体详情',moviepilot_detail:'MoviePilot 豆瓣详情',douban_detail:'豆瓣条目核验',douban_search_page:'豆瓣条目搜索页',douban_classic_search:'豆瓣通用搜索页',douban:'豆瓣综合核验',cf_proxy_search:'CF 反代搜索',cf_proxy_rexxar:'CF 反代详情接口',cf_proxy_subject:'CF 反代条目页',douban_cookie_subject:'豆瓣 Cookie 直连'};
+      return `<div><b>豆瓣资料：</b>${escapeHtml(headline)}${adoptedId && /^\d+$/.test(String(adoptedId)) ? ` · <a href="https://movie.douban.com/subject/${adoptedId}/" target="_blank" rel="noopener" class="text-indigo-600 dark:text-indigo-400 underline font-medium">查看条目</a>` : ''}</div>
+        ${attempts.length ? `<details class="text-xs"><summary class="cursor-pointer text-slate-600 dark:text-slate-400">查询情况与诊断</summary>
+          ${!adoptedId ? `<div class="my-2">${[...counts.keys()].slice(0,3).map(x=>escapeHtml(x)).join('；') || '搜索已完成，尚未取得可匹配的本季资料'}。这不表示豆瓣没有收录${tmdbVerified ? '，且不影响上方已核实的 TMDB 季集数据' : ''}。</div>` : ''}
           <details><summary class="cursor-pointer text-slate-500">逐渠道诊断（${attempts.length} 条）</summary>
           ${attempts.map(a=>`<div class="mt-2 border-t pt-1"><b>${escapeHtml(channels[a.source] || '资料渠道')}</b>${a.title ? ' · '+escapeHtml(a.title) : ''}${a.subject_id ? ' · 豆瓣 '+escapeHtml(a.subject_id) : ''}${a.query ? ' · '+escapeHtml(a.query) : ''}<div>${escapeHtml(readableLookupReason(a))}</div></div>`).join('')}</details></details>` : ''}`;
     }
@@ -7756,13 +7761,22 @@
     function seasonDecisionSummary(item, ev, conf) {
       const category = item.raw?.main_category || item.mainCategory || '';
       if (ev.meta_status === 'not_listed') return `当前作品资料未收录 ${item.season}，需要核实季号与作品归属。`;
-      if (conf.blocking) return conf.kind === 'mixed_works' ? '文件归属依据存在冲突，请查看具体文件与作品标识。' : '作品或季号归属尚未核实。';
+      if (conf.blocking) {
+        if (conf.kind === 'mixed_works') return '文件归属依据存在冲突，请查看具体文件与作品标识。';
+        if (conf.kind === 'release_title_unverified') {
+          const clues = Array.isArray(conf.clues) && conf.clues.length ? `（${conf.clues.slice(0, 3).join(' / ')}）` : '';
+          return `同季文件含多种原发行名写法${clues}，待核实是否为同一作品。`.slice(0, 95);
+        }
+        const rawConfMsg = String(conf.message || conf.reason || '').trim();
+        if (rawConfMsg) return cleanSeasonStatusNote(rawConfMsg).slice(0, 95);
+        return '作品或季号归属尚未核实。';
+      }
       if (category === 'archive') return '已确认本季播毕，现有内容覆盖齐全，可以归档；独立内容版本一并保留。';
       if (category === 'airing') return '本季仍在播出或等待开播，文件继续留在源目录。';
       if (category === 'download') return '本季已播毕，仍有确认缺口，等待补齐。';
       if (category === 'review') return '有可处理的目录整理或副本清理事项，处理后自动更新去向。';
       if (ev.broadcast_evidence?.status === 'evidence_pending' || ev.broadcast_evidence?.status === 'unknown') return '本季播期尚未核实，暂不能确定补缺或归档条件。';
-      return cleanSeasonStatusNote(item.raw?.status_detail || item.statusDetail || item.note || '请查看本季依据与处理建议').split(' 请核对越界文件')[0];
+      return cleanSeasonStatusNote(item.raw?.status_detail || item.statusDetail || item.note || '请查看本季依据与处理建议').split(' 请核对越界文件')[0].slice(0, 95);
     }
 
     function openGapFillDetail(recordId) {
@@ -7789,13 +7803,19 @@
           : `${item.show} ${item.season} — 本季详情`;
       }
 
+      const rawTmdbStr = String(item.tmdbId || item.raw?.tmdb_id || '').trim();
+      const hasValidTmdb = /^\d+$/.test(rawTmdbStr);
+      const seasonNumInt = Number(item.raw?.season_number ?? String(item.season || '').replace(/\D+/g, '')) || 0;
+      const tmdbShowUrl = hasValidTmdb ? `https://www.themoviedb.org/tv/${rawTmdbStr}` : '';
+      const tmdbSeasonUrl = (hasValidTmdb && seasonNumInt > 0) ? `${tmdbShowUrl}/season/${seasonNumInt}` : '';
+
       const parts = [];
       parts.push(`
         <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-1">
           <div class="font-bold text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
             <span>${escapeHtml(item.show)} ${escapeHtml(item.season)}</span>
             <span class="px-2 py-0.5 rounded bg-slate-200/70 dark:bg-slate-700 text-[11px] font-mono">${escapeHtml(isAiring ? (airingView?.badge_text || '连载留源') : (item.raw?.status || '-'))}</span>
-            ${item.tmdbId ? `<span class="px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-[11px] font-mono">TMDB: ${escapeHtml(item.tmdbId)}</span>` : ''}
+            ${hasValidTmdb ? `<a href="${escapeHtml(tmdbShowUrl)}" target="_blank" rel="noopener noreferrer" class="px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-[11px] font-mono hover:underline inline-flex items-center gap-1">TMDB: ${escapeHtml(rawTmdbStr)} <i class="fa-solid fa-arrow-up-right-from-square text-[9px]"></i></a>` : (rawTmdbStr ? `<span class="px-2 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-[11px] font-mono">TMDB: ${escapeHtml(rawTmdbStr)}</span>` : '')}
           </div>
           <div class="text-slate-500 dark:text-slate-400 font-mono break-all">${escapeHtml(item.pathA || '')}</div>
           ${item.pathB ? `<div class="text-slate-500 dark:text-slate-400 font-mono break-all">归档目录: ${escapeHtml(item.pathB)}</div>` : ''}
@@ -8092,11 +8112,36 @@
       const lookup = fusion.douban_lookup || {};
       const decision = seasonDecisionSummary(item, ev, conf);
       const detailCategory = item.raw?.main_category || item.mainCategory || '';
-      const nextStep = ({review:'返回列表执行推荐处理，完成后自动更新去向。', download:'按已确认缺口执行补缺；可在下方查看逐集进度。', archive:'返回列表执行归档，迁入前仍会核验目标内容。', airing:'继续留源，无需人工确认。'})[detailCategory]
-        || ((conf.blocking || ev.meta_status === 'not_listed') ? '查看下方具体文件与作品依据，核实作品及季号后保存确认。' : '在“手动复核”中使用“重新核对资料与文件”补齐本季资料；具体未核实原因见下方依据。');
+      const rawSt = String(item.raw?.status || '');
+      const hasEmbyOnlyUnlocated = rawSt === 'archive_check'
+        && Array.isArray(ev.mediaserver_check?.season_episodes)
+        && ev.mediaserver_check.season_episodes.length > 0
+        && !(Array.isArray(ev.dual_archive_info?.archived_episodes) && ev.dual_archive_info.archived_episodes.length > 0);
+      const nextStep = ({
+        review: '返回列表执行推荐处理，完成后自动更新去向。',
+        download: '按已确认缺口执行补缺；可在下方查看逐集进度。',
+        archive: '返回列表执行归档，迁入前仍会核验目标内容。',
+        airing: '继续留源，无需人工确认。'
+      })[detailCategory] || (
+        (conf.blocking || ev.meta_status === 'not_listed')
+          ? '查看下方具体文件与作品依据，在「手动复核」确认作品及季号归属后保存。'
+          : hasEmbyOnlyUnlocated
+            ? '请核实 CD2 归档库与 Emby 媒体库：若网盘文件已删除但 Emby 索引未刷新，请先在 Emby 扫描媒体库，再在「手动复核」点击「重新核对资料与文件」即可自动转入缺集待补。'
+            : rawSt === 'archive_check'
+              ? '查看下方源端与归档目录文件明细；若已在网盘调整文件，可在「手动复核」点击「重新核对资料与文件」或「核对源目录」。'
+              : '在「手动复核」中使用「重新核对资料与文件」或补充本季事实；具体未核实原因见下方依据。'
+      );
       const total = item.totalEpisodes || item.raw?.total_episodes || '未核实';
       const broadcast = ({finished:'已播毕', airing:'连载中', upcoming:'待播'})[ev.broadcast_evidence?.status] || '待核实';
       const fullDecision = item.raw?.status_detail || item.statusDetail || item.note || '';
+      const tmdbVerified = Boolean(
+        Number(item.totalEpisodes || item.raw?.total_episodes || 0) > 0
+        && ev.metadata_binding_verified !== false
+        && ev.meta_status !== 'metadata_unverified'
+      );
+      const tmdbMetaHtml = hasValidTmdb
+        ? `<a href="${escapeHtml(tmdbShowUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline font-mono font-semibold">TMDB ${escapeHtml(rawTmdbStr)} · 查看剧集 <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i></a>${tmdbSeasonUrl ? ` <span class="text-slate-400">·</span> <a href="${escapeHtml(tmdbSeasonUrl)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline font-medium">查看 S${String(seasonNumInt).padStart(2, '0')} 季页 <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i></a>` : ''}`
+        : `<span>TMDB ${escapeHtml(rawTmdbStr || '未核实')}</span>`;
       const canForceFromDetail = !isAiring && !item.raw?.airing_protected && !['archived', 'ignored', 'source_missing'].includes(item.raw?.status || '') && ((item.raw?.local_episode_count || 0) > 0 || (item.current || 0) > 0);
       const detailForceActionHtml = canForceFromDetail
         ? `<div class="pt-1 flex flex-wrap items-center gap-2"><button type="button" onclick="openForceArchiveFromDetail('${escapeHtml(item.id)}')" class="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 text-xs font-semibold hover:bg-amber-100">已复核无误 · 强制归档</button><span class="text-[11px] text-slate-500">先生成只读搬移清单确认，严格保持同名零覆盖</span></div>`
@@ -8104,11 +8149,11 @@
       const summaryHtml = `<div class="p-3 rounded-xl border bg-slate-50 dark:bg-slate-800 space-y-2">
         <div class="font-bold">当前结论</div><div>${escapeHtml(decision)}</div>
         <div class="text-xs"><b>下一步：</b>${escapeHtml(nextStep)}</div>
-        <div class="text-xs">资料收录：${escapeHtml(total)} 集 · 播期：${escapeHtml(broadcast)} · TMDB ${escapeHtml(item.tmdbId || '未核实')}</div>
+        <div class="text-xs flex flex-wrap items-center gap-x-1.5 gap-y-1"><span><b>资料收录：</b>${escapeHtml(total)} 集 · <b>播期：</b>${escapeHtml(broadcast)} ·</span> ${tmdbMetaHtml}</div>
         ${ev.review_resolution?.all_distinct_retained ? '<div class="text-xs text-emerald-600">同集独立版本已保留，无需作为重复副本处理。</div>' : ''}
         <div class="text-xs break-all"><b>源端：</b>${escapeHtml(item.pathA || item.raw?.season_path || '未记录')}</div>
         <div class="text-xs break-all"><b>归档目标：</b>${escapeHtml(item.pathB || item.raw?.archive_target_path || '待确定')}（目标路径不代表已经归档）</div>
-        ${renderDoubanLookup(lookup, fusion.douban_id)}
+        ${renderDoubanLookup(lookup, fusion.douban_id, tmdbVerified)}
         ${detailForceActionHtml}
       </div>`;
       bodyEl.innerHTML = summaryHtml + `<details class="mt-3"><summary class="cursor-pointer font-semibold">识别依据、文件与历史记录</summary><div class="mt-3 space-y-3"><div class="text-xs break-words">${escapeHtml(fullDecision)}</div>${parts.join('')}</div></details>`;
@@ -12063,7 +12108,7 @@
               <span class="w-2 h-2 rounded-full bg-indigo-500"></span> 2. 系统准备怎么改（原识别 → 新识别）
             </div>
             <div class="text-[11px] text-slate-600 dark:text-slate-400">MP 原识别: <span class="font-mono">${escapeHtml(origTxt)}</span></div>
-            <div class="text-[11px] text-slate-800 dark:text-slate-200">拟用识别: 《<span class="font-bold">${escapeHtml(item.title || '待确认')}</span>》 (${item.media_type === 'movie' ? '电影' : '电视剧'}) · <span class="font-mono font-bold">${escapeHtml(epsTxt)}</span> ${item.part ? `[分段: ${escapeHtml(item.part)}]` : ''} · TMDB:${item.tmdb_id || '待查'}</div>
+            <div class="text-[11px] text-slate-800 dark:text-slate-200">拟用识别: 《<span class="font-bold">${escapeHtml(item.title || '待确认')}</span>》 (${item.media_type === 'movie' ? '电影' : '电视剧'}) · <span class="font-mono font-bold">${escapeHtml(epsTxt)}</span> ${item.part ? `[分段: ${escapeHtml(item.part)}]` : ''} · ${item.tmdb_id && /^\d+$/.test(String(item.tmdb_id)) ? `<a href="https://www.themoviedb.org/${item.media_type === 'movie' ? 'movie' : 'tv'}/${escapeHtml(item.tmdb_id)}" target="_blank" rel="noopener noreferrer" class="text-indigo-600 dark:text-indigo-400 hover:underline font-mono font-semibold">TMDB:${escapeHtml(item.tmdb_id)} <i class="fa-solid fa-arrow-up-right-from-square text-[9px]"></i></a>` : `TMDB:${escapeHtml(item.tmdb_id || '待查')}`}</div>
           </div>
 
           <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800 space-y-1">

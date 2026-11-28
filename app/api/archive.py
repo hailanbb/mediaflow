@@ -3096,10 +3096,17 @@ async def _clean_source_redundant_impl(
                     src_parent = posixpath.dirname(expected_target)
                     dst_parent = posixpath.dirname(norm_target)
                     tag = re.search(r"\[tmdbid[=:](\d+)\]", posixpath.basename(src_parent), re.I)
-                    if (not tag or str(rec.tmdb_id) != tag[1]
-                            or posixpath.dirname(src_parent) != posixpath.dirname(dst_parent)):
+                    src_cat_dir = posixpath.dirname(src_parent)
+                    dst_cat_dir = posixpath.dirname(dst_parent)
+                    same_cat = (src_cat_dir == dst_cat_dir)
+                    same_media_group = (
+                        not same_cat
+                        and posixpath.dirname(src_cat_dir) == posixpath.dirname(dst_cat_dir)
+                        and posixpath.dirname(src_cat_dir).startswith(norm_archive_root + "/")
+                    )
+                    if not tag or str(rec.tmdb_id) != tag[1] or not (same_cat or same_media_group):
                         raise ValueError("归档别名目录的作品或分类不匹配")
-                    category = await cd2.list_files(posixpath.dirname(dst_parent), force_refresh=True)
+                    category = await cd2.list_files(dst_cat_dir, force_refresh=True)
                     matches = [i["path"] for i in category if i["isDirectory"]
                                and re.search(rf"\[tmdbid[=:]{tag[1]}\]", i["name"], re.I)]
                     seasons = await cd2.list_files(dst_parent, force_refresh=True)
@@ -3130,8 +3137,8 @@ async def _clean_source_redundant_impl(
                 try:
                     target_files = await cd2.list_files(archive_target, force_refresh=True)
                 except Exception as target_read_err:
-                    # 自愈回退（v2.5.87）：若 archive_target 被历史异名目录确认写成未新建的同名预期路径，
-                    # 在同一受控归档分类下按显式 [tmdbid=ID] 与季号严格核查是否存在唯一真实归档季目录。
+                    # 自愈回退（v2.5.87–v2.5.88）：若 archive_target 指向未新建的同名预期路径，
+                    # 先在同一归档分类、再在同一受控媒体大类兄弟分类下按显式 [tmdbid=ID] 与季号严格核查唯一真实归档季目录。
                     src_parent_for_alias = posixpath.dirname(expected_target)
                     tag_alias = re.search(r"\[tmdbid[=:](\d+)\]", posixpath.basename(src_parent_for_alias), re.I)
                     resolved_alias_target = ""
@@ -3140,13 +3147,14 @@ async def _clean_source_redundant_impl(
                         and tag_alias
                         and str(rec.tmdb_id or "").strip() == tag_alias.group(1)
                     ):
+                        tid_val = tag_alias.group(1)
                         archive_cat_dir = posixpath.dirname(src_parent_for_alias)
+                        alias_matches: list[str] = []
                         try:
                             cat_entries = await cd2.list_files(archive_cat_dir, force_refresh=True)
                         except Exception:
                             cat_entries = None
                         if isinstance(cat_entries, list):
-                            tid_val = tag_alias.group(1)
                             alias_matches = [
                                 posixpath.normpath(i["path"])
                                 for i in cat_entries
@@ -3155,23 +3163,49 @@ async def _clean_source_redundant_impl(
                                 and i.get("path")
                                 and re.search(rf"\[tmdbid[=:]{tid_val}\]", str(i.get("name") or ""), re.I)
                             ]
-                            if len(alias_matches) == 1:
-                                alias_show_dir = alias_matches[0]
-                                try:
-                                    alias_seasons = await cd2.list_files(alias_show_dir, force_refresh=True)
-                                except Exception:
-                                    alias_seasons = None
-                                if isinstance(alias_seasons, list):
-                                    season_matches = [
-                                        posixpath.normpath(s["path"])
-                                        for s in alias_seasons
-                                        if isinstance(s, dict)
-                                        and s.get("isDirectory")
-                                        and s.get("path")
-                                        and _parse_season_number(str(s.get("name") or "")) == rec.season_number
-                                    ]
-                                    if len(season_matches) == 1:
-                                        resolved_alias_target = season_matches[0]
+                        media_group_dir = posixpath.dirname(archive_cat_dir)
+                        if not alias_matches and media_group_dir.startswith(norm_archive_root + "/"):
+                            try:
+                                sib_cats = await cd2.list_files(media_group_dir, force_refresh=True)
+                            except Exception:
+                                sib_cats = None
+                            if isinstance(sib_cats, list):
+                                for sc in sib_cats:
+                                    if not isinstance(sc, dict) or not sc.get("isDirectory") or not sc.get("path"):
+                                        continue
+                                    sc_path = posixpath.normpath(sc["path"])
+                                    if sc_path == archive_cat_dir:
+                                        continue
+                                    try:
+                                        sc_entries = await cd2.list_files(sc_path, force_refresh=True)
+                                    except Exception:
+                                        sc_entries = None
+                                    if isinstance(sc_entries, list):
+                                        for i in sc_entries:
+                                            if (
+                                                isinstance(i, dict)
+                                                and i.get("isDirectory")
+                                                and i.get("path")
+                                                and re.search(rf"\[tmdbid[=:]{tid_val}\]", str(i.get("name") or ""), re.I)
+                                            ):
+                                                alias_matches.append(posixpath.normpath(i["path"]))
+                        if len(alias_matches) == 1:
+                            alias_show_dir = alias_matches[0]
+                            try:
+                                alias_seasons = await cd2.list_files(alias_show_dir, force_refresh=True)
+                            except Exception:
+                                alias_seasons = None
+                            if isinstance(alias_seasons, list):
+                                season_matches = [
+                                    posixpath.normpath(s["path"])
+                                    for s in alias_seasons
+                                    if isinstance(s, dict)
+                                    and s.get("isDirectory")
+                                    and s.get("path")
+                                    and _parse_season_number(str(s.get("name") or "")) == rec.season_number
+                                ]
+                                if len(season_matches) == 1:
+                                    resolved_alias_target = season_matches[0]
                     if not resolved_alias_target:
                         raise target_read_err
                     log.info(

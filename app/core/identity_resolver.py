@@ -41,8 +41,36 @@ _PLATFORM_TAG_MAP = {
     "cr": "CR",
     "crunchyroll": "CR",
     "bilibili": "Bilibili",
+    "b-global": "B-Global",
+    "friday": "friDay",
+    "kktv": "KKTV",
+    "myvideo": "MyVideo",
+    "wetv": "WeTV",
+    "iq": "iQIYI",
+    "hulu": "Hulu",
+    "max": "Max",
+    "peacock": "Peacock",
+    "paramount": "Paramount",
+    "bbc": "BBC",
+    "itv": "ITV",
     "amc": "AMC",
 }
+
+
+def _extract_release_group(release_segment: str) -> str:
+    """从原始发行段末尾提取压制组/发布组标识（如 '...H.264-MWeb' -> 'mweb'）。"""
+    if not release_segment:
+        return ""
+    cleaned = re.sub(r"\s*\(\d+\)\s*$", "", release_segment.strip())
+    m = re.search(r"-([A-Za-z0-9_]{2,20})(?:@[A-Za-z0-9_]+)?$", cleaned)
+    if not m:
+        return ""
+    grp = m.group(1).casefold()
+    if grp in _RELEASE_STOP_TOKENS or grp in {"dl", "rip", "hd", "sd", "tv", "part1", "part2"}:
+        return ""
+    if re.fullmatch(r"(?:\d{3,4}[pi]?|[xh]?26[45]|ddp?\d*|aac\d*|ep?\d+|s\d+e\d+)", grp):
+        return ""
+    return grp
 
 
 def load_seed_season_mappings() -> list[dict[str, Any]]:
@@ -205,6 +233,7 @@ def extract_release_clues(filename: str) -> dict[str, Any]:
 
     file_tmdb_ids = extract_explicit_tmdb_ids(filename)
     latin_series = _extract_latin_core(series_title) if series_title else ""
+    release_group = _extract_release_group(target) if has_release_segment else ""
 
     return {
         "filename": filename,
@@ -215,6 +244,7 @@ def extract_release_clues(filename: str) -> dict[str, Any]:
         "release_episode_title": ep_title,
         "release_years": years,
         "platform_tags": platform_tags,
+        "release_group": release_group,
         "file_tmdb_ids": file_tmdb_ids,
     }
 
@@ -377,6 +407,8 @@ def analyze_season_release_signals(
     primary_work: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """聚合并分析整季视频文件的发行片名、跨作品混装与分集标题特征。"""
+    from app.core.episode_parser import parse_episode as _parse_ep_fallback
+
     work_info = primary_work or {}
     known_norms, latin_norms, has_latin_identity = _collect_known_work_titles_with_meta(work_info, show_name)
     primary_tid = str(work_info.get("tmdb_id") or "").strip()
@@ -384,6 +416,10 @@ def analyze_season_release_signals(
     ep_by_path: dict[str, ParsedEpisode] = {ep.filepath: ep for ep in parsed_episodes}
     video_names: list[str] = []
     release_titles: dict[str, str] = {}
+    title_files_by_norm: dict[str, list[str]] = {}
+    title_eps_by_norm: dict[str, set[int]] = {}
+    title_lineages_by_norm: dict[str, set[str]] = {}
+    unverified_catalog_prefixes: list[str] = []
     ep_title_hints: dict[int, str] = {}
     years_seen: list[int] = []
     tags_seen: list[str] = []
@@ -403,6 +439,12 @@ def analyze_season_release_signals(
         if len(sample_files) < 5:
             sample_files.append(name)
         clue = extract_release_clues(name)
+        parsed = ep_by_path.get(path) or _parse_ep_fallback(name, path, int(item.get("size") or 0))
+        file_ep_nums = {int(e) for e in (parsed.episode_numbers if parsed else []) if isinstance(e, int) and e > 0}
+        cat_pref = str(clue.get("catalog_prefix") or "").strip()
+        if cat_pref and known_norms and not _titles_compatible(cat_pref, known_norms):
+            if cat_pref not in unverified_catalog_prefixes:
+                unverified_catalog_prefixes.append(cat_pref)
         for fid in clue.get("file_tmdb_ids") or []:
             if fid not in distinct_file_tmdb_ids:
                 distinct_file_tmdb_ids.append(fid)
@@ -419,6 +461,14 @@ def analyze_season_release_signals(
             norm_rt = strip_leading_article(normalize_title_token(rtitle))
             if norm_rt:
                 release_titles.setdefault(norm_rt, rtitle)
+                title_files_by_norm.setdefault(norm_rt, []).append(name)
+                title_eps_by_norm.setdefault(norm_rt, set()).update(file_ep_nums)
+                lin_set = title_lineages_by_norm.setdefault(norm_rt, set())
+                r_grp = str(clue.get("release_group") or "").strip()
+                if r_grp:
+                    lin_set.add(f"grp:{r_grp}")
+                for ptag in clue["platform_tags"]:
+                    lin_set.add(f"plat:{ptag.casefold()}")
                 if _has_latin(rtitle):
                     comparable = has_latin_identity and bool(latin_norms or known_norms)
                 else:
@@ -426,13 +476,77 @@ def analyze_season_release_signals(
                 if comparable and not _titles_compatible(rtitle, known_norms):
                     if name not in incompatible_files:
                         incompatible_files.append(name)
-        parsed = ep_by_path.get(path)
         if parsed and parsed.episode_numbers and clue["release_episode_title"]:
             for enum in parsed.episode_numbers:
                 ep_title_hints.setdefault(enum, clue["release_episode_title"])
 
     raw_distinct = list(release_titles.values())
     clustered_titles = _cluster_release_titles(raw_distinct, known_norms)
+    release_title_bridged = False
+
+    # 同季同源分集切换罗马音/外文译名桥接：
+    # 当目录带明确有效 TMDB ID、无文件级异作品 ID 冲突、前缀一致，且至少一簇发行名已匹配官方标题/别名，
+    # 其余簇与已验证簇集号严格互补不重叠、并共享相同发布组或流媒体平台来源时（如 moupapa E01-E02 + Thats.Enough.Dad E03-E06 均来自 friDay/MWeb），
+    # 确认属于同一作品在中途切换译名写法，自动桥接免误报混放。
+    has_explicit_work_id = bool(
+        (primary_tid and primary_tid.isdigit())
+        or re.search(r"\[tmdbid[=:]\d+\]", show_name or "", re.I)
+    )
+    if (
+        len(clustered_titles) >= 2
+        and has_explicit_work_id
+        and known_norms
+        and not explicit_file_tmdb_conflicts
+        and len(distinct_file_tmdb_ids) < 2
+        and not unverified_catalog_prefixes
+    ):
+        # 重建每个聚合簇对应的成员 norm、集号集合、来源签名与已验证标记
+        cluster_meta: list[dict[str, Any]] = []
+        for rep in clustered_titles:
+            members = [
+                n_rt for n_rt, raw_t in release_titles.items()
+                if raw_t == rep
+                or _titles_pair_compatible(raw_t, rep)
+                or (_titles_compatible(raw_t, known_norms) and _titles_compatible(rep, known_norms))
+            ]
+            c_eps: set[int] = set()
+            c_lin: set[str] = set()
+            c_files: list[str] = []
+            c_verified = False
+            for m_norm in members:
+                c_eps |= title_eps_by_norm.get(m_norm, set())
+                c_lin |= title_lineages_by_norm.get(m_norm, set())
+                c_files.extend(title_files_by_norm.get(m_norm, []))
+                if _titles_compatible(release_titles[m_norm], known_norms):
+                    c_verified = True
+            cluster_meta.append({
+                "rep": rep,
+                "eps": c_eps,
+                "lineages": c_lin,
+                "files": c_files,
+                "verified": c_verified,
+            })
+
+        verified_clusters = [c for c in cluster_meta if c["verified"]]
+        unverified_clusters = [c for c in cluster_meta if not c["verified"]]
+        if verified_clusters and all(bool(c["eps"]) for c in cluster_meta):
+            seen_eps: set[int] = set()
+            disjoint_ok = True
+            for c in cluster_meta:
+                if seen_eps & c["eps"]:
+                    disjoint_ok = False
+                    break
+                seen_eps |= c["eps"]
+            verified_lineages: set[str] = set().union(*(c["lineages"] for c in verified_clusters))
+            lineage_ok = bool(verified_lineages) and all(
+                bool(c["lineages"] & verified_lineages) for c in unverified_clusters
+            )
+            if disjoint_ok and lineage_ok:
+                release_title_bridged = True
+                bridged_files = {fn for c in unverified_clusters for fn in c["files"]}
+                incompatible_files = [fn for fn in incompatible_files if fn not in bridged_files]
+                clustered_titles = [verified_clusters[0]["rep"]]
+
     dominant_title = clustered_titles[0] if clustered_titles else (raw_distinct[0] if raw_distinct else "")
     mixed_works = (len(distinct_file_tmdb_ids) >= 2) or (len(clustered_titles) >= 2)
 
@@ -441,6 +555,7 @@ def analyze_season_release_signals(
         "dominant_release_title": dominant_title,
         "distinct_release_titles": clustered_titles,
         "raw_release_titles": raw_distinct,
+        "release_title_bridged": release_title_bridged,
         "mixed_works": mixed_works,
         "has_latin_known_identity": has_latin_identity,
         "incompatible_with_primary": bool(incompatible_files),
@@ -775,7 +890,7 @@ def reevaluate_offline_conflict(
         return False, {}, signals
 
     kind = str(conf.get("kind") or "")
-    if kind == "mixed_works":
+    if kind in ("mixed_works", "release_title_unverified"):
         if signals.get("mixed_works"):
             return True, conf, signals
         return False, {}, signals

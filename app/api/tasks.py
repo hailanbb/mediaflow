@@ -769,7 +769,8 @@ async def _rebuild_offline_directory_groups(
             p_arc = normalize_dir_path(dual.get("primary_path") or "")
             if p_arc and p_arc != "/" and normalize_dir_path(r.season_path) != norm_show:
                 arc_show = normalize_dir_path(p_arc.rsplit("/", 1)[0])
-                if arc_show and arc_show != norm_show:
+                arc_cat = resolve_category_key(arc_show, settings.source_root, settings.archive_root)
+                if arc_show and arc_show != norm_show and arc_cat == cat_key:
                     entries_by_key[(cat_key, tid_str)].append(
                         build_physical_dir_entry(
                             side="archive",

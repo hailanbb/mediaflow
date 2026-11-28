@@ -194,10 +194,17 @@ def evaluate_confirmation_outcome(
 
     rel_ev = (evidence or {}).get("release_evidence") or {}
     explicit_file_conflicts = list(rel_ev.get("explicit_file_tmdb_conflicts") or [])
-    mixed_works = bool(
-        (conflict or {}).get("kind") == "mixed_works"
-        or rel_ev.get("mixed_works")
+    distinct_file_ids = list(rel_ev.get("distinct_file_tmdb_ids") or [])
+    has_explicit_multi_id_mix = (
+        len(distinct_file_ids) >= 2
+        or bool(explicit_file_conflicts and not id_confirmed)
+        or ((conflict or {}).get("kind") == "mixed_works" and not (conflict or {}).get("ambiguous"))
     )
+    unverified_multi_release = bool(
+        (conflict or {}).get("kind") == "release_title_unverified"
+        or (rel_ev.get("mixed_works") and not has_explicit_multi_id_mix)
+    )
+    mixed_works = has_explicit_multi_id_mix or (unverified_multi_release and not id_confirmed)
     is_segmented_unverified = (
         current_status == "archive_check"
         or (current_status == "period_review" and bool(((evidence or {}).get("period_evidence") or {}).get("is_segmented")))

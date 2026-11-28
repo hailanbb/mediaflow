@@ -155,13 +155,14 @@ async def _find_archive_season(
     extra_targets_out: list[dict[str, Any]] | None = None,
     confirmed_target_dir: str = "",
     multi_archive_dirs_out: list[str] | None = None,
+    archive_root: str = "",
 ) -> tuple[str | None, bool]:
-    """在归档分类内按显式作品 ID 和季号匹配；兼容跨条目映射目标目录双向取证。"""
+    """在归档分类内（及同媒体大类兄弟分类下）按显式作品 ID 和季号匹配；兼容跨条目映射目标目录双向取证。"""
     async def directories(path):
         if path not in cache:
             try:
                 entries = await cd2.list_files(path)
-            except FileNotFoundError:
+            except (FileNotFoundError, KeyError):
                 entries = []
             except GrpcError as exc:
                 if exc.status != 5:
@@ -226,10 +227,46 @@ async def _find_archive_season(
                     return None, True
                 raise ValueError("同分类有多个相同 TMDB ID 的归档目录：" + "、".join(same_work))
             same_work = [chosen_name]
-        if not same_work:
-            return None, False
-        alias = same_work[0] != expected_name
-        parent = f"{cat_prefix}/{same_work[0]}"
+        if same_work:
+            alias = same_work[0] != expected_name
+            parent = f"{cat_prefix}/{same_work[0]}"
+        else:
+            # 跨二级分类按显式 [tmdbid=ID] 回退定位（例如源端在「电视剧/日本剧集/人类标本 [tmdbid=298203]」，
+            # 实际已归档在「电视剧/欧美剧集/人体标本 [tmdbid=298203]」）：严格限定在同一受控媒体大类目录内。
+            arch_norm = archive_root.rstrip("/") if archive_root else ""
+            media_group_dir = cat_prefix.rsplit("/", 1)[0] if "/" in cat_prefix else ""
+            cross_paths: list[str] = []
+            if (
+                arch_norm
+                and media_group_dir
+                and media_group_dir != arch_norm
+                and media_group_dir.startswith(arch_norm + "/")
+            ):
+                for sib_cat in await directories(media_group_dir):
+                    sib_cat_path = f"{media_group_dir}/{sib_cat['name']}"
+                    if sib_cat_path == cat_prefix:
+                        continue
+                    for d_ent in await directories(sib_cat_path):
+                        if re.search(rf"\[tmdbid[=:]{tag}\]", d_ent["name"], re.I):
+                            cross_paths.append(f"{sib_cat_path}/{d_ent['name']}")
+            if len(cross_paths) > 1:
+                chosen_cross = ""
+                if confirmed_target_dir:
+                    norm_conf = confirmed_target_dir.rstrip("/")
+                    for cp in cross_paths:
+                        if cp == norm_conf:
+                            chosen_cross = cp
+                            break
+                if not chosen_cross:
+                    if multi_archive_dirs_out is not None:
+                        multi_archive_dirs_out.extend(cross_paths)
+                        return None, True
+                    raise ValueError("归档库跨分类存在多个相同 TMDB ID 的目录：" + "、".join(cross_paths))
+                cross_paths = [chosen_cross]
+            if not cross_paths:
+                return None, False
+            alias = True
+            parent = cross_paths[0]
 
     names = [e["name"] for e in await directories(parent)
              if e["name"] == season_name or
@@ -1355,6 +1392,7 @@ async def run_inspection(
                         extra_targets_out=extra_archive_targets,
                         confirmed_target_dir=confirmed_target_dir,
                         multi_archive_dirs_out=multi_archive_dirs,
+                        archive_root=archive_root,
                     )
                     if multi_archive_dirs:
                         tid_label = show_tid_str or (tmdb_match.group(1) if tmdb_match else "?")
@@ -1364,18 +1402,24 @@ async def run_inspection(
                             "已归并到组级复核卡，确认目标目录前暂停写入与删除。"
                         )
                         if show_tid_str.isdigit():
-                            arc_entries = [
-                                build_physical_dir_entry(
-                                    side="archive",
-                                    category=show_cat_key,
-                                    show_path=mp_dir,
-                                    tmdb_id=show_tid_str,
-                                )
-                                for mp_dir in multi_archive_dirs
+                            same_cat_multi = [
+                                mp_dir for mp_dir in multi_archive_dirs
+                                if resolve_category_key(mp_dir, global_source_root, archive_root) == show_cat_key
                             ]
-                            async with lock:
-                                physical_dir_entries_by_key.setdefault((show_cat_key, show_tid_str), []).extend(arc_entries)
+                            if same_cat_multi:
+                                arc_entries = [
+                                    build_physical_dir_entry(
+                                        side="archive",
+                                        category=show_cat_key,
+                                        show_path=mp_dir,
+                                        tmdb_id=show_tid_str,
+                                    )
+                                    for mp_dir in same_cat_multi
+                                ]
+                                async with lock:
+                                    physical_dir_entries_by_key.setdefault((show_cat_key, show_tid_str), []).extend(arc_entries)
                     archived_eps: set[int] = set()
+                    is_cross_category_archive = False
                     if actual:
                         archive_target = actual
                         archive_items = await cd2_client.list_files(actual)
@@ -1386,12 +1430,14 @@ async def run_inspection(
                             if _verified_video(ep, season_num):
                                 archived_eps.update(ep.episode_numbers)
                         archived_eps_this_season = sorted(archived_eps)
-                        if show_tid_str.isdigit():
-                            actual_show_dir = (
-                                normalize_dir_path(actual)
-                                if normalize_dir_path(season_path) == normalize_dir_path(show_path)
-                                else posixpath.dirname(normalize_dir_path(actual))
-                            )
+                        actual_show_dir = (
+                            normalize_dir_path(actual)
+                            if normalize_dir_path(season_path) == normalize_dir_path(show_path)
+                            else posixpath.dirname(normalize_dir_path(actual))
+                        )
+                        actual_cat_key = resolve_category_key(actual_show_dir, global_source_root, archive_root)
+                        is_cross_category_archive = bool(actual_cat_key != show_cat_key)
+                        if show_tid_str.isdigit() and not is_cross_category_archive:
                             async with lock:
                                 physical_dir_entries_by_key.setdefault((show_cat_key, show_tid_str), []).append(
                                     build_physical_dir_entry(
@@ -1438,6 +1484,7 @@ async def run_inspection(
                             "source_episodes": source_pos_eps_list,
                             "archived_episodes": sorted(archived_eps),
                             "combined_episodes": sorted(combined),
+                            "cross_category_archive": bool(is_cross_category_archive),
                         }
                         if actual:
                             alias_covered = (alias and archive_verified and source_eps and source_eps <= archived_eps
@@ -1559,8 +1606,8 @@ async def run_inspection(
                                     status = "archive_check"
                                     missing = []
                                     detail = (
-                                        f"资料总集数 {total_eps}；Emby 已收录全部 {len(emby_eps)} 集（无需补缺），"
-                                        f"但归档库物理正片尚未直接定位，已移出补缺待办。"
+                                        f"资料总集数 {total_eps}；Emby 媒体库索引显示存在 {len(emby_eps)} 集记录，"
+                                        f"但 CD2 源端与归档库均未定位到物理正片（可能为 Emby 索引滞后未刷新，或文件存放于当前归档根之外），已移出补缺待办（转入异常待核实）。"
                                     )
                                 elif season_finished:
                                     status = "download_needed"
@@ -1798,11 +1845,19 @@ async def run_inspection(
                 overflow = [e.filename for e in regular_episodes if any(n > total_eps for n in e.episode_numbers)]
                 if overflow:
                     detail += " 请核对越界文件：" + "、".join(overflow[:3]) + "。"
-            attachments = {".nfo", ".jpg", ".jpeg", ".png", ".webp"}
+            from app.core.auxiliary_inventory import is_ignorable_junk_or_scrape_temp
+            attachments = {".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn"}
             if (status == "archive_check" and archive_verified and not segmented and not parsed_episodes
-                    and all(not f["isDirectory"] and PurePosixPath(f["name"]).suffix.lower() in attachments for f in season_files)):
-                status = "verified_complete"
-                detail = "归档正片已齐，源端只留元数据附件，已完成"
+                    and all(not f["isDirectory"] and (PurePosixPath(f["name"]).suffix.lower() in attachments or is_ignorable_junk_or_scrape_temp(f["name"])) for f in season_files)):
+                if alias:
+                    status = "already_archived"
+                    detail = (
+                        f"已按同一 TMDB ID 核实归档库目录（{actual}）全 {total_eps}/{total_eps} 集正片已齐；"
+                        "当前源季仅残留元数据附件（无视频文件），可执行「清理已归档源端」回收残留目录。"
+                    )
+                else:
+                    status = "verified_complete"
+                    detail = "归档正片已齐，源端只留元数据附件，已完成"
             if status == "archive_check":
                 if not parsed_episodes and not any(i["isDirectory"] for i in season_files):
                     detail += " 源端仅见附件，未找到正片文件。"
@@ -1981,6 +2036,8 @@ async def run_inspection(
                 "release_evidence": {
                     "dominant_release_title": release_signals.get("dominant_release_title") or "",
                     "distinct_release_titles": release_signals.get("distinct_release_titles") or [],
+                    "raw_release_titles": release_signals.get("raw_release_titles") or [],
+                    "release_title_bridged": bool(release_signals.get("release_title_bridged")),
                     "release_years": release_signals.get("release_years") or [],
                     "platform_tags": release_signals.get("platform_tags") or [],
                     "sample_files": release_signals.get("sample_files") or [],
