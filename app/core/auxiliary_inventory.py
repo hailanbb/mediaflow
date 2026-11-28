@@ -5,14 +5,17 @@ from __future__ import annotations
 import posixpath
 import re
 
-_AUX_EXTENSIONS = {".nfo", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif", ".tbn", ".txt"}
+_AUX_EXTENSIONS = {".nfo", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif", ".tbn", ".svg", ".xml", ".txt"}
 
 _IGNORABLE_JUNK_NAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 
+_SCRAPE_IMAGE_EXT_PATTERN = r"(?:jpg|jpeg|png|webp|avif|bmp|gif|tbn|svg)"
+
 # 匹配 Emby/Jellyfin/MP/115 刮削原子写中断产生的临时文件（如 .tvshow.nfo.6TlXQz、poster.cpt54r）及 AppleDouble (._*)
 _SCRAPE_STEM_PATTERN = (
-    r"(?:tvshow|season\d*|movie|poster|fanart|backdrop|banner|logo|clearlogo|clearart|"
-    r"landscape|thumb|folder|disc|season(?:\d+|-specials)-(?:poster|fanart|backdrop|banner|landscape|thumb))"
+    r"(?:tvshow|series|season(?:\d+|-specials|-all)?|movie|poster|fanart\d*|backdrop\d*|banner|logo|clearlogo|clearart|"
+    r"landscape|thumb|folder|disc|characterart|keyart|theme|"
+    r"season(?:\d+|-specials|-all)-(?:poster|fanart|backdrop|banner|clearlogo|logo|clearart|landscape|thumb))"
 )
 _PROTECTED_MEDIA_OR_SUB_EXTS = frozenset({
     ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv", ".webm", ".iso", ".strm",
@@ -23,17 +26,18 @@ _SCRAPE_TEMP_FILE_RE = re.compile(
     rf"(?i)^(?:"
     rf"\._.+|"
     rf"\.{_SCRAPE_STEM_PATTERN}(?:\.[a-z0-9]{{2,6}})?\.[a-z0-9_-]{{4,24}}|"
-    rf"{_SCRAPE_STEM_PATTERN}(?:\.(?:nfo|jpg|jpeg|png|webp|tbn))?\.(?:tmp|temp|bak|(?=[a-z0-9_-]*\d)[a-z0-9_-]{{5,24}})"
+    rf"{_SCRAPE_STEM_PATTERN}(?:\.(?:nfo|xml|{_SCRAPE_IMAGE_EXT_PATTERN}))?\.(?:tmp|temp|bak|(?=[a-z0-9_-]*\d)[a-z0-9_-]{{5,24}})"
     rf")$"
 )
 
 # 标准剧根及季级公共刮削元数据文件（可由媒体服务器随时重新生成，同名无需重复堆叠至子目录）
 _STANDARD_SCRAPE_ASSET_RE = re.compile(
-    r"(?i)^(?:"
-    r"tvshow\.nfo|season(?:\d+)?\.nfo|movie\.nfo|"
-    r"(?:poster|backdrop|fanart|banner|clearlogo|logo|clearart|landscape|thumb|folder|disc)\.(?:jpg|jpeg|png|webp|avif|bmp|gif|tbn)|"
-    r"season(?:\d+|-specials)-(?:poster|backdrop|fanart|banner|landscape|thumb)\.(?:jpg|jpeg|png|webp|avif|bmp|gif|tbn)"
-    r")$"
+    rf"(?i)^(?:"
+    rf"(?:tvshow|series|season(?:\d+|-specials|-all)?|movie)\.(?:nfo|xml)|"
+    rf"(?:poster|backdrop\d*|fanart\d*|banner|clearlogo|logo|clearart|landscape|thumb|folder|disc|characterart|keyart|theme)\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
+    rf"season(?:\d+|-specials|-all)-(?:poster|backdrop|fanart|banner|clearlogo|logo|clearart|landscape|thumb)\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
+    rf"(?!.*(?<![a-z0-9])s\d{{1,2}}e\d{{1,4}}).+-(?:poster|fanart|banner|logo|clearart|clearlogo|landscape|backdrop)\.{_SCRAPE_IMAGE_EXT_PATTERN}"
+    rf")$"
 )
 
 

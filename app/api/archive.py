@@ -50,7 +50,7 @@ GLOBAL_PROTECTED_STEMS = {
 }
 
 KNOWN_PUBLIC_ASSET_EXTS = {
-    ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".svg", ".xml"
+    ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif", ".tbn", ".svg", ".xml"
 }
 
 
@@ -2118,6 +2118,20 @@ async def execute_archive(
                             r_item["outcome"] = "archived_pending_cleanup"
                             r_item["next_step"] = "check_retained"
                             r_item["message"] = f"{r_item['message']}（{cleanup_info.get('reason')}）"
+                            rec_obj = await db.get(SeasonRecord, r_item["season_record_id"])
+                            if rec_obj is not None and rec_obj.status == "archived":
+                                rec_ev = json.loads(rec_obj.evidence_json or "{}")
+                                rec_ev["source_season_cleanup"] = {
+                                    "verified": True,
+                                    "source_path": posixpath.normpath(rec_obj.season_path),
+                                    "archive_target": posixpath.normpath(rec_obj.archive_target_path or ""),
+                                }
+                                rec_ev["source_root_cleanup"] = cleanup_info
+                                rec_obj.evidence_json = json.dumps(rec_ev, ensure_ascii=False)
+                                rec_obj.status = "already_archived"
+                                rec_obj.status_detail = (
+                                    f"本季已归档至 {rec_obj.archive_target_path}，剧集外层待处理：{cleanup_info.get('reason', '')}"
+                                )
 
             finally:
                 _release_show_locks(locks)
@@ -3219,7 +3233,10 @@ async def _clean_source_redundant_impl(
                 checked_listing(src_files, source_season_path)
                 checked_listing(target_files, archive_target)
 
-                from app.core.auxiliary_inventory import is_ignorable_junk_or_scrape_temp
+                from app.core.auxiliary_inventory import (
+                    is_ignorable_junk_or_scrape_temp,
+                    is_standard_scrape_asset,
+                )
 
                 src_video_eps: set[int] = set()
                 src_subs: list[dict] = []
@@ -3264,6 +3281,7 @@ async def _clean_source_redundant_impl(
                         src_subs.append(sf)
                     elif (
                         not is_ignorable_junk_or_scrape_temp(sf_name)
+                        and not is_standard_scrape_asset(sf_name)
                         and posixpath.splitext(sf_name)[1].lower() not in {".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn"}
                     ):
                         raise ValueError("源端另有待核对文件：" + sf_name)

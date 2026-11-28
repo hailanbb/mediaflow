@@ -1,5 +1,16 @@
 # MediaFlow 版本管理
 
+## v2.5.89（2026-11-28，已同步 GitHub）
+
+- **「齐全可归档／待复核清理」源剧根矢量刮削资产（`logo.svg`）白名单对齐与归档外层待处理可恢复留痕**：
+  - **根治含 `logo.svg` 等矢量／扩展刮削资产的剧集归档时误报 `源剧根存在未知附件：logo.svg`（`app/core/auxiliary_inventory.py`、`app/api/archive.py`）**：
+    - 复盘现网《鲭鱼罐头，飞向宇宙 (2026) `[tmdbid=315209]`》S01：源剧根含刮削生成的 `logo.svg / poster.jpg / season01-poster.jpg / tvshow.nfo`，此前 `archive.py` 的 `KNOWN_PUBLIC_ASSET_EXTS` 已纳入 `.svg / .xml`，但 `auxiliary_inventory.py` 的 `is_standard_scrape_asset` 与 `is_disposable_legacy_aux_file` 漏掉 `.svg / .xml` 及 `characterart / keyart / theme` 等词干，导致双端白名单分裂并抛出 `剧根附件保全未完成：源剧根存在未知附件：logo.svg`，中断剧根缺失资产补齐与空壳回收。
+    - 统一双端公共刮削资产白名单：`auxiliary_inventory.py` 扩展支持 `.svg / .xml / .avif / .bmp / .gif`、`characterart / keyart / theme / backdrop\d* / fanart\d* / tvshow.xml / series.xml / season(-specials|-all)-*` 及不含 `SxxEyy` 集号标记的剧级后缀图片（如 `tvshow-logo.svg`，严格排除 `S01E01-thumb.jpg` 等分集缩略图）；`archive.py` 的 `KNOWN_PUBLIC_ASSET_EXTS` 与 `_clean_source_redundant_impl` 同步对齐，确保缺失公共刮削资产自动补齐至归档剧根并彻底清理源端空壳。
+  - **修复归档正片成功但源剧根存在真实未知附件或瞬态异常时记录进入盲区的问题（`app/api/archive.py`）**：
+    - 此前 `execute_archive` 在 `_inspect_and_cleanup_source_show_dir` 返回 `cleanup_failed / retained_unknown_attachments` 时仅修改单次 HTTP 返回体为 `archived_pending_cleanup`，数据库仍写死终态 `status="archived"` 且未持久化 `source_root_cleanup`，导致弹窗关闭后该剧在所有模块中彻底消失，无法继续收尾。
+    - 现自动持久化 `source_season_cleanup`（`verified: True`）与 `source_root_cleanup` 回执并将记录置为 `already_archived`，使其留在「待复核清理」展示「继续清理剧集外层」按钮，待人工核查未知附件后一键完成外层收尾。
+  - **新增专项回归测试**：`tests/test_v2589_svg_and_shell_followup.py`（覆盖 `logo.svg` 等扩展刮削白名单与分集缩略图隔离、TMDB 315209 归档补齐 `logo.svg` 并清空源剧根、真实未知附件 `booklet.pdf` 归档后留存待复核清理并支持后续收尾）。
+
 ## v2.5.88（2026-11-28，已同步 GitHub）
 
 - **「异常剧集」同季同源译名桥接、跨二级分类归档自动定位清源、卡片视觉减负与详情 TMDB 外链直达**：
