@@ -8689,13 +8689,22 @@
               return `<div class="${cls}">${escapeHtml(ln)}</div>`;
             }).join('');
             const allFiles = [...(it.regular_files_to_move || []), ...(it.special_files_to_move || [])];
-            const filesDetailHtml = allFiles.length > 0
+            const cleanFiles = Array.isArray(it.redundant_files_to_clean) ? it.redundant_files_to_clean : [];
+            const detailSummaryText = cleanFiles.length > 0
+              ? `查看 ${allFiles.length} 个计划迁入文件与 ${cleanFiles.length} 个入库后去重清理项`
+              : `查看 ${allFiles.length} 个计划迁入文件及完整路径`;
+            const cleanDetailSection = cleanFiles.length > 0
+              ? `<div class="mt-1 pt-1 border-t border-slate-200/70 dark:border-slate-700/60 text-amber-700 dark:text-amber-300 font-semibold">入库核验齐全后源端自动去重清理 (${cleanFiles.length} 项，归档库原有文件 100% 保留):</div>` +
+                cleanFiles.slice(0, 20).map(cf => `<div class="text-slate-500 dark:text-slate-400">◦ [清理源端重复] ${escapeHtml(cf.name)}</div>`).join('')
+              : '';
+            const filesDetailHtml = (allFiles.length > 0 || cleanFiles.length > 0)
               ? `<details class="mt-1.5 pt-1 border-t border-emerald-200/50 dark:border-emerald-800/40">
-                  <summary class="cursor-pointer text-[11px] text-indigo-600 dark:text-indigo-400 font-sans font-semibold">查看 ${allFiles.length} 个计划迁入文件及完整路径</summary>
-                  <div class="mt-1 space-y-0.5 text-[10px] max-h-36 overflow-y-auto">
+                  <summary class="cursor-pointer text-[11px] text-indigo-600 dark:text-indigo-400 font-sans font-semibold">${detailSummaryText}</summary>
+                  <div class="mt-1 space-y-0.5 text-[10px] max-h-40 overflow-y-auto">
                     <div>源季路径: ${escapeHtml(it.source_path || '')}</div>
                     <div>目标季路径: ${escapeHtml(it.target_path || '')}</div>
                     ${allFiles.slice(0, 30).map(f => `<div>• ${escapeHtml(f.name)} → ${escapeHtml(f.target_path || '')}</div>`).join('')}
+                    ${cleanDetailSection}
                   </div>
                 </details>`
               : '';

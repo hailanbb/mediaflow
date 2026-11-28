@@ -481,6 +481,288 @@ def _find_same_episode_conflicts(
     return duplicate_videos, same_ep_diff_name_conflicts
 
 
+_EPISODE_SCRAPE_EXTS = frozenset({
+    ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif", ".tbn", ".xml",
+})
+
+
+def _plan_cross_library_incremental_merge(
+    src_season_files: list[dict],
+    dest_season_files: list[dict],
+    season_number: int,
+    *,
+    source_season_path: str = "",
+    target_season_path: str = "",
+    is_force: bool = False,
+) -> dict[str, Any]:
+    """规划跨库同季增量合并与整季包重叠集自动去重（v2.5.90）。
+
+    核心第一性原理与零丢数防线：
+    1. 归档库（dest_season_files）既有正片 100% 原样保留，绝不覆盖或删除归档库已有文件；
+    2. 当源端包含目标库尚未收录的新增增量集（src_new_eps 非空，常见于「缺集待补」整季包补齐局部已归档季）时：
+       - 若源端某视频覆盖的集号已全部存在于归档库（set(s_eps) <= dest_eps）：
+         * 同名视频：要求源与目标文件大小均 > 0 且完全一致（确认系同一物理文件），归入源端待去重清理；若同名但大小不同则硬拦截；
+         * 异名同集视频：要求与目标对应集具备相同 4D 内容等价键（content_kind / edit_version / segment_part 一致，即普通技术副本而非导演剪辑版/上下段），归入源端待去重清理；
+       - 若源端无任何新增增量集（src_new_eps 为空），保持原有同名硬拦截与同集异名门禁（仅在人工强制归档且异名时允许双版本并存）；
+    3. 伴生文件精细分流：
+       - 待去重重叠视频对应的刮削元数据（.nfo/.jpg/-thumb.jpg）、已归档集孤儿刮削文件、目标季已存在的同名标准公共刮削（poster.jpg/season.nfo）及刮削临时垃圾归入源端待清理（仅在目标正片核验齐全后才删除）；
+       - 源端独有外挂字幕（.srt/.ass 等）若目标无同名文件则迁入目标季保全，若目标已有同名非标准刮削伴生文件（如 sub.srt）则在非重叠清理模式下保持双端保留。
+    """
+    from app.core.auxiliary_inventory import is_ignorable_junk_or_scrape_temp, is_standard_scrape_asset
+
+    dest_files_by_lower: dict[str, dict] = {
+        f.get("name", "").lower(): f
+        for f in dest_season_files
+        if not f.get("isDirectory") and f.get("name")
+    }
+    dest_video_by_lower: dict[str, dict] = {
+        k: v for k, v in dest_files_by_lower.items() if is_video_file(v.get("name", ""))
+    }
+
+    dest_eps: set[int] = set()
+    dest_units_by_ep: dict[int, list[dict]] = {}
+    dest_ep_first_name: dict[int, str] = {}
+    for df in dest_video_by_lower.values():
+        dname = df.get("name", "")
+        cu_d = classify_content_unit(dname, season_number, df.get("path", ""), int(df.get("size") or 0))
+        for ep in (cu_d.get("episode_numbers") or []):
+            if isinstance(ep, int) and ep > 0:
+                dest_eps.add(ep)
+                dest_units_by_ep.setdefault(ep, []).append(cu_d)
+                dest_ep_first_name.setdefault(ep, dname)
+
+    src_video_entries: list[tuple[dict, dict, list[int]]] = []
+    src_all_eps: set[int] = set()
+    for sf in src_season_files:
+        if sf.get("isDirectory"):
+            continue
+        sname = sf.get("name", "")
+        if not sname or not is_video_file(sname):
+            continue
+        cu_s = classify_content_unit(sname, season_number, sf.get("path", ""), int(sf.get("size") or 0))
+        s_eps = [ep for ep in (cu_s.get("episode_numbers") or []) if isinstance(ep, int) and ep > 0]
+        src_all_eps.update(s_eps)
+        src_video_entries.append((sf, cu_s, s_eps))
+
+    src_new_eps = src_all_eps - dest_eps
+    allow_pack_overlap_dedup = bool(src_new_eps)
+
+    hard_dup_videos: list[str] = []
+    hard_dup_size_mismatch: list[str] = []
+    ep_conflicts: list[dict] = []
+    redundant_overlap_videos: list[dict] = []
+    videos_to_move: list[dict] = []
+    overlap_eps: set[int] = set()
+
+    for sf, cu_s, s_eps in src_video_entries:
+        sname = sf.get("name", "")
+        sname_low = sname.lower()
+        ssize = int(sf.get("size") or 0)
+
+        if sname_low in dest_video_by_lower:
+            df = dest_video_by_lower[sname_low]
+            dsize = int(df.get("size") or 0)
+            if (
+                allow_pack_overlap_dedup
+                and ssize > 0
+                and dsize > 0
+                and ssize == dsize
+                and bool(s_eps)
+                and set(s_eps) <= dest_eps
+            ):
+                redundant_overlap_videos.append(sf)
+                overlap_eps.update(s_eps)
+            else:
+                hard_dup_videos.append(sname)
+                if ssize != dsize and ssize > 0 and dsize > 0:
+                    hard_dup_size_mismatch.append(sname)
+            continue
+
+        overlapping_eps = [ep for ep in s_eps if ep in dest_eps]
+        if overlapping_eps:
+            full_covered = bool(s_eps) and (set(s_eps) <= dest_eps)
+            equiv_unit = (
+                full_covered
+                and ssize > 0
+                and all(
+                    any(
+                        cu_d.get("content_kind") == cu_s.get("content_kind")
+                        and cu_d.get("edit_version") == cu_s.get("edit_version")
+                        and cu_d.get("segment_part") == cu_s.get("segment_part")
+                        for cu_d in dest_units_by_ep.get(ep, [])
+                    )
+                    for ep in s_eps
+                )
+            )
+            if allow_pack_overlap_dedup and equiv_unit:
+                redundant_overlap_videos.append(sf)
+                overlap_eps.update(s_eps)
+            else:
+                ep_conflicts.append({
+                    "episodes": overlapping_eps,
+                    "source_file": sname,
+                    "target_file": dest_ep_first_name.get(overlapping_eps[0], ""),
+                })
+                if is_force:
+                    videos_to_move.append(sf)
+            continue
+
+        videos_to_move.append(sf)
+
+    redundant_files_to_clean: list[dict] = []
+    for rv in redundant_overlap_videos:
+        rv_name = rv.get("name", "")
+        redundant_files_to_clean.append({
+            "name": rv_name,
+            "path": rv.get("path") or f"{source_season_path}/{rv_name}",
+            "size": int(rv.get("size") or 0),
+            "is_video": True,
+            "reason": "归档库已存在同集正片，入库核验齐全后清理源端重复视频",
+        })
+
+    has_overlap_dedup = bool(redundant_overlap_videos)
+    regular_files_to_move: list[dict] = []
+    expected_retained: list[dict] = []
+
+    for mv in videos_to_move:
+        mv_name = mv.get("name", "")
+        regular_files_to_move.append({
+            "name": mv_name,
+            "path": mv.get("path") or f"{source_season_path}/{mv_name}",
+            "target_path": f"{target_season_path}/{mv_name}",
+            "size": int(mv.get("size") or 0),
+            "is_video": True,
+        })
+
+    for sf in src_season_files:
+        if sf.get("isDirectory"):
+            continue
+        sf_name = sf.get("name", "")
+        if not sf_name or is_video_file(sf_name):
+            continue
+        sf_low = sf_name.lower()
+        sf_path = sf.get("path") or f"{source_season_path}/{sf_name}"
+        sf_size = int(sf.get("size") or 0)
+        sf_ext = posixpath.splitext(sf_name)[1].lower()
+
+        # 1) 隐藏系统垃圾或刮削原子写临时残留 -> 原地清理，绝不迁入归档库
+        if is_ignorable_junk_or_scrape_temp(sf_name):
+            redundant_files_to_clean.append({
+                "name": sf_name,
+                "path": sf_path,
+                "size": sf_size,
+                "is_video": False,
+                "reason": "刮削临时残留或系统隐藏垃圾，随源端清理",
+            })
+            continue
+
+        # 2) 归属待去重重叠视频的伴生文件
+        matches_redundant_vid = any(
+            companion_matches_video(sf_name, rv.get("name", "")) for rv in redundant_overlap_videos
+        )
+        matches_move_vid = any(
+            companion_matches_video(sf_name, mv.get("name", "")) for mv in videos_to_move
+        )
+        if matches_redundant_vid and not matches_move_vid:
+            if is_subtitle_file(sf_name):
+                if sf_low not in dest_files_by_lower:
+                    regular_files_to_move.append({
+                        "name": sf_name,
+                        "path": sf_path,
+                        "target_path": f"{target_season_path}/{sf_name}",
+                        "size": sf_size,
+                        "is_video": False,
+                    })
+                else:
+                    redundant_files_to_clean.append({
+                        "name": sf_name,
+                        "path": sf_path,
+                        "size": sf_size,
+                        "is_video": False,
+                        "reason": "目标季已有同名字幕，随已去重源视频一并清理",
+                    })
+            else:
+                redundant_files_to_clean.append({
+                    "name": sf_name,
+                    "path": sf_path,
+                    "size": sf_size,
+                    "is_video": False,
+                    "reason": "已入库重叠集伴生刮削文件，随源端一并清理",
+                })
+            continue
+
+        # 3) 跨库去重模式下，归属已归档集（如历史残留异名刮削 .jpg/.nfo）的孤儿分集刮削文件
+        if (
+            has_overlap_dedup
+            and not matches_move_vid
+            and not is_subtitle_file(sf_name)
+            and not is_standard_scrape_asset(sf_name)
+            and sf_ext in _EPISODE_SCRAPE_EXTS
+        ):
+            pe_aux = parse_episode(sf_name)
+            aux_eps = [ep for ep in (pe_aux.episode_numbers or []) if isinstance(ep, int) and ep > 0]
+            if aux_eps and set(aux_eps) <= dest_eps and not (set(aux_eps) & src_new_eps):
+                redundant_files_to_clean.append({
+                    "name": sf_name,
+                    "path": sf_path,
+                    "size": sf_size,
+                    "is_video": False,
+                    "reason": "归档库已有集数的历史残留分集刮削文件，随源端清理",
+                })
+                continue
+
+        # 4) 目标季已存在的同名文件：标准公共刮削（poster.jpg/season.nfo 等）随源端清理避免空壳残留；其他伴生（如 sub.srt）双端保留
+        if sf_low in dest_files_by_lower:
+            if is_standard_scrape_asset(sf_name):
+                redundant_files_to_clean.append({
+                    "name": sf_name,
+                    "path": sf_path,
+                    "size": sf_size,
+                    "is_video": False,
+                    "reason": "目标季已有同名标准刮削资产，保护目标并清理源端副本",
+                })
+            else:
+                expected_retained.append({
+                    "name": sf_name,
+                    "path": sf_path,
+                    "scope": "season",
+                    "reason": "目标季已有同名非视频伴生文件，默认双端保留",
+                })
+            continue
+
+        # 5) 其余增量伴生文件或缺失刮削资产 -> 迁入已有目标季
+        regular_files_to_move.append({
+            "name": sf_name,
+            "path": sf_path,
+            "target_path": f"{target_season_path}/{sf_name}",
+            "size": sf_size,
+            "is_video": False,
+        })
+
+    hard_dup_reason = ""
+    if hard_dup_videos:
+        if hard_dup_size_mismatch:
+            hard_dup_reason = f"同季冲突：归档库已存在同名但大小不一致的视频文件 ({hard_dup_size_mismatch[0]})，已安全拦截"
+        else:
+            hard_dup_reason = f"同季冲突：归档库已存在同名视频文件 ({hard_dup_videos[0]})，已安全拦截"
+
+    return {
+        "hard_dup_videos": hard_dup_videos,
+        "hard_dup_reason": hard_dup_reason,
+        "ep_conflicts": ep_conflicts,
+        "overlap_episodes": sorted(overlap_eps),
+        "src_new_episodes": sorted(src_new_eps),
+        "dest_episodes": sorted(dest_eps),
+        "redundant_overlap_videos": redundant_overlap_videos,
+        "redundant_files_to_clean": redundant_files_to_clean,
+        "regular_files_to_move": regular_files_to_move,
+        "expected_retained": expected_retained,
+        "target_existing_files": [
+            f.get("name", "") for f in dest_season_files if not f.get("isDirectory") and f.get("name")
+        ],
+    }
+
+
 async def _expand_complementary_records(
     db: AsyncSession,
     records: list[SeasonRecord],
@@ -694,6 +976,8 @@ async def preview_archive(
                 "target_path": norm_archive_target,
                 "target_parent": norm_target_parent,
                 "regular_files_to_move": [],
+                "redundant_files_to_clean": [],
+                "overlap_episodes": [],
                 "special_files_to_move": [],
                 "specials_target_path": "",
                 "target_existing_files": [],
@@ -944,11 +1228,18 @@ async def preview_archive(
                     items.append(item_plan)
                     continue
 
-                dup_videos, ep_conflicts = _find_same_episode_conflicts(
-                    regular_contents, dest_season_files, rec.season_number
+                merge_plan = _plan_cross_library_incremental_merge(
+                    regular_contents,
+                    dest_season_files,
+                    rec.season_number,
+                    source_season_path=source_season_path,
+                    target_season_path=existing_season_path,
+                    is_force=is_force,
                 )
+                dup_videos = merge_plan["hard_dup_videos"]
+                ep_conflicts = merge_plan["ep_conflicts"]
                 if dup_videos:
-                    item_plan["block_reason"] = f"同季冲突：归档库已存在同名视频文件 ({dup_videos[0]})，已安全拦截"
+                    item_plan["block_reason"] = merge_plan["hard_dup_reason"]
                     item_plan["conflict_files"] = dup_videos
                     item_plan["summary_lines"] = [f"✗ {item_plan['block_reason']}"]
                     blocked_ids.append(rec.id)
@@ -969,31 +1260,13 @@ async def preview_archive(
                     c0 = ep_conflicts[0]
                     force_bypass_notes.append(f"同集异名多版本共存(第 {c0['episodes']} 集)")
 
-                dest_file_names = {f.get("name", "").lower() for f in dest_season_files if not f.get("isDirectory")}
-                item_plan["target_existing_files"] = [
-                    f.get("name", "") for f in dest_season_files if not f.get("isDirectory") and f.get("name")
-                ]
-                for sf in regular_contents:
-                    if sf.get("isDirectory"):
-                        continue
-                    sf_name = sf.get("name", "")
-                    if not sf_name:
-                        continue
-                    if sf_name.lower() in dest_file_names:
-                        item_plan["expected_retained"].append({
-                            "name": sf_name,
-                            "path": sf.get("path") or f"{source_season_path}/{sf_name}",
-                            "scope": "season",
-                            "reason": "目标季已有同名非视频伴生文件，默认双端保留",
-                        })
-                    else:
-                        item_plan["regular_files_to_move"].append({
-                            "name": sf_name,
-                            "path": sf.get("path") or f"{source_season_path}/{sf_name}",
-                            "target_path": f"{existing_season_path}/{sf_name}",
-                            "size": sf.get("size", 0),
-                            "is_video": is_video_file(sf_name),
-                        })
+                if merge_plan["overlap_episodes"]:
+                    item_plan["mode_label"] = "增量去重合并"
+                item_plan["overlap_episodes"] = merge_plan["overlap_episodes"]
+                item_plan["redundant_files_to_clean"] = merge_plan["redundant_files_to_clean"]
+                item_plan["target_existing_files"] = merge_plan["target_existing_files"]
+                item_plan["expected_retained"].extend(merge_plan["expected_retained"])
+                item_plan["regular_files_to_move"].extend(merge_plan["regular_files_to_move"])
             else:
                 actual_target_season = f"{norm_target_parent}/{season_dir_name}"
                 item_plan["target_path"] = actual_target_season
@@ -1079,8 +1352,19 @@ async def preview_archive(
             summary_lines = []
             if item_plan["mode"] == "incremental_merge":
                 summary_lines.append(
-                    f"✓ 【{item_plan['mode_label']}】{reg_vid_count} 个正片视频（共 {reg_total_count} 个文件）将移入已有 {posixpath.basename(item_plan['target_path'])}；目标原有 {len(item_plan['target_existing_files'])} 个文件保留"
+                    f"✓ 【{item_plan['mode_label']}】{reg_vid_count} 个正片视频（共 {reg_total_count} 个文件）将移入已有 {posixpath.basename(item_plan['target_path'])}；目标原有 {len(item_plan['target_existing_files'])} 个文件 100% 保留"
                 )
+                if item_plan["redundant_files_to_clean"]:
+                    red_vid_cnt = sum(1 for x in item_plan["redundant_files_to_clean"] if x.get("is_video"))
+                    red_aux_cnt = len(item_plan["redundant_files_to_clean"]) - red_vid_cnt
+                    if item_plan["overlap_episodes"]:
+                        summary_lines.append(
+                            f"• 跨库重叠自动去重：第 {item_plan['overlap_episodes']} 集归档库已存在，核验全季入库齐全后将清理源端重复视频 {red_vid_cnt} 个及冗余刮削 {red_aux_cnt} 项"
+                        )
+                    elif red_aux_cnt > 0:
+                        summary_lines.append(
+                            f"• 同名标准刮削清理：目标季已存在同名海报/NFO，入库后将清理源端冗余刮削 {red_aux_cnt} 项以回收空目录"
+                        )
             else:
                 summary_lines.append(
                     f"✓ 【{item_plan['mode_label']}】{reg_vid_count} 个正片视频（共 {reg_total_count} 个文件）将整季移至 {item_plan['target_path']}"
@@ -1513,9 +1797,10 @@ async def execute_archive(
                                 season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="retry_preview"))
                                 continue
 
-                        # 5. 若存在已有目标季，先读取目标季并完成同名视频与同集异名冲突检查（在移动 E00 之前！A05, A07）
+                        # 5. 若存在已有目标季，先读取目标季并完成跨库增量与冲突规划（在移动 E00 之前！A05, A07, v2.5.90）
                         dest_season_files: list[dict] = []
                         existing_season_path = ""
+                        inc_merge_plan: dict[str, Any] | None = None
                         if existing_season:
                             existing_season_path = existing_season.get("path") or f"{target_parent}/{existing_season.get('name')}"
                             try:
@@ -1526,15 +1811,33 @@ async def execute_archive(
                                 season_results.append(_make_receipt(rec, "blocked", err_msg, mode="incremental_merge", next_step="retry_preview"))
                                 continue
 
-                            duplicate_videos, same_ep_conflicts = _find_same_episode_conflicts(
-                                regular_contents, dest_season_files, rec.season_number
+                            if saved_plan and rec.id in saved_plan.get("items_by_id", {}):
+                                plan_snap = saved_plan["items_by_id"][rec.id].get("snapshot") or {}
+                                curr_tgt_names = sorted(
+                                    f.get("name", "") for f in dest_season_files if not f.get("isDirectory") and f.get("name")
+                                )
+                                if plan_snap.get("target_season_exists") is True and plan_snap.get("target_file_names") != curr_tgt_names:
+                                    err_msg = f"{rec.show_name} S{rec.season_number:02d}: 预检后目标季目录文件已变化，请重新预检"
+                                    errors.append(err_msg)
+                                    season_results.append(_make_receipt(rec, "blocked", err_msg, mode="incremental_merge", target_path=existing_season_path, next_step="retry_preview"))
+                                    continue
+
+                            inc_merge_plan = _plan_cross_library_incremental_merge(
+                                regular_contents,
+                                dest_season_files,
+                                rec.season_number,
+                                source_season_path=source_season_path,
+                                target_season_path=existing_season_path,
+                                is_force=is_force,
                             )
+                            duplicate_videos = inc_merge_plan["hard_dup_videos"]
+                            same_ep_conflicts = inc_merge_plan["ep_conflicts"]
                             if duplicate_videos:
-                                err_msg = f"{rec.show_name} S{rec.season_number:02d}: 同季冲突，归档库已存在同名视频文件 ({duplicate_videos[0]})，已安全拦截"
+                                err_msg = f"{rec.show_name} S{rec.season_number:02d}: {inc_merge_plan['hard_dup_reason']}"
                                 log.warning(err_msg)
                                 errors.append(err_msg)
                                 rec.status = "conflict"
-                                rec.status_detail = f"同季文件冲突：目标目录已存在同名视频 {duplicate_videos[0]}，整季暂缓合并"
+                                rec.status_detail = inc_merge_plan["hard_dup_reason"]
                                 affected_tasks.add(rec.task_id)
                                 season_results.append(_make_receipt(rec, "blocked", err_msg, mode="incremental_merge", target_path=existing_season_path, next_step="goto_anomaly"))
                                 continue
@@ -1624,32 +1927,25 @@ async def execute_archive(
                             if moved_specials:
                                 log.info("%s S%02d: 成功智能分流 %d 个先导特辑/伴生文件至 Season 0", rec.show_name, rec.season_number, len(moved_specials))
 
-                        # 8A. 分支一：目标同季已存在 -> 季内文件级增量合并通道 (F08)
+                        # 8A. 分支一：目标同季已存在 -> 季内文件级增量合并与跨库重叠去重通道 (F08, v2.5.90)
                         if existing_season:
                             log.info("发现目标归档库已存在同季目录: %s，启动季内文件级增量合并通道 (F08)", existing_season_path)
                             try:
+                                # 重新基于剥离完合并保留与 E00 特辑后的最新 contents 计算精确执行清单
+                                active_merge_plan = _plan_cross_library_incremental_merge(
+                                    contents,
+                                    dest_season_files,
+                                    rec.season_number,
+                                    source_season_path=source_season_path,
+                                    target_season_path=existing_season_path,
+                                    is_force=is_force,
+                                )
                                 src_season_files = contents
-                                dest_file_names = {f.get("name", "").lower() for f in dest_season_files if not f.get("isDirectory")}
-
-                                planned_merge_names = [
-                                    sf.get("name")
-                                    for sf in src_season_files
-                                    if not sf.get("isDirectory")
-                                    and sf.get("name")
-                                    and sf.get("name", "").lower() not in dest_file_names
-                                ]
-                                expected_retained_season = [
-                                    {
-                                        "name": sf.get("name", ""),
-                                        "path": sf.get("path") or f"{source_season_path}/{sf.get('name', '')}",
-                                        "scope": "season",
-                                        "reason": "目标季已存在同名非视频伴生文件，双端保留",
-                                    }
-                                    for sf in src_season_files
-                                    if not sf.get("isDirectory")
-                                    and sf.get("name")
-                                    and sf.get("name", "").lower() in dest_file_names
-                                ]
+                                planned_to_move = active_merge_plan["regular_files_to_move"]
+                                planned_merge_names = [x["name"] for x in planned_to_move]
+                                planned_redundant_clean = active_merge_plan["redundant_files_to_clean"]
+                                overlap_eps_list = active_merge_plan["overlap_episodes"]
+                                expected_retained_season = active_merge_plan["expected_retained"]
 
                                 # 首个写入前落盘计划日志 (A09)
                                 op_log = OperationLog(
@@ -1667,27 +1963,74 @@ async def execute_archive(
                                         "source": source_season_path,
                                         "target": existing_season_path,
                                         "planned_files": planned_merge_names,
+                                        "planned_redundant_clean": [x["name"] for x in planned_redundant_clean],
+                                        "overlap_episodes": overlap_eps_list,
                                         "moved_specials": moved_specials,
                                     }, ensure_ascii=False),
                                 )
                                 db.add(op_log)
 
                                 merged_files: list[str] = []
-                                for sf in src_season_files:
-                                    if sf.get("isDirectory"):
-                                        continue
-                                    sf_name = sf.get("name")
-                                    if not sf_name:
-                                        continue
-                                    if sf_name.lower() in dest_file_names:
-                                        log.info("目标库已存在同名非视频文件 %s，保留两端，源端暂留存", sf_name)
-                                        continue
-
-                                    mv_res = await cd2.move_file(sf.get("path"), existing_season_path, skip_existing=True)
+                                for mv_item in planned_to_move:
+                                    sf_name = mv_item["name"]
+                                    mv_res = await cd2.move_file(mv_item["path"], existing_season_path, skip_existing=True)
                                     if mv_res.get("success", True):
                                         merged_files.append(sf_name)
                                     else:
                                         log.warning("增量迁移文件 %s 失败: %s", sf_name, mv_res.get("errorMessage"))
+
+                                # P0 核心安全门禁：仅当强读目标季确认所有新增视频及重叠集正片 100% 到位后，才允许删除源端重叠冗余项！
+                                cleaned_redundant_files: list[str] = []
+                                target_verified_for_clean = True
+                                planned_video_names = [x["name"] for x in planned_to_move if x.get("is_video")]
+                                if planned_video_names or planned_redundant_clean:
+                                    try:
+                                        verified_tgt_files = await cd2.list_files(existing_season_path, force_refresh=True)
+                                        tgt_lower_set = {
+                                            f.get("name", "").lower()
+                                            for f in verified_tgt_files
+                                            if not f.get("isDirectory") and f.get("name")
+                                        }
+                                        tgt_verified_eps: set[int] = set()
+                                        for tf in verified_tgt_files:
+                                            if tf.get("isDirectory") or not is_video_file(tf.get("name", "")):
+                                                continue
+                                            pe_t = parse_episode(tf.get("name", ""))
+                                            for ep in (pe_t.episode_numbers or []):
+                                                if isinstance(ep, int) and ep > 0:
+                                                    tgt_verified_eps.add(ep)
+                                        missing_planned_vids = [
+                                            vn for vn in planned_video_names if vn.lower() not in tgt_lower_set
+                                        ]
+                                        missing_overlap_eps = [
+                                            ep for ep in overlap_eps_list if ep not in tgt_verified_eps
+                                        ]
+                                        if missing_planned_vids or missing_overlap_eps:
+                                            target_verified_for_clean = False
+                                            log.warning(
+                                                "%s S%02d: 目标季后验发现缺失新增视频 %s 或缺失重叠集 %s，已停止清理源端冗余项以保护数据",
+                                                rec.show_name,
+                                                rec.season_number,
+                                                missing_planned_vids,
+                                                missing_overlap_eps,
+                                            )
+                                    except Exception as verify_tgt_err:
+                                        target_verified_for_clean = False
+                                        log.warning(
+                                            "%s S%02d: 增量合并后读取目标季核验失败 (%s)，已保留源端冗余文件待核实",
+                                            rec.show_name,
+                                            rec.season_number,
+                                            verify_tgt_err,
+                                        )
+
+                                if planned_redundant_clean and target_verified_for_clean:
+                                    for rf_item in planned_redundant_clean:
+                                        try:
+                                            del_res = await cd2.delete_file(rf_item["path"])
+                                            if isinstance(del_res, dict) and del_res.get("success", True):
+                                                cleaned_redundant_files.append(rf_item["name"])
+                                        except Exception as del_rf_err:
+                                            log.warning("清理源端已入库重叠冗余文件 %s 失败: %s", rf_item["name"], del_rf_err)
 
                                 # 检查源端剩余文件：P0 核心防线：显式区分“读取成功且为空”和“读取失败”
                                 list_src_failed = False
@@ -1820,7 +2163,12 @@ async def execute_archive(
                                         await cd2.delete_file(source_season_path)
                                         season_cleanup_ok = True
                                         log.info("源端季目录已全部增量合并，已安全清理源季空壳: %s", source_season_path)
-                                        detail_msg = f"已成功增量合并 {len(merged_files)} 个文件至 {existing_season_path}"
+                                        dedup_suffix = (
+                                            f"（已自动去重清理源端重叠第 {overlap_eps_list} 集等共 {len(cleaned_redundant_files)} 项）"
+                                            if overlap_eps_list and cleaned_redundant_files
+                                            else ""
+                                        )
+                                        detail_msg = f"已成功增量合并 {len(merged_files)} 个文件至 {existing_season_path}{dedup_suffix}"
                                     except Exception as del_season_err:
                                         log.warning("清理已合并源季目录失败: %s", del_season_err)
                                         outcome_code = "archived_pending_cleanup"
@@ -1848,6 +2196,8 @@ async def execute_archive(
                                     "target": existing_season_path,
                                     "planned_files": planned_merge_names,
                                     "merged_files": merged_files,
+                                    "cleaned_redundant_files": cleaned_redundant_files,
+                                    "overlap_episodes": overlap_eps_list,
                                     "moved_specials": moved_specials,
                                     "merged_files_count": len(merged_files),
                                     "retained_items": retained_season_list,

@@ -19,6 +19,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.5.90 整季包跨库重叠集自动去重与增量归档闭环回归", "cmd": [sys.executable, "tests/test_v2590_cross_library_overlap_archive.py"], "type": "python"},
     {"name": "v2.5.89 剧根SVG刮削资产补齐收尾与未知附件待处理留痕回归", "cmd": [sys.executable, "tests/test_v2589_svg_and_shell_followup.py"], "type": "python"},
     {"name": "v2.5.87 异名归档路径自愈对齐与刮削临时文件清源回归", "cmd": [sys.executable, "tests/test_v2587_alias_archive_and_scrape_temp.py"], "type": "python"},
     {"name": "v2.5.86 缺集放弃删源无他季连删剧根与双目录刷新回归", "cmd": [sys.executable, "tests/test_v2586_discard_show_dir.py"], "type": "python"},

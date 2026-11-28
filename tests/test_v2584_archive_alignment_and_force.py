@@ -224,7 +224,7 @@ class TestV2584ArchiveAlignmentAndForce(unittest.IsolatedAsyncioTestCase):
                 {"name": "Season 1", "path": "/qa/dst/同季同名冲突剧/Season 1", "isDirectory": True},
             ],
             "/qa/dst/同季同名冲突剧/Season 1": [
-                {"name": "S01E01.mkv", "path": "/qa/dst/同季同名冲突剧/Season 1/S01E01.mkv", "isDirectory": False, "size": 100},
+                {"name": "S01E01.mkv", "path": "/qa/dst/同季同名冲突剧/Season 1/S01E01.mkv", "isDirectory": False, "size": 250},
             ],
         })
 
