@@ -2154,6 +2154,8 @@ async def run_inspection(
                 for arc_d in archive_show_cache.get(arc_cat_dir, []) or []:
                     if arc_d.get("isDirectory") and extract_dir_tmdb_id(arc_d.get("name")) == show_tid_str:
                         arc_show_path = normalize_dir_path(arc_d.get("path") or f"{arc_cat_dir}/{arc_d.get('name')}")
+                        from app.core.directory_governance import probe_archive_entry_seasons
+                        probed_sns, probed_eps = await probe_archive_entry_seasons(cd2_client, arc_show_path)
                         entries_to_add.append(
                             build_physical_dir_entry(
                                 side="archive",
@@ -2161,6 +2163,8 @@ async def run_inspection(
                                 show_path=arc_show_path,
                                 tmdb_id=show_tid_str,
                                 stable_id=str(arc_d.get("id") or arc_d.get("fileId") or ""),
+                                seasons=probed_sns,
+                                episodes_by_season=probed_eps,
                             )
                         )
             async with lock:

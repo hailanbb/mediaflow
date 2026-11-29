@@ -1415,4 +1415,197 @@ console.log("===================================================================
     assert.strictEqual(dbEls.doubanSaveBtn.disabled, false, '保存测试结束后按钮必须恢复可点击');
     console.log('✓ 豆瓣弹窗极速重探、自定义剧名实测与通俗反馈契约测试通过');
   }
+
+  // ======================================================================
+  // 验证 v2.5.91 待复核卡片问题定性徽章、异名字符级差异高亮、已存季标注与弹窗诚实勾选提示
+  // ======================================================================
+  {
+    const mkNode = () => {
+      const cls = new Set();
+      return {
+        innerHTML: '',
+        textContent: '',
+        checked: false,
+        disabled: false,
+        showModal() {},
+        classList: {
+          add(c) { cls.add(c); },
+          remove(c) { cls.delete(c); },
+          contains(c) { return cls.has(c); },
+        }
+      };
+    };
+    const uxEls = {
+      directoryGroupsContainer: mkNode(),
+      catCountReview: mkNode(),
+      episodeItemContainer: mkNode(),
+      diagnosticBanner: mkNode(),
+      batchActionContainer: mkNode(),
+      selectAllCheckbox: mkNode(),
+      selectAllLabel: mkNode(),
+      directoryGroupDialog: mkNode(),
+      directoryGroupDialogTitle: mkNode(),
+      directoryGroupDialogBody: mkNode(),
+    };
+    const uxTask = {
+      id: 'task-jp',
+      status: 'completed',
+      counts: { review: 1, review_clean: 1, pending_directory_groups: 2 },
+      categories: {
+        review: [
+          {
+            id: 'rec-250446',
+            show: '绑架游戏 (2024) [tmdbid=250446]',
+            season: 'S01',
+            statusText: '本季已清 · 剩外层剧根待收尾',
+            tmdbId: '250446',
+            pathA: '/115/Library_incs/nas/电视剧/日本剧集/绑架游戏 (2024) [tmdbid=250446]/Season 1',
+            pathB: '/115/Library_incs/nas.finish/电视剧/日本剧集/绑架游戏 (2024) [tmdbid=250446]/Season 1',
+            note: '本季已清理，剧集外层待处理：源剧集目录存在临时文件，可继续清理',
+            actionType: 'clean_redundant',
+            actionText: '继续清理剧集外层',
+            reviewActions: ['clean_redundant_source'],
+            duplicates: [],
+            raw: { status: 'already_archived', review_actions: ['clean_redundant_source'] }
+          }
+        ]
+      },
+      directoryGroups: [
+        {
+          id: 'grp-253797',
+          tmdb_id: '253797',
+          category_key: 'cat:电视剧/日本剧集',
+          group_kind: 'alias_dir_confirm',
+          title: '同 ID 异名目录',
+          canonical_tmdb_title: '幸福伽菜子的快乐杀手生活',
+          canonical_tmdb_original_name: '幸せカナコの殺し屋生活',
+          canonical_tmdb_year: '2025',
+          status: 'pending_confirm',
+          invalidated_reason: '同 TMDB ID 下的物理目录集合发生变化（新增、移除或改名），原确认已自动失效，请重新确认',
+          suggested_target_path: '/115/Library_incs/nas.finish/电视剧/日本剧集/幸福加奈子的快乐杀手生活 (2025) [tmdbid=253797]',
+          entries: [
+            {
+              side: 'source',
+              norm_path: '/115/Library_incs/nas/电视剧/日本剧集/幸福伽菜子的快乐杀手生活 (2025) [tmdbid=253797]',
+              raw_name: '幸福伽菜子的快乐杀手生活 (2025) [tmdbid=253797]',
+              seasons: [2],
+              episodes_by_season: { '2': [1, 2, 3, 4, 5] }
+            },
+            {
+              side: 'archive',
+              norm_path: '/115/Library_incs/nas.finish/电视剧/日本剧集/幸福加奈子的快乐杀手生活 (2025) [tmdbid=253797]',
+              raw_name: '幸福加奈子的快乐杀手生活 (2025) [tmdbid=253797]',
+              seasons: [1],
+              episodes_by_season: { '1': [1, 2, 3, 4, 5, 6] }
+            }
+          ],
+          candidate_targets: [
+            {
+              target_path: '/115/Library_incs/nas.finish/电视剧/日本剧集/幸福加奈子的快乐杀手生活 (2025) [tmdbid=253797]',
+              raw_name: '幸福加奈子的快乐杀手生活 (2025) [tmdbid=253797]',
+              option_label: '归档库现有目录',
+              exists_in_archive: true,
+              matches_tmdb_page: false,
+              is_recommended: true,
+              seasons: [1]
+            },
+            {
+              target_path: '/115/Library_incs/nas.finish/电视剧/日本剧集/幸福伽菜子的快乐杀手生活 (2025) [tmdbid=253797]',
+              raw_name: '幸福伽菜子的快乐杀手生活 (2025) [tmdbid=253797]',
+              option_label: '按源端目录名归档',
+              exists_in_archive: false,
+              matches_tmdb_page: true,
+              is_recommended: false,
+              seasons: [2]
+            }
+          ]
+        },
+        {
+          id: 'grp-308277',
+          tmdb_id: '308277',
+          category_key: 'cat:电视剧/日本剧集',
+          group_kind: 'multi_source_dirs',
+          title: '同一作品有多个目录',
+          canonical_tmdb_title: '黑崎先生停不下来的专一之爱',
+          status: 'pending_confirm',
+          invalidated_reason: '',
+          entries: [
+            {
+              side: 'source',
+              norm_path: '/115/Library_incs/nas/电视剧/日本剧集/黑崎先生停不下来的专一之爱 (2026) [tmdbid=308277]',
+              raw_name: '黑崎先生停不下来的专一之爱 (2026) [tmdbid=308277]',
+              seasons: [1],
+              episodes_by_season: { '1': [1,2,3,4,5,6,7,8,9,10,11,12] }
+            },
+            {
+              side: 'source',
+              norm_path: '/115/Library_incs/nas/电视剧/日本剧集/黑崎先生横冲直撞的爱 (2026) [tmdbid=308277]',
+              raw_name: '黑崎先生横冲直撞的爱 (2026) [tmdbid=308277]',
+              seasons: [],
+              episodes_by_season: {}
+            }
+          ]
+        }
+      ]
+    };
+    const extractFn = name => {
+      const m = htmlContent.match(new RegExp(`(?:async\\s+)?function\\s+${name}\\b[^]*?\\r?\\n    \\}`));
+      assert(m, `找不到函数 ${name}`);
+      return m[0];
+    };
+    const uxCtx = {
+      document: { getElementById: (id) => uxEls[id] || null },
+      currentCategory: 'review',
+      currentTaskId: 'task-jp',
+      taskList: [uxTask],
+      escapeHtml: (s) => String(s ?? ''),
+      escapeJsAttr: (s) => String(s ?? ''),
+      updateSelection() {},
+      updateGapFillSitesToolbarBadge() {},
+      fetchDirectoryGroupMergePreview() {},
+      _directoryGroupActiveTab: 'pending',
+      _expandedGroupIds: new Set(),
+      _dirGroupReturnCategory: null,
+      _activeDirectoryGroupId: null,
+      _activeDirGroupSeasonNumber: 1,
+    };
+    vm.createContext(uxCtx);
+    vm.runInContext([
+      extractFn('cleanSeasonStatusNote'),
+      extractFn('getReviewSingleSeasonItems'),
+      extractFn('formatReviewCategoryCount'),
+      extractFn('renderDirectoryGroupsPanel'),
+      extractFn('getGapFillLists'),
+      extractFn('renderEpisodesList'),
+      extractFn('openDirectoryGroupDialog'),
+    ].join(';\n'), uxCtx);
+
+    uxCtx.renderEpisodesList();
+    const dgHtml = uxEls.directoryGroupsContainer.innerHTML;
+    // 1. 验证 253797 卡片直观呈现异名本质、字符级差异高亮、已存 S01 与降噪后的重新确认说明
+    assert(dgHtml.includes('源端与归档库译名不同'), '253797 必须展示「源端与归档库译名不同」问题定性徽章');
+    assert(/<mark[^>]*>伽菜<\/mark>/.test(dgHtml) && /<mark[^>]*>加奈<\/mark>/.test(dgHtml), '必须对「伽菜」与「加奈」做字符级差异高亮');
+    assert(dgHtml.includes('归档库该目录已存 S01: 6集，当前源端 S02 尚未归档'), '诊断框必须明确告知归档库已存 S01: 6集且 S02 未归档');
+    assert(dgHtml.includes('已存 S01 (6集) · S02 未归档'), '归档路径行必须展示「已存 S01 (6集) · S02 未归档」胶囊');
+    assert(dgHtml.includes('✓ TMDB 当前剧名'), '匹配 TMDB 标准剧名的目录行应标注「✓ TMDB 当前剧名」');
+    assert(dgHtml.includes('↻ 重新确认说明：'), 'invalidated_reason 应降级为重新确认辅助说明，不得覆盖核心问题定位');
+
+    // 2. 验证 308277 多源目录含 0 集残留壳清晰提示
+    assert(dgHtml.includes('源端多目录 · 含无正片残留壳'), '308277 必须展示「源端多目录 · 含无正片残留壳」徽章');
+    assert(dgHtml.includes('0集正片 · 疑似残留空壳'), '0 集正片的源端目录行必须醒目标注「0集正片 · 疑似残留空壳」而非空白');
+    assert(/<mark[^>]*>停不下来的专一之<\/mark>/.test(dgHtml) && /<mark[^>]*>横冲直撞的<\/mark>/.test(dgHtml), '308277 必须精准高亮两目录差异词段');
+
+    // 3. 验证单季待复核卡片展示外层残留徽章且遵循 v2.5.88 减负原则不重复渲染归档路径
+    const epHtml = uxEls.episodeItemContainer.innerHTML;
+    assert(epHtml.includes('剧集外层残留待收尾'), '外层待收尾单季卡片必须显示「剧集外层残留待收尾」徽章');
+    assert(!epHtml.includes('<b>归档库：</b>'), '单季列表卡片遵循 v2.5.88 减负规范，不重复渲染归档库路径行');
+
+    // 4. 验证确认弹窗对默认勾选「归档库现有异名目录」给出诚实说明，不再误写“已默认勾选与 TMDB 页面一致”
+    uxCtx.openDirectoryGroupDialog('grp-253797');
+    const dlgBody = uxEls.directoryGroupDialogBody.innerHTML;
+    assert(dlgBody.includes('已优先为你默认勾选「归档库现有目录」'), '默认勾选已有异名归档目录时必须如实说明原因');
+    assert(!dlgBody.includes('已为你默认勾选与 TMDB 页面当前名称一致的目录'), '默认勾选项与 TMDB 名称不同时严禁显示误导文案');
+
+    console.log('✓ v2.5.91 待复核卡片问题定性徽章、字符级差异高亮、已存季标注与弹窗诚实提示契约测试通过');
+  }
 })().catch(error => {console.error(error); process.exitCode = 1;});

@@ -44,21 +44,42 @@ async def record_source_absent(db, rec, *, show_absent=False, reason='已强读�
             media_operation=False, archive_verified=False), ensure_ascii=False)))
 
 
+def _is_record_source_show_gone(rec, all_rows_for_path) -> bool:
+    status = getattr(rec, 'status', '') or ''
+    if status == 'archived':
+        return True
+    if status == 'cleaned_redundant':
+        detail = str(getattr(rec, 'status_detail', '') or '')
+        return not detail.startswith('本季已清理，剧集外层保留')
+    if status == 'source_absent':
+        try:
+            return any(
+                (json.loads(getattr(r, 'evidence_json', '') or '{}').get('source_presence') or {}).get('show_absent') is True
+                for r in all_rows_for_path
+            )
+        except (ValueError, TypeError, AttributeError):
+            return False
+    return False
+
+
 def group_sources_absent(entries, records):
-    """全部源剧根有外部消失证据才隐藏旧组；保留组历史及归档多目录问题。"""
+    """全部源剧根已确认外部消失或已完整归档/清源移除时隐藏旧组；保留组历史及归档多目录问题。"""
     if not isinstance(entries, list) or any(not isinstance(e, dict) for e in entries):
         return False
-    sources = {e.get('norm_path') for e in entries if e.get('side') == 'source'}
+    sources = {
+        posixpath.normpath(str(e.get('norm_path')).rstrip('/')) if e.get('norm_path') else ''
+        for e in entries
+        if e.get('side') == 'source'
+    }
+    sources.discard('')
     if not sources or sum(e.get('side') == 'archive' for e in entries) > 1:
         return False
     for path in sources:
-        rows = [r for r in records if r.show_path == path]
-        if not rows or any(r.status != 'source_absent' for r in rows):
-            return False
-        try:
-            verified = any((json.loads(r.evidence_json or '{}').get('source_presence') or {}).get('show_absent') is True for r in rows)
-        except (ValueError, TypeError, AttributeError):
-            return False
-        if not verified:
+        rows = [
+            r for r in records
+            if getattr(r, 'show_path', None)
+            and posixpath.normpath(str(r.show_path).rstrip('/')) == path
+        ]
+        if not rows or any(not _is_record_source_show_gone(r, rows) for r in rows):
             return False
     return True

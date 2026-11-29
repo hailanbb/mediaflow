@@ -717,16 +717,23 @@ async def _rebuild_offline_directory_groups(
     )
     entries_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
 
-    # 1. 保留此前初检发现并持久化下来的归档库物理目录（确保离线重算时不会丢掉异名归档目录对比）
+    # 1. 保留此前初检发现并持久化下来的归档库物理目录及源目录已知的 stable_id（防止离线重算丢失异名归档对比或误变签名失效）
+    known_src_stable_ids: dict[tuple[str, str], str] = {}
     for eg in existing_groups:
         try:
             old_entries = json.loads(eg.paths_json or "[]")
         except Exception:
             old_entries = []
-        arc_entries = [
-            e for e in old_entries
-            if isinstance(e, dict) and e.get("side") == "archive" and e.get("norm_path")
-        ]
+        arc_entries = []
+        for e in old_entries:
+            if not isinstance(e, dict) or not e.get("norm_path"):
+                continue
+            eside = str(e.get("side") or "")
+            epath = normalize_dir_path(e.get("norm_path") or "")
+            if eside == "archive":
+                arc_entries.append(e)
+            elif eside == "source" and e.get("stable_id"):
+                known_src_stable_ids[(eg.category_key, epath)] = str(e["stable_id"]).strip()
         if arc_entries:
             entries_by_key.setdefault((eg.category_key, eg.tmdb_id), []).extend(arc_entries)
 
@@ -758,6 +765,7 @@ async def _rebuild_offline_directory_groups(
                 category=cat_key,
                 show_path=norm_show,
                 tmdb_id=tid_str,
+                stable_id=known_src_stable_ids.get((cat_key, norm_show), ""),
                 seasons=seasons_cov,
                 episodes_by_season=ep_cov,
             )
@@ -913,6 +921,9 @@ class DirectoryGroupConfirmRequest(BaseModel):
     target_path: str = ""
 
 
+_LAZY_PROBED_ARCHIVE_GROUP_PATHS: set[tuple[str, str]] = set()
+
+
 @router.get("/{task_id}/directory-groups")
 async def list_task_directory_groups(
     task_id: str,
@@ -931,6 +942,66 @@ async def list_task_directory_groups(
             )
         ).all()
     )
+
+    # 针对历史已落库但归档条目尚未采集季度信息的待确认组，做一次轻量懒探测补齐（无需重跑初检即可展示「已存 S01」）
+    settings = get_settings()
+    norm_arc_root = normalize_dir_path(settings.archive_root or "") if settings.archive_root else ""
+    if groups and settings.cd2_url and settings.cd2_token and norm_arc_root and norm_arc_root != "/":
+        need_probe: list[tuple[DirectoryGroup, list[dict[str, Any]]]] = []
+        for grp in groups:
+            if grp.status != "pending_confirm":
+                continue
+            try:
+                ents = json.loads(grp.paths_json or "[]")
+            except Exception:
+                ents = []
+            if not isinstance(ents, list):
+                continue
+            has_unprobed = any(
+                isinstance(e, dict)
+                and e.get("side") == "archive"
+                and not e.get("seasons")
+                and normalize_dir_path(e.get("norm_path") or "").startswith(norm_arc_root + "/")
+                and (grp.id, normalize_dir_path(e.get("norm_path") or "")) not in _LAZY_PROBED_ARCHIVE_GROUP_PATHS
+                for e in ents
+            )
+            if has_unprobed:
+                need_probe.append((grp, ents))
+
+        if need_probe:
+            from app.clients.clouddrive2 import CloudDrive2Client
+            from app.core.directory_governance import probe_archive_entry_seasons
+            import inspect as _inspect
+
+            cd2 = CloudDrive2Client()
+            any_updated = False
+            try:
+                for grp, ents in need_probe:
+                    grp_changed = False
+                    for ent in ents:
+                        if not isinstance(ent, dict) or ent.get("side") != "archive" or ent.get("seasons"):
+                            continue
+                        apath = normalize_dir_path(ent.get("norm_path") or "")
+                        if not apath.startswith(norm_arc_root + "/"):
+                            continue
+                        _LAZY_PROBED_ARCHIVE_GROUP_PATHS.add((grp.id, apath))
+                        sns, eps_map = await probe_archive_entry_seasons(cd2, apath)
+                        if sns:
+                            ent["seasons"] = sns
+                            ent["episodes_by_season"] = eps_map
+                            grp_changed = True
+                    if grp_changed:
+                        grp.paths_json = json.dumps(ents, ensure_ascii=False)
+                        any_updated = True
+                if any_updated and hasattr(db, "commit"):
+                    c_res = db.commit()
+                    if _inspect.isawaitable(c_res):
+                        await c_res
+            except Exception:
+                pass
+            finally:
+                await cd2.close()
+
     enriched = await enrich_directory_groups_from_db(
         db, task_id, [serialize_directory_group(g) for g in groups]
     )

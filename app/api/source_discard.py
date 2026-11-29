@@ -184,15 +184,18 @@ def reject(message):
     raise HTTPException(status_code=409, detail=message)
 
 
-async def check_scope(db, rec):
+async def _resolve_discard_scope(db, rec) -> tuple[str, str]:
     if rec is None:
         reject("季记录已不存在")
+    from app.core.inspector import _parse_season_number
     from app.core.season_classifier import get_record_work_context
     work = await get_record_work_context(db, rec)
     if (work.get("gap_fill_state") or {}).get("review_pending"):
         reject("补缺后复核尚未完成，请先核对入库；暂不开放删除源端")
-    if await get_record_work_main_category(db, rec) != "download":
-        reject("主动放弃补缺仅适用于当前缺集待补的单季")
+    main_cat = str(work.get("main_category") or "")
+    effective_cat = str(work.get("original_main_category") or main_cat) if main_cat == "held" else main_cat
+    if effective_cat not in ("download", "anomaly"):
+        reject("单季删源仅适用于缺集待补或异常剧集模块的单季条目")
     task = await db.get(Task, rec.task_id)
     if task and task.status in ("running", "paused", "stopping"):
         reject("当前初检任务尚未结束，请结束后再处理本季")
@@ -205,7 +208,12 @@ async def check_scope(db, rec):
         reject("本季目录不在受控源目录内")
     if settings.archive_root and (path == archive or path.startswith(archive.rstrip('/') + '/')):
         reject("目标位于归档库，禁止删除")
-    if posixpath.dirname(path) != show or not re.fullmatch(rf"(?:Season\s*|S)0*{rec.season_number}", posixpath.basename(path), re.I):
+    season_basename = posixpath.basename(path)
+    is_valid_season_subdir = (
+        bool(re.fullmatch(rf"(?:Season\s*|S)0*{rec.season_number}", season_basename, re.I))
+        or _parse_season_number(season_basename) == rec.season_number
+    )
+    if posixpath.dirname(path) != show or not is_valid_season_subdir:
         reject("仅支持独立的本季目录；平铺整剧或共享目录不能按季整目录删除")
     shared = list((await db.scalars(select(SeasonRecord).where(SeasonRecord.season_path == rec.season_path,
         SeasonRecord.season_number != rec.season_number, SeasonRecord.status != "source_absent"))).all())
@@ -238,6 +246,11 @@ async def check_scope(db, rec):
             reject("MoviePilot 下载状态读取失败，暂不能确认删源范围")
         finally:
             await mp.close()
+    return path, effective_cat
+
+
+async def check_scope(db, rec):
+    path, _ = await _resolve_discard_scope(db, rec)
     return path
 
 
@@ -268,7 +281,7 @@ async def inventory(cd2, path):
 @router.post('/discard-source-season/preview')
 async def preview(body: PreviewRequest, db=Depends(get_db)):
     rec = await db.get(SeasonRecord, body.season_record_id)
-    path = await check_scope(db, rec)
+    path, effective_cat = await _resolve_discard_scope(db, rec)
     will_del_show = False
     show_path = posixpath.normpath(rec.show_path or "")
     task_obj = await db.get(Task, rec.task_id)
@@ -298,6 +311,7 @@ async def preview(body: PreviewRequest, db=Depends(get_db)):
         'kind': 'discard_source_season',
         'task_id': rec.task_id,
         'season_record_id': rec.id,
+        'source_category': effective_cat,
         'path': path,
         'show_path': show_path,
         'task_source_path': task_source_path,
@@ -319,17 +333,28 @@ async def preview(body: PreviewRequest, db=Depends(get_db)):
     videos = sum(is_video_file(f['name']) for f in all_files)
     subs = sum(is_subtitle_file(f['name']) for f in all_files)
     target_delete_path = show_path if will_del_show else path
+    try:
+        raw_eps = json.loads(rec.recognized_episodes_json or '[]')
+        episodes_display = [f'E{int(ep):02d}' for ep in sorted({int(x) for x in raw_eps if str(x).isdigit() and int(x) > 0})]
+    except Exception:
+        episodes_display = []
 
+    is_anomaly = effective_cat == 'anomaly'
+    lead_warn = (
+        '将在源端物理删除此目录内全部视频、字幕及附件（不代表这些内容已有归档副本，绝不触碰归档成品库）。'
+        if is_anomaly
+        else '这是主动放弃本季补缺；将删除此目录内全部视频、不同版本、字幕及附件，不代表这些内容已有归档副本。'
+    )
     if target is None:
         warnings = ['原源目录已不存在；确认后仅更新条目，不执行删除，也不代表归档完成。']
     elif will_del_show:
         warnings = [
-            '这是主动放弃本季补缺；将删除此目录内全部视频、不同版本、字幕及附件，不代表这些内容已有归档副本。',
+            lead_warn,
             f'检测到该剧集已无其他需保留季，确认后将一并删除剧集目录【{show_path}】并在目录【{task_source_path or posixpath.dirname(show_path)}】执行 CloudDrive2 刷新。',
         ]
     else:
         warnings = [
-            '这是主动放弃本季补缺；将删除此目录内全部视频、不同版本、字幕及附件，不代表这些内容已有归档副本。',
+            lead_warn,
             '同剧仍有其他季或内容需保留，本次仅删除列出的本季目录，保留剧集外层目录及归档目录。',
         ]
 
@@ -337,6 +362,7 @@ async def preview(body: PreviewRequest, db=Depends(get_db)):
         'ok': True,
         'data': {
             'preview_token': token,
+            'source_category': effective_cat,
             'season_path': path,
             'show_path': show_path,
             'task_source_path': task_source_path,
@@ -344,6 +370,7 @@ async def preview(body: PreviewRequest, db=Depends(get_db)):
             'will_delete_show_dir': will_del_show,
             'has_active_mp_downloads': False,
             'source_absent': target is None,
+            'episodes': episodes_display,
             'file_stats': {
                 'video_count': videos,
                 'sub_count': subs,
@@ -359,7 +386,7 @@ async def preview(body: PreviewRequest, db=Depends(get_db)):
 @router.post('/discard-source-season')
 async def execute(body: ExecuteRequest, db=Depends(get_db)):
     if not body.confirm_abandon:
-        reject("尚未明确确认放弃补缺并删除本季")
+        reject("尚未明确确认删除本季源目录")
     plan = batch_journal.load(body.preview_token)
     if not plan or plan.get('kind') != 'discard_source_season' or plan.get('season_record_id') != body.season_record_id:
         reject("未找到本季有效删除预览")
@@ -371,7 +398,8 @@ async def execute(body: ExecuteRequest, db=Depends(get_db)):
         reject("当前任务正在执行其他处理，请完成后再删除本季")
     async with lock:
         rec = await db.get(SeasonRecord, body.season_record_id)
-        path = await check_scope(db, rec)
+        path, effective_cat = await _resolve_discard_scope(db, rec)
+        is_anomaly_discard = plan.get('source_category') == 'anomaly' or effective_cat == 'anomaly'
         if plan.get('require_no_resource'):
             await require_no_resource(db, rec)
         if path != plan['path'] or rec.task_id != plan['task_id']:
@@ -445,19 +473,29 @@ async def execute(body: ExecuteRequest, db=Depends(get_db)):
                 'media_operation': True,
             }
             rec.evidence_json = json.dumps(ev, ensure_ascii=False)
-            if deleted_show_dir:
-                rec.status_detail = f'用户主动放弃补缺，该剧集已无其他需保留季，已一并删除剧集目录 ({norm_show_path}) 并刷新 CD2'
-                done_msg = '已删除本季及剧集目录，并完成 CloudDrive2 目录刷新'
+            if is_anomaly_discard:
+                if deleted_show_dir:
+                    rec.status_detail = f'用户手动复核确认删除源端，该剧集已无其他需保留季，已一并删除剧集目录 ({norm_show_path}) 并刷新 CD2'
+                    done_msg = '已删除本季及剧集源目录，并完成 CloudDrive2 目录刷新'
+                else:
+                    rec.status_detail = '用户手动复核确认删除本季源目录；同剧仍有其他内容保留剧集目录'
+                    done_msg = '已删除本季源目录并刷新父目录'
             else:
-                rec.status_detail = '用户主动放弃补缺并删除本季源目录；同剧仍有其他内容保留剧集目录'
-                done_msg = '已删除本季源目录并刷新父目录，本季标记为主动放弃补缺'
+                if deleted_show_dir:
+                    rec.status_detail = f'用户主动放弃补缺，该剧集已无其他需保留季，已一并删除剧集目录 ({norm_show_path}) 并刷新 CD2'
+                    done_msg = '已删除本季及剧集目录，并完成 CloudDrive2 目录刷新'
+                else:
+                    rec.status_detail = '用户主动放弃补缺并删除本季源目录；同剧仍有其他内容保留剧集目录'
+                    done_msg = '已删除本季源目录并刷新父目录，本季标记为主动放弃补缺'
 
+            reason_code = 'manual_review_deleted' if is_anomaly_discard else 'user_abandoned_deleted'
+            reason_text = '用户手动复核确认删除本季源目录' if is_anomaly_discard else '用户主动放弃补缺并删除本季源目录'
             rows = list((await db.scalars(select(GapFillEpisode).where(GapFillEpisode.season_path == path))).all())
             for row in rows:
                 if row.state not in ('completed', 'archived'):
                     row.state = 'cancelled_or_failed'
-                    row.outcome_code = 'user_abandoned_deleted'
-                    row.reason = '用户主动放弃补缺并删除本季源目录'
+                    row.outcome_code = reason_code
+                    row.reason = reason_text
             db.add(OperationLog(
                 task_id=rec.task_id,
                 season_record_id=rec.id,
@@ -468,7 +506,8 @@ async def execute(body: ExecuteRequest, db=Depends(get_db)):
                     'show_path': norm_show_path,
                     'deleted_show_dir': deleted_show_dir,
                     'preview_token': body.preview_token,
-                    'reason': 'user_abandoned_deleted',
+                    'source_category': effective_cat,
+                    'reason': reason_code,
                     'verification_passed': True,
                 }, ensure_ascii=False),
             ))

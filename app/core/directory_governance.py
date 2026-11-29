@@ -141,11 +141,106 @@ def merge_physical_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]
             ep_map = existing["episodes_by_season"]
             for k, vals in (ent.get("episodes_by_season") or {}).items():
                 ep_map[str(k)] = sorted(set(ep_map.get(str(k), [])) | {int(e) for e in vals})
+            if sid and not existing.get("stable_id"):
+                existing["stable_id"] = sid
             # 若同一 stable_id 发生路径改名，保留最新路径
             if sid and norm_path != existing["norm_path"]:
                 existing["norm_path"] = norm_path
                 existing["raw_name"] = posixpath.basename(norm_path)
     return list(by_key.values())
+
+
+_DIR_SEASON_PATTERNS = [
+    re.compile(r"[Ss]eason\s*(\d+)", re.IGNORECASE),
+    re.compile(r"[Ss](\d{1,2})(?:\s|$|[-_])"),
+    re.compile(r"第\s*(\d+)\s*季"),
+]
+
+
+def _extract_dir_season_num(dirname: str) -> int | None:
+    if not dirname or _TMDB_TAG_RE.search(dirname):
+        return None
+    label = re.sub(r"\s*[（(]\d{4}[)）]$", "", str(dirname).strip())
+    if label != str(dirname).strip() and not any(p.fullmatch(label) for p in _DIR_SEASON_PATTERNS):
+        return None
+    for pat in _DIR_SEASON_PATTERNS:
+        m = pat.search(label)
+        if m:
+            sn = int(m.group(1))
+            return sn if sn > 0 else None
+    return None
+
+
+async def probe_archive_entry_seasons(
+    cd2_client: Any,
+    show_path: str,
+) -> tuple[list[int], dict[str, list[int]]]:
+    """轻量探测归档剧集目录下实际已存的季度子目录与正片集号（仅读一层季目录，异常静默降级）。"""
+    norm_show = normalize_dir_path(show_path)
+    if not cd2_client or not norm_show or norm_show == "/":
+        return [], {}
+    try:
+        items = await cd2_client.list_files(norm_show)
+    except Exception:
+        return [], {}
+    if not isinstance(items, list):
+        return [], {}
+
+    from app.core.episode_parser import is_video_file, parse_episode
+
+    seasons_found: set[int] = set()
+    ep_map: dict[str, list[int]] = {}
+    season_dirs: list[tuple[int, str]] = []
+    flat_eps: set[int] = set()
+
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("name") or "")
+        if it.get("isDirectory"):
+            sn = _extract_dir_season_num(name)
+            if sn is not None:
+                seasons_found.add(sn)
+                sp = normalize_dir_path(it.get("path") or f"{norm_show}/{name}")
+                season_dirs.append((sn, sp))
+        elif is_video_file(name):
+            ep = parse_episode(name, str(it.get("path") or f"{norm_show}/{name}"), int(it.get("size") or 0))
+            if ep and ep.episode_numbers:
+                eff_sn = int(ep.season_number or 1)
+                if eff_sn > 0:
+                    seasons_found.add(eff_sn)
+                    cur = set(ep_map.get(str(eff_sn), []))
+                    cur.update(int(x) for x in ep.episode_numbers if int(x) > 0)
+                    ep_map[str(eff_sn)] = sorted(cur)
+                else:
+                    flat_eps.update(int(x) for x in ep.episode_numbers if int(x) > 0)
+
+    if flat_eps and not season_dirs and 1 not in seasons_found:
+        seasons_found.add(1)
+        ep_map["1"] = sorted(flat_eps)
+
+    for sn, sp in season_dirs[:8]:
+        try:
+            sub_items = await cd2_client.list_files(sp)
+        except Exception:
+            continue
+        if not isinstance(sub_items, list):
+            continue
+        eps: set[int] = set(ep_map.get(str(sn), []))
+        for sit in sub_items:
+            if not isinstance(sit, dict) or sit.get("isDirectory"):
+                continue
+            sname = str(sit.get("name") or "")
+            if not is_video_file(sname):
+                continue
+            ep = parse_episode(sname, str(sit.get("path") or f"{sp}/{sname}"), int(sit.get("size") or 0))
+            if ep and ep.episode_numbers:
+                if ep.season_number is None or int(ep.season_number) in (0, sn):
+                    eps.update(int(x) for x in ep.episode_numbers if int(x) > 0)
+        if eps:
+            ep_map[str(sn)] = sorted(eps)
+
+    return sorted(seasons_found), ep_map
 
 
 def compute_group_paths_signature(entries: list[dict[str, Any]]) -> str:
@@ -910,16 +1005,77 @@ async def sync_directory_groups_for_task(
             )
             db.add(row)
         else:
+            try:
+                old_entries = json.loads(row.paths_json or "[]")
+            except Exception:
+                old_entries = []
+            if not isinstance(old_entries, list):
+                old_entries = []
+
+            old_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+            old_archive_paths: set[str] = set()
+            for oe in old_entries:
+                if not isinstance(oe, dict):
+                    continue
+                oside = str(oe.get("side") or "")
+                opath = normalize_dir_path(oe.get("norm_path") or "")
+                if opath:
+                    old_by_key[(oside, opath)] = oe
+                    if oside == "archive":
+                        old_archive_paths.add(opath)
+
+            new_keys = {
+                (str(e.get("side") or ""), normalize_dir_path(e.get("norm_path") or ""))
+                for e in entries
+                if isinstance(e, dict) and e.get("norm_path")
+            }
+            entries_mutated = False
+            if new_keys and new_keys == set(old_by_key.keys()):
+                for ent in entries:
+                    if not isinstance(ent, dict):
+                        continue
+                    ek = (str(ent.get("side") or ""), normalize_dir_path(ent.get("norm_path") or ""))
+                    oe = old_by_key.get(ek)
+                    if not oe:
+                        continue
+                    # 离线重算或无 ID 扫描通道未携带 stable_id 时沿用已知物理 ID（若采集到不同非空 ID 仍照常触发替换失效）
+                    old_sid = str(oe.get("stable_id") or "").strip()
+                    cur_sid = str(ent.get("stable_id") or "").strip()
+                    if old_sid and not cur_sid:
+                        ent["stable_id"] = old_sid
+                        entries_mutated = True
+                    # 保留已探测出的归档库既有季度与集数摘要，防止局部同步冲成空列表
+                    if ek[0] == "archive" and not ent.get("seasons") and oe.get("seasons"):
+                        ent["seasons"] = sorted({int(s) for s in (oe.get("seasons") or []) if str(s).isdigit()})
+                        if not ent.get("episodes_by_season") and isinstance(oe.get("episodes_by_season"), dict):
+                            ent["episodes_by_season"] = {
+                                str(k): sorted({int(v) for v in vals if str(v).isdigit()})
+                                for k, vals in oe["episodes_by_season"].items()
+                                if isinstance(vals, list)
+                            }
+                        entries_mutated = True
+
+            if entries_mutated:
+                new_sig = compute_group_paths_signature(entries)
+                encoded_entries = json.dumps(entries, ensure_ascii=False)
+                all_sns: set[int] = set()
+                for e in entries:
+                    if isinstance(e, dict):
+                        all_sns.update(int(s) for s in (e.get("seasons") or []) if str(s).isdigit())
+                if all_sns:
+                    g["season_count"] = max(int(g.get("season_count") or 0), len(all_sns))
+
             was_confirmed = row.status in ("confirmed", "coexist")
             invalidated_reason = ""
             if was_confirmed:
+                norm_conf_target = normalize_dir_path(row.confirmed_target_path) if row.confirmed_target_path else ""
                 if row.paths_signature != new_sig:
                     invalidated_reason = "同 TMDB ID 下的物理目录集合发生变化（新增、移除或改名），原确认已自动失效，请重新确认"
                 elif (
                     row.confirmation_mode == "use_archive_target"
-                    and row.confirmed_target_path
-                    and archive_paths
-                    and normalize_dir_path(row.confirmed_target_path) not in archive_paths
+                    and norm_conf_target
+                    and norm_conf_target in old_archive_paths
+                    and norm_conf_target not in archive_paths
                 ):
                     invalidated_reason = "已确认的归档目标目录在归档库中已变更或消失，原确认已自动失效，请重新确认"
 
