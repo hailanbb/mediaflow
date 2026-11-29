@@ -870,6 +870,203 @@ def _extract_adjacent_bonus_episodes(rec: SeasonRecord) -> list[int]:
     return sorted(set(eps))
 
 
+async def _inspect_archive_alias_dir_alignment(
+    db: AsyncSession,
+    cd2: CloudDrive2Client,
+    rec: SeasonRecord,
+    norm_target_parent: str,
+    *,
+    is_force: bool = False,
+    cat_cache: dict[str, list[dict] | None] | None = None,
+) -> dict[str, Any]:
+    """检查目标归档剧集父目录同分类下是否存在同 [tmdbid=ID] 异名物理目录，防止归档新建第二个目录撕裂媒体库。
+
+    返回字典:
+      - status: "none" | "rename_align" | "coexist_allowed" | "blocked_multi" | "blocked_unconfirmed"
+      - alias_path / alias_name / target_name
+      - block_reason: str
+    """
+    from app.core.directory_governance import extract_dir_tmdb_id, normalize_dir_path
+    from app.models.directory_group import DirectoryGroup
+
+    norm_tp = normalize_dir_path(norm_target_parent)
+    if not norm_tp or norm_tp == "/":
+        return {"status": "none"}
+    tp_base = posixpath.basename(norm_tp)
+    tid_str = str(extract_dir_tmdb_id(tp_base) or rec.tmdb_id or "").strip()
+    if not tid_str.isdigit() or not extract_dir_tmdb_id(tp_base):
+        return {"status": "none"}
+
+    arc_cat_dir = normalize_dir_path(posixpath.dirname(norm_tp))
+    if not arc_cat_dir or arc_cat_dir == "/":
+        return {"status": "none"}
+
+    if cat_cache is not None and arc_cat_dir in cat_cache:
+        cat_items = cat_cache[arc_cat_dir]
+    else:
+        try:
+            listed = await cd2.list_files(arc_cat_dir, force_refresh=True)
+            cat_items = listed if isinstance(listed, list) else None
+        except Exception:
+            cat_items = None
+        if cat_cache is not None:
+            cat_cache[arc_cat_dir] = cat_items
+
+    if not cat_items:
+        return {"status": "none"}
+
+    same_tid_dirs: list[tuple[str, str]] = []
+    exact_target_exists = False
+    for it in cat_items:
+        if not isinstance(it, dict) or not it.get("isDirectory"):
+            continue
+        dname = str(it.get("name") or "")
+        dpath = normalize_dir_path(it.get("path") or f"{arc_cat_dir}/{dname}")
+        if dpath == norm_tp:
+            exact_target_exists = True
+        if extract_dir_tmdb_id(dname) == tid_str:
+            same_tid_dirs.append((dpath, dname or posixpath.basename(dpath)))
+
+    if not same_tid_dirs:
+        return {"status": "none"}
+    if len(same_tid_dirs) == 1 and same_tid_dirs[0][0] == norm_tp:
+        return {"status": "none"}
+    if len(same_tid_dirs) > 1 or (exact_target_exists and any(p != norm_tp for p, _ in same_tid_dirs)):
+        names_str = "、".join(f"「{n}」" for _, n in same_tid_dirs[:3])
+        return {
+            "status": "blocked_multi",
+            "block_reason": f"归档库同分类下已存在多个同 TMDB ID ({tid_str}) 目录（{names_str}），为防止目录分裂加剧，请先核查合并归档库重复目录",
+        }
+
+    # 此时 len(same_tid_dirs) == 1 且路径 != norm_tp，且 norm_tp 在归档库尚不存在
+    alias_path, alias_name = same_tid_dirs[0]
+
+    # 检查用户确认状态（优先查 DirectoryGroup 表，兜底查 rec.evidence_json.directory_group）
+    conf_mode = ""
+    conf_status = ""
+    conf_target = ""
+    if callable(getattr(db, "scalars", None)):
+        import inspect as _inspect
+        q_dg = db.scalars(
+            select(DirectoryGroup).where(
+                DirectoryGroup.task_id == rec.task_id,
+                DirectoryGroup.tmdb_id == tid_str,
+            )
+        )
+        if _inspect.isawaitable(q_dg):
+            for g_row in (await q_dg).all():
+                if g_row.status in ("confirmed", "coexist"):
+                    conf_status = g_row.status
+                    conf_mode = g_row.confirmation_mode or ""
+                    conf_target = normalize_dir_path(g_row.confirmed_target_path or "")
+                    break
+
+    if not conf_status and getattr(rec, "evidence_json", None):
+        try:
+            ev_dg = (json.loads(rec.evidence_json or "{}") or {}).get("directory_group") or {}
+        except Exception:
+            ev_dg = {}
+        if isinstance(ev_dg, dict):
+            conf_status = str(ev_dg.get("status") or "")
+            conf_mode = str(ev_dg.get("confirmation_mode") or "")
+            conf_target = normalize_dir_path(ev_dg.get("confirmed_target_path") or "")
+
+    if conf_status == "coexist" or conf_mode == "intentional_coexist":
+        return {"status": "coexist_allowed"}
+
+    if (conf_status == "confirmed" and conf_target == norm_tp) or is_force:
+        return {
+            "status": "rename_align",
+            "alias_path": alias_path,
+            "alias_name": alias_name,
+            "target_path": norm_tp,
+            "target_name": tp_base,
+            "tmdb_id": tid_str,
+        }
+
+    return {
+        "status": "blocked_unconfirmed",
+        "block_reason": (
+            f"归档库已存在同 TMDB ID ({tid_str}) 异名目录「{alias_name}」，"
+            f"为避免在归档库拆出第二个目录「{tp_base}」，请先在「待复核清理」确认统一归档目标"
+        ),
+    }
+
+
+async def _sync_db_after_archive_alias_rename(
+    db: AsyncSession,
+    task_id: str,
+    tmdb_id: str,
+    old_arc_show: str,
+    new_arc_show: str,
+    new_stable_id: str = "",
+) -> None:
+    """归档执行中完成异名归档剧根原地改名后，同步更新 DirectoryGroup 与关联 SeasonRecord 路径快照。"""
+    from app.core.directory_governance import compute_group_paths_signature, normalize_dir_path
+    from app.models.directory_group import DirectoryGroup
+
+    if not callable(getattr(db, "scalars", None)):
+        return
+    import inspect as _inspect
+
+    old_norm = normalize_dir_path(old_arc_show)
+    new_norm = normalize_dir_path(new_arc_show)
+    new_base = posixpath.basename(new_norm)
+
+    q_dg = db.scalars(
+        select(DirectoryGroup).where(
+            DirectoryGroup.task_id == task_id,
+            DirectoryGroup.tmdb_id == str(tmdb_id),
+        )
+    )
+    if _inspect.isawaitable(q_dg):
+        for grp in (await q_dg).all():
+            try:
+                ents = json.loads(grp.paths_json or "[]")
+            except Exception:
+                ents = []
+            changed = False
+            for ent in ents:
+                if isinstance(ent, dict) and ent.get("side") == "archive" and normalize_dir_path(ent.get("norm_path") or "") == old_norm:
+                    ent["norm_path"] = new_norm
+                    ent["raw_name"] = new_base
+                    if new_stable_id:
+                        ent["stable_id"] = new_stable_id
+                    changed = True
+            if changed:
+                grp.paths_json = json.dumps(ents, ensure_ascii=False)
+                grp.paths_signature = compute_group_paths_signature(ents)
+                grp.confirmed_target_path = new_norm
+
+    q_recs = db.scalars(
+        select(SeasonRecord).where(
+            SeasonRecord.task_id == task_id,
+            SeasonRecord.tmdb_id == str(tmdb_id),
+        )
+    )
+    if _inspect.isawaitable(q_recs):
+        for r_item in (await q_recs).all():
+            if r_item.archive_target_path:
+                nat = normalize_dir_path(r_item.archive_target_path)
+                if nat == old_norm:
+                    r_item.archive_target_path = new_norm
+                elif nat.startswith(old_norm + "/"):
+                    r_item.archive_target_path = new_norm + nat[len(old_norm):]
+            if r_item.evidence_json:
+                try:
+                    ev = json.loads(r_item.evidence_json or "{}")
+                except Exception:
+                    ev = {}
+                if isinstance(ev, dict) and isinstance(ev.get("dual_archive_info"), dict):
+                    dp = normalize_dir_path(ev["dual_archive_info"].get("primary_path") or "")
+                    if dp == old_norm:
+                        ev["dual_archive_info"]["primary_path"] = new_norm
+                        r_item.evidence_json = json.dumps(ev, ensure_ascii=False)
+                    elif dp.startswith(old_norm + "/"):
+                        ev["dual_archive_info"]["primary_path"] = new_norm + dp[len(old_norm):]
+                        r_item.evidence_json = json.dumps(ev, ensure_ascii=False)
+
+
 @router.post("/preview")
 async def preview_archive(
     body: ArchivePreviewRequest,
@@ -926,6 +1123,7 @@ async def preview_archive(
     executable_ids: list[str] = []
     blocked_ids: list[str] = []
 
+    arc_cat_cache: dict[str, list[dict] | None] = {}
     try:
         from app.core.season_classifier import TERMINAL_STATUSES, get_record_work_main_category
 
@@ -1113,11 +1311,50 @@ async def preview_archive(
                     continue
                 force_bypass_notes.append("分段编号文件核对")
 
-            # 5. 只读检查目标剧集目录（若尚不存在则视为空列表，不创建目录）
-            try:
-                target_parent_files = await cd2.list_files(norm_target_parent, force_refresh=True)
-            except Exception:
-                target_parent_files = []
+            # 5. 检查归档库同分类是否存在同 [tmdbid] 异名物理目录，并只读读取目标剧集目录（不创建目录）
+            alias_align_info = (
+                await _inspect_archive_alias_dir_alignment(
+                    db, cd2, rec, norm_target_parent, is_force=is_force, cat_cache=arc_cat_cache
+                )
+                if not is_flat_show
+                else {"status": "none"}
+            )
+            if alias_align_info["status"] in ("blocked_multi", "blocked_unconfirmed"):
+                item_plan["block_reason"] = alias_align_info["block_reason"]
+                item_plan["next_step"] = _resolve_blocked_next_step(work_cat, is_dir_group=True)
+                item_plan["can_force_archive"] = (alias_align_info["status"] == "blocked_unconfirmed")
+                item_plan["summary_lines"] = [f"✗ {item_plan['block_reason']}"]
+                blocked_ids.append(rec.id)
+                items.append(item_plan)
+                continue
+
+            archive_alias_rename = None
+            if alias_align_info["status"] == "rename_align":
+                archive_alias_rename = {
+                    "old_path": alias_align_info["alias_path"],
+                    "old_name": alias_align_info["alias_name"],
+                    "new_path": alias_align_info["target_path"],
+                    "new_name": alias_align_info["target_name"],
+                }
+                item_plan["archive_alias_rename"] = archive_alias_rename
+                try:
+                    raw_alias_files = await cd2.list_files(alias_align_info["alias_path"], force_refresh=True)
+                    # 将旧异名目录下的子项路径映射为重命名对齐后的目标路径以供后续同季合并/冲突预检
+                    target_parent_files = [
+                        {
+                            **f,
+                            "path": f"{norm_target_parent}/{f.get('name')}" if f.get("name") else f.get("path", ""),
+                            "_physical_dir_before_rename": alias_align_info["alias_path"],
+                        }
+                        for f in (raw_alias_files or [])
+                    ]
+                except Exception:
+                    target_parent_files = []
+            else:
+                try:
+                    target_parent_files = await cd2.list_files(norm_target_parent, force_refresh=True)
+                except Exception:
+                    target_parent_files = []
 
             spec_info = _identify_specials_in_season(contents, norm_target_parent, target_parent_files)
             regular_contents = spec_info["regular_contents"]
@@ -1214,11 +1451,16 @@ async def preview_archive(
             dest_season_files: list[dict] = []
             if existing_season:
                 existing_season_path = existing_season.get("path") or f"{norm_target_parent}/{existing_season.get('name')}"
+                phys_read_season_path = (
+                    f"{existing_season['_physical_dir_before_rename']}/{existing_season.get('name')}"
+                    if existing_season.get("_physical_dir_before_rename")
+                    else existing_season_path
+                )
                 item_plan["target_path"] = existing_season_path
                 item_plan["mode"] = "incremental_merge"
                 item_plan["mode_label"] = "增量合并至已有季"
                 try:
-                    dest_season_files = await cd2.list_files(existing_season_path, force_refresh=True)
+                    dest_season_files = await cd2.list_files(phys_read_season_path, force_refresh=True)
                 except Exception as dest_err:
                     item_plan["block_reason"] = f"读取已有目标季目录失败 ({dest_err})"
                     item_plan["state"] = "needs_recheck"
@@ -1350,6 +1592,12 @@ async def preview_archive(
             reg_vid_count = sum(1 for x in item_plan["regular_files_to_move"] if x.get("is_video"))
             reg_total_count = len(item_plan["regular_files_to_move"])
             summary_lines = []
+            if item_plan.get("archive_alias_rename"):
+                ar_info = item_plan["archive_alias_rename"]
+                item_plan["mode_label"] = f"异名目录对齐 · {item_plan['mode_label']}"
+                summary_lines.append(
+                    f"↻ 【异名归档目录自动对齐】将先把归档库现有目录「{ar_info['old_name']}」重命名为「{ar_info['new_name']}」（保留已有季度），再归档本季，防止同剧拆成两个目录"
+                )
             if item_plan["mode"] == "incremental_merge":
                 summary_lines.append(
                     f"✓ 【{item_plan['mode_label']}】{reg_vid_count} 个正片视频（共 {reg_total_count} 个文件）将移入已有 {posixpath.basename(item_plan['target_path'])}；目标原有 {len(item_plan['target_existing_files'])} 个文件 100% 保留"
@@ -1718,8 +1966,40 @@ async def execute_archive(
                         continue
 
                     try:
-                        # 确保目标父目录存在并初始化/复用快照
+                        # 确保目标父目录存在并初始化/复用快照（若归档库存在已确认对齐的唯一同 [tmdbid] 旧异名目录，先原子重命名防分裂）
                         if target_parent_files_cache is None:
+                            if not is_flat_show:
+                                exec_alias_info = await _inspect_archive_alias_dir_alignment(
+                                    db, cd2, rec, target_parent, is_force=is_force
+                                )
+                                if exec_alias_info["status"] in ("blocked_multi", "blocked_unconfirmed"):
+                                    err_msg = f"{rec.show_name} S{rec.season_number:02d}: {exec_alias_info['block_reason']}"
+                                    errors.append(err_msg)
+                                    season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="goto_review"))
+                                    continue
+                                if exec_alias_info["status"] == "rename_align":
+                                    from app.core.directory_merge import rename_dir_robust
+                                    try:
+                                        _, new_arc_sid = await rename_dir_robust(
+                                            cd2, exec_alias_info["alias_path"], exec_alias_info["target_name"]
+                                        )
+                                        await _sync_db_after_archive_alias_rename(
+                                            db,
+                                            rec.task_id,
+                                            exec_alias_info["tmdb_id"],
+                                            exec_alias_info["alias_path"],
+                                            target_parent,
+                                            new_arc_sid,
+                                        )
+                                    except Exception as rn_err:
+                                        err_msg = (
+                                            f"{rec.show_name} S{rec.season_number:02d}: "
+                                            f"重命名归档库异名目录「{exec_alias_info['alias_name']}」失败 ({rn_err})，已停止归档以防目录分裂"
+                                        )
+                                        log.error(err_msg)
+                                        errors.append(err_msg)
+                                        season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="retry_preview"))
+                                        continue
                             await cd2.mkdir(target_parent)
                             try:
                                 target_parent_files_cache = await cd2.list_files(target_parent, force_refresh=True)

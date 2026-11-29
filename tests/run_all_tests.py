@@ -19,6 +19,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.5.94 确认合并与归档执行自动原地重命名对齐异名归档目录防分裂回归", "cmd": [sys.executable, "tests/test_v2594_alias_archive_rename_and_merge.py"], "type": "python"},
     {"name": "v2.5.93 核对入库断连提示、轮询瞬态重试与重启状态自愈回归", "cmd": [sys.executable, "tests/test_v2593_reconcile_resilience.py"], "type": "python"},
     {"name": "v2.5.92 异常剧集手动复核立体按钮组与单季删除源端闭环回归", "cmd": [sys.executable, "tests/test_v2592_manual_review_buttons_and_discard.py"], "type": "python"},
     {"name": "v2.5.91 待复核目录组卡片差异高亮诊断、归档季集探测与僵尸组收敛回归", "cmd": [sys.executable, "tests/test_v2591_dir_group_card_clarity.py"], "type": "python"},

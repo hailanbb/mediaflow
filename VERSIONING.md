@@ -1,5 +1,15 @@
 # MediaFlow 版本管理
 
+## v2.5.94（2026-11-29）
+
+- **「待复核清理 ／ 齐全可归档」异名归档目录原地重命名对齐闭环，彻底根治跨季双目录分裂**：
+  - **支持「确认并合并目录」同步将归档库唯一旧异名目录原地重命名为标准剧名（`app/core/directory_governance.py`、`app/core/directory_merge.py`、`frontend/index.html`）**：
+    - 复盘现网《幸福伽菜子的快乐杀手生活 (2025) `[tmdbid=253797]`》S02：源端目录名为 TMDB 当前标准名「幸福伽菜子…」（S02），归档库已有目录为早期旧译名「幸福加奈子…」（含 S01）；此前「确认并合并目录」仅操作源端并改写数据库指针，未触碰归档库旧目录，导致归档库仍停留在旧名称且后续归档 S02 时会新建第二个剧集目录撕裂媒体库。
+    - 候选推荐恢复优先对齐 **TMDB 官网当前标准名称**（`matches_tmdb_page=True`），并补齐 `build_directory_merge_plan` 对 `MetadataCache` 的元数据兜底读取；当选定目标与归档库唯一既有目录异名时，预览生成 `archive_dir_rename` 并在弹窗醒目展示 **「归档库异名目录同步原地改名（保留库内已有季）」**，执行时通过 `rename_dir_robust` 完成云盘原地重命名、父目录强读后验及 `DirectoryGroup` / `SeasonRecord` 路径同步。
+  - **「齐全可归档」预检与执行新增同分类同 `[tmdbid]` 异名归档目录自动重命名防分裂门禁（`app/api/archive.py`、`frontend/index.html`）**：
+    - 对已进入「齐全可归档」（或仅保存了目标指针）而归档库仍为唯一旧异名目录的剧季：预检自动识别并置为 **「异名目录对齐 · 整季移入／增量合并」**，明示将先原地重命名归档库旧目录再归档本季；执行时在 `mkdir` 前先原子重命名旧目录并强读核验通过，使新旧季度（如 S01 与 S02）100% 集中于同一标准目录下；若归档库已存在 `≥2` 个同 ID 目录歧义或未确认异名目录则严格拦截（标记「有意共存」除外）。
+  - **新增专项回归测试与文档升级**：新增 `tests/test_v2594_alias_archive_rename_and_merge.py` 并注册至 `tests/run_all_tests.py`；同步升级《MediaFlow待复核清理模块需求与交互方案》与《MediaFlow齐全可归档模块需求与交互方案》至 `v2.5.94`。
+
 ## v2.5.93（2026-11-29，已同步 GitHub）
 
 - **「缺集待补 · 核对入库」网络断连提示语义化、轮询瞬态自动重连与重启状态自愈**：
@@ -33,7 +43,7 @@
     - 新增 `probe_archive_entry_seasons` 并在初检及 `GET /api/tasks/{task_id}/directory-groups` 懒探测补全归档库同 ID 异名目录实际已存的季度与集号（无需重跑整库初检即可立即生效）；
     - 修复 `_rebuild_offline_directory_groups` 与无 `stable_id` 扫描通道丢失已知 `stable_id` 导致 `paths_signature` 变化误触发 `invalidated_reason` 的问题（真实目录替换产生不同非空 `stable_id` 仍严格失效），并保护选择按源端名称新建目标的确认不被下次同步误判失效；
     - 升级 `group_sources_absent`：当目录组关联源剧根名下全部剧季均已归档（`archived`）或彻底清源移除外层（`cleaned_redundant` 且非外层保留）时，自动隐藏已结案僵尸目录组（如 `TMDB 323005`）并同步收敛 `pending_directory_groups` 计数。
-  - **新增专项回归测试与方案升级**：新增 `tests/test_v2591_dir_group_card_clarity.py` 与 `tests/test_frontend_logic.js` 契约断言；同步升级《MediaFlow待复核清理模块需求与交互方案》至 `v2.5.91`（重命名为 `MediaFlow待复核清理模块需求与交互方案-v2.5.91.md`）。
+  - **新增专项回归测试与方案升级**：新增 `tests/test_v2591_dir_group_card_clarity.py` 与 `tests/test_frontend_logic.js` 契约断言；同步升级《MediaFlow待复核清理模块需求与交互方案》至 `v2.5.91`（重命名为 `MediaFlow待复核清理模块需求与交互方案-v2.5.94.md`）。
 
 ## v2.5.90（2026-11-28，已同步 GitHub）
 
@@ -47,7 +57,7 @@
   - **后验到位强门禁（零数据丢失红线）与前端预检透明化**：
     - `execute_archive` 必须先完成新增分集迁移并**强读目标季确认所有新增视频与重叠集正片 100% 在位**后，才允许删除源端重叠冗余文件并回收源季空壳；若目标读取异常或缺失任何计划视频，立即停止删源保留现场。
     - 预检弹窗明确标识 **「增量去重合并」**，摘要与展开清单同步展示计划迁入文件数与入库核验后自动去重清理明细。
-  - **新增专项回归测试与方案升级**：新增 `tests/test_v2590_cross_library_overlap_archive.py` 并注册至 `tests/run_all_tests.py`；同步升级《MediaFlow齐全可归档模块需求与交互方案》至 `v2.5.90`（重命名为 `MediaFlow齐全可归档模块需求与交互方案-v2.5.90.md`）。
+  - **新增专项回归测试与方案升级**：新增 `tests/test_v2590_cross_library_overlap_archive.py` 并注册至 `tests/run_all_tests.py`；同步升级《MediaFlow齐全可归档模块需求与交互方案》至 `v2.5.90`（重命名为 `MediaFlow齐全可归档模块需求与交互方案-v2.5.94.md`）。
 
 ## v2.5.89（2026-11-28，已同步 GitHub）
 
@@ -85,7 +95,7 @@
   - **根治源剧根刮削器非隐藏原子写临时文件（如 `poster.cpt54r`）与 0 字节损坏刮削图阻塞外层收尾（`app/core/auxiliary_inventory.py`、`app/core/source_cleanup_assets.py`、`app/api/archive.py`）**：
     - 复盘现网《绑架游戏 (2024) `[tmdbid=250446]`》S01：本季删除后源剧根残留刮削器原子写中断产生的 `poster.cpt54r` 及 `0B` 损坏 `backdrop.jpg`，此前被 `_inspect_and_cleanup_source_show_dir` 误判为“未知附件”留源卡单。
     - 升级 `is_ignorable_junk_or_scrape_temp` 精准识别标准刮削词干 + 含数字随机串/`.tmp`/`.bak` 的原子写残留文件（如 `poster.cpt54r`、`fanart.a8k2p9`、`tvshow.nfo.tmp`，严格排除媒体、字幕、压缩包及非刮削词干如 `unknown.bin`），并在 `_inspect_and_cleanup_source_show_dir` 与 `_clean_source_redundant_impl` 放行原地清理；同时 `sync_missing_root_assets_and_clean_shell` 拦截 `0` 字节损坏刮削图迁入归档库，直接随源端销毁。
-  - **新增专项回归测试**：`tests/test_v2587_alias_archive_and_scrape_temp.py`（覆盖 TMDB 323005 候选优先级与清源唯一别名目录自愈及多目录歧义拒止、TMDB 250446 `poster.cpt54r` 与 `0B` 刮削图自动收尾及未知二进制防误杀）；同步升级《MediaFlow待复核清理模块需求与交互方案》至 `v2.5.87`（重命名为 `MediaFlow待复核清理模块需求与交互方案-v2.5.91.md`）。
+  - **新增专项回归测试**：`tests/test_v2587_alias_archive_and_scrape_temp.py`（覆盖 TMDB 323005 候选优先级与清源唯一别名目录自愈及多目录歧义拒止、TMDB 250446 `poster.cpt54r` 与 `0B` 刮削图自动收尾及未知二进制防误杀）；同步升级《MediaFlow待复核清理模块需求与交互方案》至 `v2.5.87`（重命名为 `MediaFlow待复核清理模块需求与交互方案-v2.5.94.md`）。
 
 ## v2.5.86（2026-11-28，已同步 GitHub）
 

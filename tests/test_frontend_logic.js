@@ -1432,6 +1432,7 @@ console.log("===================================================================
           add(c) { cls.add(c); },
           remove(c) { cls.delete(c); },
           contains(c) { return cls.has(c); },
+          toggle(c, f) { if (f === undefined) { cls.has(c) ? cls.delete(c) : cls.add(c); } else { f ? cls.add(c) : cls.delete(c); } },
         }
       };
     };
@@ -1578,7 +1579,27 @@ console.log("===================================================================
       extractFn('getGapFillLists'),
       extractFn('renderEpisodesList'),
       extractFn('openDirectoryGroupDialog'),
+      extractFn('renderDirectoryGroupMergePreview'),
     ].join(';\n'), uxCtx);
+
+    uxEls.dirGroupMergePreviewContainer = mkNode();
+    uxEls.dirGroupMergeExecuteBtn = mkNode();
+    uxCtx.renderDirectoryGroupMergePreview({
+      can_execute: true,
+      affected_seasons: [2],
+      source_target_show_path: '/115/Library_incs/nas/电视剧/日本剧集/幸福伽菜子的快乐杀手生活 (2025) [tmdbid=253797]',
+      archive_target_show_path: '/115/Library_incs/nas.finish/电视剧/日本剧集/幸福伽菜子的快乐杀手生活 (2025) [tmdbid=253797]',
+      archive_dir_rename: {
+        old_name: '幸福加奈子的快乐杀手生活 (2025) [tmdbid=253797]',
+        new_name: '幸福伽菜子的快乐杀手生活 (2025) [tmdbid=253797]',
+      },
+      chosen_prefix: '幸福伽菜子的快乐杀手生活 - ',
+      prefix_samples: ['幸福伽菜子的快乐杀手生活 - '],
+      files_to_move: [],
+    });
+    const mpHtml = uxEls.dirGroupMergePreviewContainer.innerHTML;
+    assert(mpHtml.includes('归档库异名目录同步原地改名（保留库内已有季）'), '含 archive_dir_rename 时合并预览必须醒目展示归档库原地改名说明');
+    assert(!mpHtml.includes('本次只保存指向'), '含 archive_dir_rename 时合并预览不得再显示「本次只保存指向」误导文案');
 
     uxCtx.renderEpisodesList();
     const dgHtml = uxEls.directoryGroupsContainer.innerHTML;

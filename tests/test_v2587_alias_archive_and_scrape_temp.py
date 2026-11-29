@@ -75,9 +75,10 @@ class TestV2587AliasArchiveAndScrapeTemp(unittest.TestCase):
             source_root="/src",
             archive_root="/arc",
         )
-        # 核心断言 1：必须优先推荐归档库已存在的真实目录，避免在归档库制造第二个目录或清源报 not found
-        self.assertEqual(opts["suggested_target_path"], arc_alias_show)
-        self.assertTrue(opts["candidate_targets"][0]["exists_in_archive"])
+        # 核心断言 1（v2.5.92 演进）：默认优先推荐与 TMDB 当前页面一致的标准目录名（合并与归档执行会自动将唯一旧异名归档目录原地改名对齐，零分裂）
+        expected_tmdb_target = "/arc/电视剧/日本剧集/换座位后，坐在我后面的男生好像喜欢我 (2026) [tmdbid=323005]"
+        self.assertEqual(opts["suggested_target_path"], expected_tmdb_target)
+        self.assertTrue(opts["candidate_targets"][0]["matches_tmdb_page"])
 
         # 核心断言 2：即便人工对 already_archived 记录确认了未新建的源端同名目标，也保留 dual_archive_info 中的真实归档季路径
         rec = f.SeasonRecord(

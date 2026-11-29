@@ -387,12 +387,17 @@ def build_directory_group_target_options(
                     }
                 )
 
-    def _pick_priority(c: dict[str, Any]) -> tuple[int, int, int, str]:
-        # 优先：归档库现有且与 TMDB 页面一致；其次：归档库现有（避免撕裂现有归档库或指向未创建的目录）；再次：与 TMDB 页面一致；最后按路径排序
+    existing_arc_count = sum(1 for c in candidates if c.get("exists_in_archive"))
+    if existing_arc_count == 1:
+        for c in candidates:
+            if not c.get("exists_in_archive"):
+                c["option_label"] = "按此名称统一（自动改名归档库旧异名目录）"
+
+    def _pick_priority(c: dict[str, Any]) -> tuple[int, int, str]:
+        # 优先：与 TMDB 官网当前页面名称一致（合并与归档执行会自动将唯一旧异名归档目录原地改名对齐，零分裂）；同匹配度下优先归档库现有目录
         return (
-            0 if (c["matches_tmdb_page"] and c["exists_in_archive"]) else 1,
-            0 if c["exists_in_archive"] else 1,
             0 if c["matches_tmdb_page"] else 1,
+            0 if c["exists_in_archive"] else 1,
             c["target_path"],
         )
 

@@ -478,6 +478,74 @@ async def delete_dir_robust(cd2: CloudDrive2Client | None, dir_path: str) -> boo
     return ok
 
 
+async def rename_dir_robust(
+    cd2: CloudDrive2Client | None,
+    old_dir_path: str,
+    new_dir_name: str,
+) -> tuple[str, str]:
+    """原地重命名剧集目录（兼容本地文件系统与 CloudDrive2，强读父目录双端后验，返回 (新路径, 新stable_id)）。"""
+    norm_old = normalize_dir_path(old_dir_path)
+    clean_new_name = str(new_dir_name or "").strip().strip("/\\")
+    if not norm_old or norm_old == "/" or not clean_new_name:
+        raise ValueError(f"无效的目录重命名参数: {old_dir_path} -> {new_dir_name}")
+    parent_dir = normalize_dir_path(_path_dirname(norm_old))
+    final_new = normalize_dir_path(f"{parent_dir}/{clean_new_name}")
+    if final_new == norm_old:
+        return final_new, ""
+
+    if os.path.isdir(norm_old) or (os.path.isdir(final_new) and not os.path.exists(norm_old) and cd2 is None):
+        if os.path.isdir(final_new) and not os.path.exists(norm_old):
+            stat = os.stat(final_new)
+            return final_new, f"{stat.st_dev}:{stat.st_ino}"
+        if os.path.exists(final_new) and os.path.normcase(norm_old) != os.path.normcase(final_new):
+            raise FileExistsError(f"目标目录已存在，禁止覆盖: {final_new}")
+        os.rename(norm_old, final_new)
+        if not os.path.isdir(final_new):
+            raise RuntimeError(f"本地目录重命名后未核验到目标目录: {final_new}")
+        stat = os.stat(final_new)
+        return final_new, f"{stat.st_dev}:{stat.st_ino}"
+
+    if cd2 is not None:
+        parent_items = await list_files_robust(cd2, parent_dir, force_refresh=True)
+        old_hit = next(
+            (it for it in parent_items if it.get("isDirectory") and normalize_dir_path(it.get("path") or f"{parent_dir}/{it.get('name')}") == norm_old),
+            None,
+        )
+        new_hit = next(
+            (it for it in parent_items if it.get("isDirectory") and normalize_dir_path(it.get("path") or f"{parent_dir}/{it.get('name')}") == final_new),
+            None,
+        )
+        if old_hit is None and new_hit is not None:
+            return final_new, str(new_hit.get("id") or new_hit.get("fileId") or "")
+        if old_hit is None:
+            raise FileNotFoundError(f"待改名的原目录已不存在，请重新生成预览: {norm_old}")
+        if new_hit is not None and norm_old.casefold() != final_new.casefold():
+            raise FileExistsError(f"归档库已同时存在目标同名目录，禁止覆盖: {final_new}")
+
+        rn_res = await cd2.rename_file(norm_old, clean_new_name)
+        if isinstance(rn_res, dict) and rn_res.get("success") is False:
+            raise RuntimeError(f"CD2 目录重命名失败: {rn_res.get('errorMessage') or '未知错误'}")
+
+        delays = (0.3, 0.7, 1.2)
+        for attempt in range(len(delays) + 1):
+            after_items = await list_files_robust(cd2, parent_dir, force_refresh=True)
+            after_new = next(
+                (it for it in after_items if it.get("isDirectory") and normalize_dir_path(it.get("path") or f"{parent_dir}/{it.get('name')}") == final_new),
+                None,
+            )
+            after_old = next(
+                (it for it in after_items if it.get("isDirectory") and normalize_dir_path(it.get("path") or f"{parent_dir}/{it.get('name')}") == norm_old),
+                None,
+            )
+            if after_new is not None and after_old is None:
+                return final_new, str(after_new.get("id") or after_new.get("fileId") or old_hit.get("id") or "")
+            if attempt < len(delays):
+                await asyncio.sleep(delays[attempt])
+        raise RuntimeError(f"云盘目录重命名后未通过父目录强读后验: {norm_old} -> {final_new}")
+
+    raise RuntimeError(f"无法重命名目录，缺少有效存储驱动: {norm_old}")
+
+
 async def build_directory_merge_plan(
     db: AsyncSession,
     task_id: str,
@@ -535,6 +603,27 @@ async def build_directory_merge_plan(
             "original_name": grp_ev_in.get("canonical_tmdb_original_name") or "",
             "first_air_date": f"{tmdb_year_ev}-01-01" if tmdb_year_ev.isdigit() else "",
         }
+    elif str(group.tmdb_id or "").strip().isdigit() and callable(getattr(db, "scalars", None)):
+        import inspect as _inspect
+        from app.models.metadata_cache import MetadataCache
+        tid_lookup = str(group.tmdb_id).strip()
+        mc_q = db.scalars(select(MetadataCache).where(MetadataCache.cache_key == f"tmdb_tv:{tid_lookup}"))
+        if _inspect.isawaitable(mc_q):
+            mc_obj = (await mc_q).first()
+            if mc_obj and getattr(mc_obj, "payload_json", None):
+                try:
+                    mc_payload = json.loads(mc_obj.payload_json or "{}")
+                except Exception:
+                    mc_payload = {}
+                if isinstance(mc_payload, dict) and mc_payload.get("name"):
+                    tmdb_meta_from_ev = {
+                        "name": str(mc_payload.get("name") or "").strip(),
+                        "original_name": str(mc_payload.get("original_name") or "").strip(),
+                        "first_air_date": str(mc_payload.get("first_air_date") or "").strip(),
+                    }
+                    grp_ev_in["canonical_tmdb_title"] = tmdb_meta_from_ev["name"]
+                    grp_ev_in["canonical_tmdb_original_name"] = tmdb_meta_from_ev["original_name"]
+                    grp_ev_in["canonical_tmdb_year"] = tmdb_meta_from_ev["first_air_date"][:4]
 
     target_options = build_directory_group_target_options(
         entries,
@@ -645,10 +734,57 @@ async def build_directory_merge_plan(
         can_execute = False
         block_reasons.append("未能确定源端目标主目录")
 
-    archive_paths = {normalize_dir_path(e.get("norm_path")) for e in entries if e.get("side") == "archive"}
-    align_only = bool(not merge_from_show_paths and len(all_src_paths) == 1
-                      and not source_target_will_create and archive_target_show and len(archive_paths) <= 1)
-    if not merge_from_show_paths and not align_only:
+    arc_entries = [e for e in entries if isinstance(e, dict) and e.get("side") == "archive" and e.get("norm_path")]
+    archive_paths = {normalize_dir_path(e.get("norm_path")) for e in arc_entries if e.get("norm_path")}
+    norm_arc_target = normalize_dir_path(archive_target_show) if archive_target_show else ""
+    archive_dir_rename: dict[str, Any] | None = None
+
+    if len(arc_entries) == 1 and norm_arc_target:
+        only_arc_ent = arc_entries[0]
+        only_arc_path = normalize_dir_path(only_arc_ent.get("norm_path") or "")
+        if only_arc_path and only_arc_path != norm_arc_target:
+            if normalize_dir_path(_path_dirname(only_arc_path)) == normalize_dir_path(_path_dirname(norm_arc_target)):
+                arc_parent_dir = normalize_dir_path(_path_dirname(only_arc_path))
+                arc_parent_listing: list[dict[str, Any]] | None = None
+                if cd2_client is not None or os.path.isdir(arc_parent_dir):
+                    try:
+                        arc_parent_listing = await list_files_robust(cd2_client, arc_parent_dir, force_refresh=True)
+                    except Exception as arc_err:
+                        can_execute = False
+                        block_reasons.append(f"读取归档库父目录失败，暂无法核实异名目录改名条件: {arc_err}")
+                if arc_parent_listing is not None:
+                    old_live = next(
+                        (it for it in arc_parent_listing if it.get("isDirectory") and normalize_dir_path(it.get("path") or f"{arc_parent_dir}/{it.get('name')}") == only_arc_path),
+                        None,
+                    )
+                    new_live = next(
+                        (it for it in arc_parent_listing if it.get("isDirectory") and normalize_dir_path(it.get("path") or f"{arc_parent_dir}/{it.get('name')}") == norm_arc_target),
+                        None,
+                    )
+                    if new_live is not None and old_live is not None and only_arc_path.casefold() != norm_arc_target.casefold():
+                        can_execute = False
+                        block_reasons.append(
+                            f"归档库已同时存在「{_path_basename(only_arc_path)}」与「{_path_basename(norm_arc_target)}」两个目录，请先核查归档库重复目录"
+                        )
+                    elif old_live is not None:
+                        archive_dir_rename = {
+                            "old_path": only_arc_path,
+                            "old_name": _path_basename(only_arc_path),
+                            "new_path": norm_arc_target,
+                            "new_name": _path_basename(norm_arc_target),
+                            "old_id": str(old_live.get("id") or old_live.get("fileId") or only_arc_ent.get("stable_id") or ""),
+                            "seasons": sorted({int(s) for s in (only_arc_ent.get("seasons") or []) if str(s).isdigit()}),
+                        }
+
+    align_only = bool(
+        not merge_from_show_paths
+        and len(all_src_paths) == 1
+        and not source_target_will_create
+        and archive_target_show
+        and len(archive_paths) <= 1
+        and archive_dir_rename is None
+    )
+    if not merge_from_show_paths and not align_only and archive_dir_rename is None:
         can_execute = False
         block_reasons.append("源端无需归并，但归档目标尚不能唯一确定")
 
@@ -1217,6 +1353,7 @@ async def build_directory_merge_plan(
         or directories_to_clean
         or junk_files_to_clean
         or redundant_scrape_to_clean
+        or archive_dir_rename
         or align_only
     )
     if can_execute and not has_any_action:
@@ -1305,6 +1442,7 @@ async def build_directory_merge_plan(
         "is_empty_shell_cleanup": is_empty_shell_cleanup,
         "directories_to_clean": directories_to_clean,
         "remaining_seasons": remaining_seasons,
+        "archive_dir_rename": archive_dir_rename,
         "can_execute": can_execute,
         "align_only": align_only,
         "inventory_snapshots": inventory_snapshots,
@@ -1318,6 +1456,9 @@ async def build_directory_merge_plan(
             grp_ev = json.loads(group.evidence_json or "{}")
         except Exception:
             grp_ev = {}
+        for _mk in ("canonical_tmdb_title", "canonical_tmdb_original_name", "canonical_tmdb_year"):
+            if grp_ev_in.get(_mk) and not grp_ev.get(_mk):
+                grp_ev[_mk] = grp_ev_in[_mk]
         grp_ev["latest_merge_plan"] = plan
         group.evidence_json = json.dumps(grp_ev, ensure_ascii=False)
         await db.flush()
@@ -1390,6 +1531,7 @@ async def execute_directory_merge(
     assets_to_preserve = plan.get("assets_to_preserve") or []
     redundant_scrape_to_clean = plan.get("redundant_scrape_to_clean") or []
     junk_files_to_clean = plan.get("junk_files_to_clean") or []
+    archive_dir_rename = plan.get("archive_dir_rename") if isinstance(plan.get("archive_dir_rename"), dict) else None
     directories_to_clean = sorted(
         list(dict.fromkeys(plan.get("directories_to_clean") or [])),
         key=lambda p: (-len(normalize_dir_path(p).split("/")), p),
@@ -1613,11 +1755,27 @@ async def execute_directory_merge(
         detail = _format_leftovers(uncleaned_planned)
         raise RuntimeError(f"文件迁入后旧剧根尚未核验为空（{detail}），保留原记录并等待收尾")
 
-    if not files_to_move and not collision_dedup_items and not assets_to_preserve and not plan.get("align_only"):
+    if not files_to_move and not collision_dedup_items and not assets_to_preserve and not plan.get("align_only") and not archive_dir_rename:
         uncleaned_roots = {p for p in merge_from_norm if p not in cleaned_norms_now}
         if uncleaned_roots:
             detail = _format_leftovers(uncleaned_roots)
             raise RuntimeError(f"旧目录仍有内容（{detail}），未完成空目录收尾，保留目录组待处理状态")
+
+    # 4B. 同步将归档库唯一旧异名目录原地重命名为确认的目标目录（保留库内既有季度，防止后续归档拆出双目录）
+    renamed_archive_info: dict[str, str] | None = None
+    if archive_dir_rename:
+        old_arc_path = normalize_dir_path(archive_dir_rename.get("old_path") or "")
+        new_arc_name = str(archive_dir_rename.get("new_name") or _path_basename(archive_target_show)).strip()
+        if old_arc_path and new_arc_name:
+            final_arc_path, new_arc_sid = await rename_dir_robust(cd2, old_arc_path, new_arc_name)
+            renamed_archive_info = {
+                "old_path": old_arc_path,
+                "old_name": _path_basename(old_arc_path),
+                "new_path": final_arc_path,
+                "new_name": new_arc_name,
+                "new_stable_id": new_arc_sid,
+            }
+            archive_target_show = final_arc_path
 
     # 5. 局部云盘强制刷新 (M01, M14, 刷新失败单列不掩盖媒体合并成功)
     refresh_candidates = {
@@ -1625,6 +1783,9 @@ async def execute_directory_merge(
         source_target_show,
         posixpath.dirname(source_target_show),
     }
+    if renamed_archive_info:
+        refresh_candidates.add(posixpath.dirname(renamed_archive_info["new_path"]))
+        refresh_candidates.add(renamed_archive_info["new_path"])
     for p in plan.get("merge_from_show_paths", []):
         refresh_candidates.add(posixpath.dirname(p))
     for sn in affected_seasons:
@@ -1754,6 +1915,17 @@ async def execute_directory_merge(
     old_entries = json.loads(group.paths_json or "[]")
     cleaned_norms = {normalize_dir_path(p) for p in cleaned_dirs}
     entries = [e for e in old_entries if normalize_dir_path(e.get("norm_path") or "") not in cleaned_norms]
+    if renamed_archive_info:
+        old_ap = renamed_archive_info["old_path"]
+        new_ap = renamed_archive_info["new_path"]
+        new_aname = renamed_archive_info["new_name"]
+        new_asid = renamed_archive_info["new_stable_id"]
+        for ent in entries:
+            if isinstance(ent, dict) and ent.get("side") == "archive" and normalize_dir_path(ent.get("norm_path") or "") == old_ap:
+                ent["norm_path"] = new_ap
+                ent["raw_name"] = new_aname
+                if new_asid:
+                    ent["stable_id"] = new_asid
     if not any(e.get("side") == "source" and normalize_dir_path(e.get("norm_path") or "") == norm_source_target for e in entries):
         target_entry = next((f for f in refreshed_entries.get(normalize_dir_path(posixpath.dirname(source_target_show)), []) if normalize_dir_path(f.get("path", "")) == norm_source_target), {})
         entries.append({"side": "source", "norm_path": norm_source_target, "raw_name": target_show_basename,
@@ -1762,11 +1934,31 @@ async def execute_directory_merge(
     group.paths_json = json.dumps(entries, ensure_ascii=False)
     group.paths_signature = compute_group_paths_signature(entries)
     for rec in all_group_recs:
+        if renamed_archive_info:
+            old_ap = renamed_archive_info["old_path"]
+            new_ap = renamed_archive_info["new_path"]
+            if rec.archive_target_path:
+                norm_at = normalize_dir_path(rec.archive_target_path)
+                if norm_at == old_ap:
+                    rec.archive_target_path = new_ap
+                elif norm_at.startswith(old_ap + "/"):
+                    rec.archive_target_path = new_ap + norm_at[len(old_ap):]
         ev = json.loads(rec.evidence_json or "{}")
+        if renamed_archive_info and isinstance(ev.get("dual_archive_info"), dict):
+            dp = normalize_dir_path(ev["dual_archive_info"].get("primary_path") or "")
+            old_ap = renamed_archive_info["old_path"]
+            new_ap = renamed_archive_info["new_path"]
+            if dp == old_ap:
+                ev["dual_archive_info"]["primary_path"] = new_ap
+            elif dp.startswith(old_ap + "/"):
+                ev["dual_archive_info"]["primary_path"] = new_ap + dp[len(old_ap):]
         dg = ev.get("directory_group") or {}
         if dg.get("id") == group.id:
             ev["directory_group"] = {**dg, "status": "confirmed", "requires_confirm": False,
-                                     "invalidated_reason": "", "confirmed_target_path": archive_target_show}
+                                     "invalidated_reason": "", "confirmed_target_path": archive_target_show,
+                                     "entries": entries}
+            rec.evidence_json = json.dumps(ev, ensure_ascii=False)
+        elif renamed_archive_info:
             rec.evidence_json = json.dumps(ev, ensure_ascii=False)
 
     grp_ev["last_merge_receipt"] = {
@@ -1778,6 +1970,7 @@ async def execute_directory_merge(
         "dedup_cleaned_files": dedup_cleaned_files,
         "preserved_assets": preserved_assets,
         "cleaned_dirs": cleaned_dirs,
+        "renamed_archive_dir": renamed_archive_info,
         "refresh_failed": refresh_failed,
     }
     group.evidence_json = json.dumps(grp_ev, ensure_ascii=False)
@@ -1787,10 +1980,19 @@ async def execute_directory_merge(
     await db.refresh(group)
 
     target_show_name = posixpath.basename(source_target_show).split(" [tmdbid=")[0]
-    if plan.get("is_empty_shell_cleanup"):
+    if renamed_archive_info and not moved_files and not cleaned_dirs:
+        success_msg = (
+            f"已将归档库目录由「{renamed_archive_info['old_name']}」重命名对齐为"
+            f"「{renamed_archive_info['new_name']}」（库内既有季度完整保留），双端目录已刷新"
+        )
+    elif plan.get("is_empty_shell_cleanup"):
         success_msg = f"已安全回收 {len(cleaned_dirs)} 个旧空壳目录，主目录「{target_show_name}」记录已对齐并刷新"
+        if renamed_archive_info:
+            success_msg += f"；并已将归档库异名目录重命名对齐为「{renamed_archive_info['new_name']}」"
     else:
         success_msg = f"已合并到{target_show_name}目录，已统一 {len(renamed_files)} 个文件名，已清理 {len(cleaned_dirs)} 个实际空目录，目录已刷新"
+        if renamed_archive_info:
+            success_msg += f"；并已将归档库异名目录重命名对齐为「{renamed_archive_info['new_name']}」"
     if refresh_failed:
         success_msg += f"（{len(refresh_failed)} 个目录刷新待重试）"
 

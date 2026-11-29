@@ -4314,10 +4314,10 @@
                 return `S${String(s).padStart(2, '0')}${eps.length ? `: ${eps.length}集` : ''}`;
               }).join('、');
               arcCtxDesc = `归档库该目录已存 ${escapeHtml(otherDesc)}，当前源端 ${escapeHtml(srcSeasonLabelStr || '本季')} 尚未归档`;
-              guideLine = `点击右侧「确认归档目标」，决定后续 ${escapeHtml(srcSeasonLabelStr || '本季')} 归档时统一并入归档库现有目录（推荐，保持全季同目录），或按源端剧名另建新目录。`;
+              guideLine = `点击右侧「确认归档目标」并执行合并，即可按 TMDB 标准剧名将归档库现有旧目录原地重命名对齐（保留库内已有季度，避免同剧拆分为两个目录）。`;
             } else {
               arcCtxDesc = `归档库已存在同 TMDB ID 异名目录，${escapeHtml(srcSeasonLabelStr || '本季')} 尚未归档`;
-              guideLine = '点击右侧「确认归档目标」，统一指定后续归档使用的目标目录。';
+              guideLine = '点击右侧「确认归档目标」并执行合并，自动统一源端与归档库目录名称。';
             }
             problemLine = `源端剧名「<span class="font-semibold text-slate-900 dark:text-white">${hlSrc}</span>」与归档库已有剧名「<span class="font-semibold text-slate-900 dark:text-white">${hlArc}</span>」不一致（${arcCtxDesc}）。`;
           } else if (effKind === 'multi_archive_dirs' && arcEntries.length >= 2) {
@@ -7243,13 +7243,24 @@
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
             <div class="p-2 rounded-lg bg-white dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-0.5">
-              <div class="text-[10px] font-semibold text-slate-500 dark:text-slate-400">本次实际合并到 (源端主目录)</div>
+              <div class="text-[10px] font-semibold text-slate-500 dark:text-slate-400">本次源端主目录</div>
               <div class="font-mono text-[11px] text-slate-900 dark:text-slate-100 break-all font-semibold">${escapeHtml(plan.source_target_show_path || '')}</div>
             </div>
-            <div class="p-2 rounded-lg bg-white dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-0.5">
-              <div class="text-[10px] font-semibold text-slate-500 dark:text-slate-400">未来归档指向 (完结库，本次只保存指向)</div>
-              <div class="font-mono text-[11px] text-slate-900 dark:text-slate-100 break-all">${escapeHtml(plan.archive_target_show_path || '')}</div>
-            </div>
+            ${plan.archive_dir_rename ? `
+              <div class="p-2 rounded-lg bg-purple-50/80 dark:bg-purple-950/35 border border-purple-200 dark:border-purple-800 space-y-1">
+                <div class="text-[10px] font-bold text-purple-800 dark:text-purple-300 flex items-center gap-1">
+                  <i class="fa-solid fa-wand-magic-sparkles"></i>
+                  <span>归档库异名目录同步原地改名（保留库内已有季）</span>
+                </div>
+                <div class="font-mono text-[11px] text-slate-500 dark:text-slate-400 line-through break-all">${escapeHtml(plan.archive_dir_rename.old_name || plan.archive_dir_rename.old_path || '')}</div>
+                <div class="font-mono text-[11px] text-purple-900 dark:text-purple-100 font-semibold break-all">→ ${escapeHtml(plan.archive_dir_rename.new_name || plan.archive_dir_rename.new_path || '')}</div>
+              </div>
+            ` : `
+              <div class="p-2 rounded-lg bg-white dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-0.5">
+                <div class="text-[10px] font-semibold text-slate-500 dark:text-slate-400">未来归档指向 (完结库，本次只保存指向)</div>
+                <div class="font-mono text-[11px] text-slate-900 dark:text-slate-100 break-all">${escapeHtml(plan.archive_target_show_path || '')}</div>
+              </div>
+            `}
           </div>
 
           ${prefixSelectorHtml}
@@ -9010,9 +9021,12 @@
             }
 
             const linesHtml = (it.summary_lines || []).map((ln, idx) => {
-              const cls = idx === 0
-                ? (isForce ? 'text-amber-700 dark:text-amber-400 font-bold' : 'text-emerald-700 dark:text-emerald-400 font-bold')
-                : (String(ln).startsWith('⚡') ? 'text-amber-700 dark:text-amber-300 font-semibold' : '');
+              const sLn = String(ln || '');
+              const cls = sLn.startsWith('↻')
+                ? 'text-purple-700 dark:text-purple-300 font-bold'
+                : (idx === 0 || sLn.startsWith('✓')
+                    ? (isForce ? 'text-amber-700 dark:text-amber-400 font-bold' : 'text-emerald-700 dark:text-emerald-400 font-bold')
+                    : (sLn.startsWith('⚡') ? 'text-amber-700 dark:text-amber-300 font-semibold' : ''));
               return `<div class="${cls}">${escapeHtml(ln)}</div>`;
             }).join('');
             const allFiles = [...(it.regular_files_to_move || []), ...(it.special_files_to_move || [])];
