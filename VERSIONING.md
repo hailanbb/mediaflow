@@ -1,5 +1,16 @@
 # MediaFlow 版本管理
 
+## v2.5.93（2026-11-29，已同步 GitHub）
+
+- **「缺集待补 · 核对入库」网络断连提示语义化、轮询瞬态自动重连与重启状态自愈**：
+  - **统一前端网络断连诊断提示与轮询容错（`frontend/index.html`）**：
+    - 针对本地服务离线或瞬态重连时浏览器抛出原生英文 `TypeError: Failed to fetch` 导致误以为业务报错的问题，在通用 `api()` 封装中精准识别底层连接异常（排除 `AbortError` 主动取消），统一转换为明确中文指引（`无法连接本地 MediaFlow 服务（请确认 127.0.0.1:8080 服务正在运行，或稍后重试）`）并透出 HTTP 状态码；
+    - 升级 `reconcileCurrentTaskGapFill` 为 `pollReconcileGapFillStatus` 容错轮询器：对 `reconcile-gap-fill-status` 轮询期间出现的瞬态断连或 `502/503/504` 自动执行最多 6 次（`800ms` 退避）无感重连并实时提示连接恢复进度，避免单次 `500ms` 连接抖动直接中断核对；若遇 `404` 则明确提示服务已重启需重新触发。
+  - **核对入库后台作业快照落盘与热重载目录隔离（`app/api/tasks.py`、`启动本地服务.bat`、`start.ps1`）**：
+    - 为 `_RECONCILE_JOBS` 增加 `{MF_DATA_DIR}/reconcile_jobs/{job_id}.json` 原子持久化：核对完成后即便进程重载仍可无损读取结果；若服务在 `running` 期间重启，状态查询自动收敛为确定性失败提示而非丢失上下文；
+    - 为本地开发启动脚本补齐 `--reload-dir app`，避免运行测试或修改文档触发 `uvicorn` 误重载断连。
+  - **新增专项回归测试与方案升级**：新增 `tests/test_v2593_reconcile_resilience.py` 并注册至 `tests/run_all_tests.py`；同步核对完善并升级《MediaFlow缺集待补模块需求与交互方案》至 `v2.5.93`（重命名为 `MediaFlow缺集待补模块需求与交互方案-v2.5.93.md`）。
+
 ## v2.5.92（2026-11-29，已同步 GitHub）
 
 - **「异常剧集 · 手动复核」快捷功能按钮立体化重构与单季「删除源端」闭环**：

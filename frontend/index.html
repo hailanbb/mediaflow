@@ -2344,12 +2344,23 @@
         });
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-          throw new Error(err.detail || err.message || `HTTP ${resp.status}`);
+          const httpErr = new Error(err.detail || err.message || `HTTP ${resp.status}`);
+          httpErr.status = resp.status;
+          throw httpErr;
         }
         return resp.json();
       } catch (e) {
         if (opts.signal && opts.signal.aborted && (opts.signal.reason === 'modal_closed' || opts.signal.reason === 'superseded')) {
           throw e;
+        }
+        const rawMsg = String((e && e.message) || '');
+        const isAbort = Boolean((e && e.name === 'AbortError') || (opts.signal && opts.signal.aborted));
+        if (!isAbort && (e instanceof TypeError || /failed to fetch|networkerror|load failed|fetch failed/i.test(rawMsg))) {
+          const netErr = new Error('无法连接本地 MediaFlow 服务（请确认 127.0.0.1:8080 服务正在运行，或稍后重试）');
+          netErr.isNetworkError = true;
+          netErr.rawMessage = rawMsg;
+          console.error(`API ${path} [Network]:`, e);
+          throw netErr;
         }
         console.error(`API ${path}:`, e);
         throw e;
@@ -7546,6 +7557,33 @@
       }
     }
 
+    async function pollReconcileGapFillStatus(targetId, jobId, onProgress, sleepFn = (ms) => new Promise(r => setTimeout(r, ms))) {
+      let transientErrors = 0;
+      const maxTransientRetries = 6;
+      while (true) {
+        await sleepFn(transientErrors > 0 ? 800 : 500);
+        try {
+          const snap = await api(`/api/tasks/${targetId}/reconcile-gap-fill-status/${encodeURIComponent(jobId)}`);
+          transientErrors = 0;
+          if (!snap || snap.status !== 'running') return snap;
+          if (onProgress) onProgress(snap.stage, snap.percent, snap.current || 0, snap.total || 0);
+        } catch (pollErr) {
+          const isTransient = Boolean(pollErr && (pollErr.isNetworkError || [502, 503, 504].includes(pollErr.status)));
+          if (isTransient && transientErrors < maxTransientRetries) {
+            transientErrors += 1;
+            if (onProgress) {
+              onProgress(`服务连接短暂波动，正在自动重连进度 (${transientErrors}/${maxTransientRetries})...`, null, 0, 0);
+            }
+            continue;
+          }
+          if (pollErr && pollErr.status === 404) {
+            throw new Error('后台服务在核对期间发生重启，请重新点击「核对入库」');
+          }
+          throw pollErr;
+        }
+      }
+    }
+
     let _reconcileBusy = false;
     async function reconcileCurrentTaskGapFill() {
       if (!currentTaskId) { alert('请先选择一个初检任务'); return; }
@@ -7557,12 +7595,14 @@
       const stageEl = document.getElementById('gapFillReconcileStage');
       const countEl = document.getElementById('gapFillReconcileCount');
       const barEl = document.getElementById('gapFillReconcileBar');
+      let lastPct = 5;
       const setProgress = (stage, percent, current, total) => {
         if (box) box.classList.remove('hidden');
         if (stageEl) stageEl.textContent = stage || '正在核对入库...';
-        const pct = Math.max(0, Math.min(100, Number(percent) || 0));
+        const pct = percent == null ? lastPct : Math.max(0, Math.min(100, Number(percent) || 0));
+        lastPct = pct;
         if (barEl) barEl.style.width = `${pct}%`;
-        if (countEl) countEl.textContent = total > 0 ? `${current}/${total} (${pct}%)` : `${pct}%`;
+        if (countEl && percent != null) countEl.textContent = total > 0 ? `${current}/${total} (${pct}%)` : `${pct}%`;
       };
       if (btn) {
         btn.disabled = true;
@@ -7574,10 +7614,9 @@
           method: 'POST',
           body: JSON.stringify({})
         });
-        while (snap && snap.status === 'running') {
+        if (snap && snap.status === 'running') {
           setProgress(snap.stage, snap.percent, snap.current || 0, snap.total || 0);
-          await new Promise(r => setTimeout(r, 500));
-          snap = await api(`/api/tasks/${targetId}/reconcile-gap-fill-status/${encodeURIComponent(snap.job_id)}`);
+          snap = await pollReconcileGapFillStatus(targetId, snap.job_id, setProgress);
         }
         if (snap && snap.status === 'failed') {
           throw new Error(snap.error || snap.message || '核对入库失败');

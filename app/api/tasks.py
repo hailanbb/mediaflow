@@ -1561,6 +1561,46 @@ _RECONCILE_JOBS: dict[str, dict[str, Any]] = {}
 _RECONCILE_TASK_JOBS: dict[str, str] = {}
 
 
+def _reconcile_job_path(job_id: str):
+    from pathlib import Path
+    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(job_id or "")) or "unknown"
+    return Path(get_settings().data_dir) / "reconcile_jobs" / f"{safe_id}.json"
+
+
+def _persist_reconcile_job(job_state: dict[str, Any]) -> None:
+    try:
+        target = _reconcile_job_path(str(job_state.get("job_id") or ""))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(job_state, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(target)
+    except Exception:
+        pass
+
+
+def _load_persisted_reconcile_job(job_id: str) -> dict[str, Any] | None:
+    try:
+        target = _reconcile_job_path(job_id)
+        if not target.exists():
+            return None
+        loaded = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict):
+            return None
+        if loaded.get("status") == "running":
+            restart_msg = "后台服务在核对期间发生重启，请重新点击「核对入库」"
+            loaded.update({
+                "status": "failed",
+                "stage": restart_msg,
+                "error": restart_msg,
+                "message": restart_msg,
+            })
+            _persist_reconcile_job(loaded)
+        _RECONCILE_JOBS[job_id] = loaded
+        return loaded
+    except Exception:
+        return None
+
+
 @router.post("/{task_id}/reconcile-gap-fill-start")
 async def start_reconcile_gap_fill(
     task_id: str,
@@ -1602,6 +1642,7 @@ async def start_reconcile_gap_fill(
     }
     _RECONCILE_JOBS[job_id] = job_state
     _RECONCILE_TASK_JOBS[task_id] = job_id
+    _persist_reconcile_job(job_state)
 
     def _on_progress(prog: dict[str, Any]) -> None:
         job_state.update({
@@ -1640,6 +1681,7 @@ async def start_reconcile_gap_fill(
                     "summary": task_summary,
                     "message": msg,
                 })
+                _persist_reconcile_job(job_state)
         except Exception as exc:
             job_state.update({
                 "status": "failed",
@@ -1647,6 +1689,7 @@ async def start_reconcile_gap_fill(
                 "error": str(exc),
                 "message": f"核对入库失败: {exc}",
             })
+            _persist_reconcile_job(job_state)
 
     asyncio.create_task(_runner())
     return {"ok": True, **job_state}
@@ -1655,7 +1698,7 @@ async def start_reconcile_gap_fill(
 @router.get("/{task_id}/reconcile-gap-fill-status/{job_id}")
 async def get_reconcile_gap_fill_status(task_id: str, job_id: str) -> dict[str, Any]:
     """查询“核对入库”后台任务实时进度。"""
-    job = _RECONCILE_JOBS.get(job_id)
+    job = _RECONCILE_JOBS.get(job_id) or _load_persisted_reconcile_job(job_id)
     if not job or job.get("task_id") != task_id:
         raise HTTPException(status_code=404, detail="核对任务不存在或已过期")
     return {"ok": True, **job}

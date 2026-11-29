@@ -12,5 +12,5 @@ set PY_EXE=python
 if exist "%~dp0.venv\Scripts\python.exe" set PY_EXE="%~dp0.venv\Scripts\python.exe"
 if exist "%LOCALAPPDATA%\hermes\hermes-agent\venv\Scripts\python.exe" set PY_EXE="%LOCALAPPDATA%\hermes\hermes-agent\venv\Scripts\python.exe"
 
-%PY_EXE% -m uvicorn app.main:app --host 0.0.0.0 --port 8080 --reload
+%PY_EXE% -m uvicorn app.main:app --host 0.0.0.0 --port 8080 --reload --reload-dir app
 pause
