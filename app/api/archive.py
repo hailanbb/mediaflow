@@ -140,6 +140,7 @@ async def _inspect_and_cleanup_source_show_dir(
     *,
     before_move=None,
     previous_receipt: dict | None = None,
+    defer_parent_refresh: bool = False,
 ) -> dict:
     """检查并尝试回收源剧根目录，区分已知公共资产与未知附件，返回结构化收尾结论。"""
     if not show_path or len(show_path.strip("/").split("/")) < 2:
@@ -164,10 +165,21 @@ async def _inspect_and_cleanup_source_show_dir(
             "migrated_assets": [],
         }
 
+    parent = posixpath.dirname(norm_show)
     try:
-        parent = posixpath.dirname(norm_show)
-        siblings = checked_listing(await cd2.list_files(parent, force_refresh=True), parent)
-        if not any(f["path"] == norm_show for f in siblings):
+        try:
+            source_items = checked_listing(await cd2.list_files(show_path, force_refresh=True), show_path)
+        except Exception as show_read_err:
+            is_not_found = (
+                isinstance(show_read_err, FileNotFoundError)
+                or getattr(show_read_err, "status", None) == 5
+                or "not found" in str(show_read_err).lower()
+            )
+            if not is_not_found:
+                raise
+            siblings = checked_listing(await cd2.list_files(parent, force_refresh=True), parent)
+            if any(f["path"] == norm_show for f in siblings):
+                raise show_read_err
             if previous_receipt and not previous_receipt.get("cleaned_in_place"):
                 expected_shelf = str(target_parent or "") + "/合并保留/"
                 receipt_target = previous_receipt.get("target_path", "")
@@ -178,7 +190,6 @@ async def _inspect_and_cleanup_source_show_dir(
                 await verify_preserved_folder(cd2, previous_receipt)
             return dict(cleaned=True, status="cleaned", reason="已核实源剧集外层目录不存在",
                         retained_items=[], migrated_assets=[])
-        source_items = checked_listing(await cd2.list_files(show_path, force_refresh=True), show_path)
     except Exception as e:
         log.warning("检查源剧集目录失败: %s - %s", show_path, e)
         return {
@@ -238,10 +249,16 @@ async def _inspect_and_cleanup_source_show_dir(
                 raise ValueError("剧根保全路径不在隔离的受控源库与归档库内")
             receipt = await sync_missing_root_assets_and_clean_shell(
                 cd2, show_path, target_parent,
-                extensions=KNOWN_PUBLIC_ASSET_EXTS | {".txt"}, before_move=before_move)
-            return dict(cleaned=True, status="cleaned", reason="缺失公共刮削已补齐至归档剧根，源剧集外层及冗余目录已移除",
-                        retained_items=[], migrated_assets=list(receipt.get("migrated_assets") or []),
-                        preserved_root=receipt)
+                extensions=KNOWN_PUBLIC_ASSET_EXTS | {".txt"}, before_move=before_move,
+                defer_parent_refresh=defer_parent_refresh)
+            out_dict: dict[str, Any] = dict(
+                cleaned=True, status="cleaned", reason="缺失公共刮削已补齐至归档剧根，源剧集外层及冗余目录已移除",
+                retained_items=[], migrated_assets=list(receipt.get("migrated_assets") or []),
+                preserved_root=receipt,
+            )
+            if receipt.get("deferred_parent_verify"):
+                out_dict["deferred_parent_verify"] = receipt["deferred_parent_verify"]
+            return out_dict
         except Exception as e:
             return dict(cleaned=False, status="cleanup_failed", reason=f"剧根附件保全未完成：{e}",
                         retained_items=[f["name"] for f in source_items], migrated_assets=[])
@@ -272,17 +289,24 @@ async def _inspect_and_cleanup_source_show_dir(
         result = await cd2.delete_file(show_path)
         if not isinstance(result, dict) or result.get("success") is not True:
             raise ValueError("剧根删除回执未确认成功")
-        siblings = checked_listing(await cd2.list_files(parent, force_refresh=True), parent)
-        if any(f["path"] == norm_show for f in siblings):
-            raise ValueError("剧根删除后仍可见")
-        log.info("源端全剧已无其余季度与任何子目录/文件，已彻底安全清理源端空壳目录: %s", show_path)
-        return {
+        out_empty: dict[str, Any] = {
             "cleaned": True,
             "status": "cleaned",
             "reason": "源端全剧已无其余季度，已同步公共资产并清理空壳剧根",
             "retained_items": [],
             "migrated_assets": migrated_assets,
         }
+        if defer_parent_refresh:
+            out_empty["deferred_parent_verify"] = {
+                "parent": parent,
+                "deleted_path": norm_show,
+            }
+        else:
+            siblings = checked_listing(await cd2.list_files(parent, force_refresh=True), parent)
+            if any(f["path"] == norm_show for f in siblings):
+                raise ValueError("剧根删除后仍可见")
+        log.info("源端全剧已无其余季度与任何子目录/文件，已彻底安全清理源端空壳目录: %s", show_path)
+        return out_empty
     except Exception as del_err:
         log.warning("清理源剧集空壳目录失败: %s - %s", show_path, del_err)
         return {
@@ -3620,12 +3644,103 @@ async def clean_source_redundant(
     return await _clean_source_redundant_impl(body, db)
 
 
+async def _verify_deferred_deleted_dirs_batch(
+    cd2: CloudDrive2Client,
+    db: AsyncSession,
+    pending_verifications: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """对批量清源期间延迟刷新的公共父目录执行去重统一强刷，并逐一后验已删剧根消失（含短退避重试与假删除回退）。"""
+    if not pending_verifications:
+        return []
+
+    by_parent: dict[str, list[dict[str, Any]]] = {}
+    for item in pending_verifications:
+        p_dir = str(item.get("parent") or "").strip()
+        if p_dir:
+            by_parent.setdefault(p_dir, []).append(item)
+
+    failures: list[dict[str, Any]] = []
+    for parent_dir, items in by_parent.items():
+        expected_gone = {str(it["deleted_path"]) for it in items if it.get("deleted_path")}
+        still_visible: set[str] = set()
+        read_err_msg = ""
+        for attempt, delay in enumerate((0.0, 0.5, 1.0)):
+            if delay > 0:
+                await asyncio.sleep(delay)
+            try:
+                siblings = checked_listing(await cd2.list_files(parent_dir, force_refresh=True), parent_dir)
+                read_err_msg = ""
+            except Exception as exc:
+                read_err_msg = str(exc)
+                still_visible = set(expected_gone)
+                break
+            vis = {str(f.get("path") or "") for f in siblings} & expected_gone
+            still_visible = vis
+            if not still_visible:
+                break
+            log.info("父目录 %s 强刷后仍有 %d 个刚删剧根可见 (attempt %d)，短退避复核...", parent_dir, len(still_visible), attempt + 1)
+
+        if not still_visible and not read_err_msg:
+            continue
+
+        reason_suffix = f"读取父目录核验失败 ({read_err_msg})" if read_err_msg else "源剧根空壳删除后仍可见"
+        for it in items:
+            d_path = str(it.get("deleted_path") or "")
+            if not read_err_msg and d_path not in still_visible:
+                continue
+            rec_obj = await db.get(SeasonRecord, it["season_record_id"])
+            if rec_obj is not None:
+                try:
+                    ev_obj = json.loads(rec_obj.evidence_json or "{}")
+                    if not isinstance(ev_obj, dict):
+                        ev_obj = {}
+                except Exception:
+                    ev_obj = {}
+                sc_info = dict(ev_obj.get("source_root_cleanup") or {})
+                sc_info["cleaned"] = False
+                sc_info["status"] = "cleanup_failed"
+                sc_info["reason"] = reason_suffix
+                sc_info.pop("deferred_parent_verify", None)
+                ev_obj["source_root_cleanup"] = sc_info
+                rec_obj.evidence_json = json.dumps(ev_obj, ensure_ascii=False)
+                rec_obj.status = "already_archived"
+                rec_obj.status_detail = f"本季已清理，剧集外层待处理：{reason_suffix}"
+                db.add(
+                    OperationLog(
+                        task_id=rec_obj.task_id,
+                        season_record_id=rec_obj.id,
+                        action="clean_source_redundant",
+                        status="partial",
+                        detail_json=json.dumps(
+                            {
+                                "season_deleted": True,
+                                "shell_cleaned": False,
+                                "shell_cleanup": sc_info,
+                                "receipt": rec_obj.status_detail,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    )
+                )
+            failures.append(
+                {
+                    "season_record_id": it["season_record_id"],
+                    "show_name": it.get("show_name") or "",
+                    "season_number": int(it.get("season_number") or 1),
+                    "error": f"本季已清理，剧集外层待处理：{reason_suffix}",
+                }
+            )
+    return failures
+
+
 async def _clean_source_redundant_impl(
     body: _ArchiveRequest,
     db: AsyncSession,
     *,
     cd2_client: CloudDrive2Client | None = None,
     skip_summary_refresh: bool = False,
+    defer_parent_refresh: bool = False,
+    deferred_verifications_out: list[dict[str, Any]] | None = None,
 ) -> StatusResponse:
     if not body.season_record_ids:
         return StatusResponse(ok=False, message="未选择任何项目")
@@ -3639,6 +3754,9 @@ async def _clean_source_redundant_impl(
 
     owns_cd2 = cd2_client is None
     cd2 = cd2_client or CloudDrive2Client()
+    effective_defer = bool(defer_parent_refresh or len(records) > 1)
+    local_deferred_verifications: list[dict[str, Any]] = []
+    target_deferred_list = deferred_verifications_out if deferred_verifications_out is not None else local_deferred_verifications
     success_count = 0
     errors: list[str] = []
     affected_tasks: set[str] = set()
@@ -4062,8 +4180,10 @@ async def _clean_source_redundant_impl(
                     await db.commit()
                 cleanup_info = await _inspect_and_cleanup_source_show_dir(
                     cd2, show_path, posixpath.dirname(archive_target), before_move=persist_root_intent,
-                    previous_receipt=cleanup_evidence.get("source_root_preservation"))
+                    previous_receipt=cleanup_evidence.get("source_root_preservation"),
+                    defer_parent_refresh=effective_defer)
                 shell_cleaned = bool(cleanup_info.get("cleaned"))
+                deferred_verify_item = cleanup_info.get("deferred_parent_verify")
                 cleanup_evidence["source_root_cleanup"] = cleanup_info
                 if shell_cleaned and cleanup_evidence.get("source_root_preservation"):
                     cleanup_evidence["source_root_preservation"]["state"] = "completed"
@@ -4079,14 +4199,21 @@ async def _clean_source_redundant_impl(
                             shell_cleanup=cleanup_info, receipt=rec.status_detail), ensure_ascii=False)))
                     continue
 
-                # 3. 刷新剧集所在父目录及相关季目录
+                # 3. 仅在归档季实际迁入过独有字幕且尚未重读时刷新 archive_target；公共父目录避免无变动或重复强刷
                 refresh_errors: list[str] = []
-                for ref_dir in {posixpath.dirname(show_path) if show_path else "", show_path or "", archive_target}:
-                    if ref_dir and not (shell_cleaned and ref_dir == show_path):
-                        try:
-                            await cd2.list_files(ref_dir, force_refresh=True)
-                        except Exception as re_err:
-                            refresh_errors.append(f"{ref_dir}: {re_err}")
+                if moved_names and not preserved_unique_names and not preserved_auxiliary and archive_target:
+                    try:
+                        await cd2.list_files(archive_target, force_refresh=True)
+                    except Exception as re_err:
+                        refresh_errors.append(f"{archive_target}: {re_err}")
+
+                if shell_cleaned and deferred_verify_item:
+                    target_deferred_list.append({
+                        **deferred_verify_item,
+                        "season_record_id": rec.id,
+                        "show_name": rec.show_name,
+                        "season_number": rec.season_number,
+                    })
 
                 success_count += 1
                 rec.status = "cleaned_redundant"
@@ -4124,6 +4251,12 @@ async def _clean_source_redundant_impl(
                 err_msg = f"{rec.show_name} S{rec.season_number:02d}: 清理失败 - {str(e)[:150]}"
                 log.error(err_msg)
                 errors.append(err_msg)
+
+        if deferred_verifications_out is None and local_deferred_verifications:
+            batch_failures = await _verify_deferred_deleted_dirs_batch(cd2, db, local_deferred_verifications)
+            for bf in batch_failures:
+                success_count = max(0, success_count - 1)
+                errors.append(f"{bf['show_name']} S{bf['season_number']:02d}: {bf['error']}")
 
         if not skip_summary_refresh:
             for tid in affected_tasks:
@@ -5534,7 +5667,8 @@ async def _run_recommended_batch_plan_locked(
             batch_journal.save(body.plan_id, plan)
             done_steps += 1
 
-        # 3. 执行归档已齐源端清理
+        # 3. 执行归档已齐源端清理（延迟合并刷新公共父目录，防止高频刷新触发 115 限流）
+        batch_deferred_verifications: list[dict[str, Any]] = []
         for idx, r_item in enumerate(redundant_items, start=1):
             rec_id = r_item["season_record_id"]
             label = f"{r_item['show_name']} S{int(r_item.get('season_number') or 1):02d}"
@@ -5555,6 +5689,8 @@ async def _run_recommended_batch_plan_locked(
                     db,
                     cd2_client=cd2_exec,
                     skip_summary_refresh=True,
+                    defer_parent_refresh=True,
+                    deferred_verifications_out=batch_deferred_verifications,
                 )
                 if res.ok:
                     rec_obj = {"status": "completed", "season_record_id": rec_id, "show_name": r_item["show_name"], "season_number": r_item["season_number"], "message": "源端已清理，归档已保留"}
@@ -5569,6 +5705,7 @@ async def _run_recommended_batch_plan_locked(
             done_steps += 1
 
         # 3B. 原地安全清理任务内遗留的纯刮削「合并保留」目录 (v2.5.85)
+        hebing_parents_to_refresh: set[str] = set()
         for idx, h_item in enumerate(legacy_hebing_items, start=1):
             hb_path = h_item["folder_path"]
             label = f"{h_item['show_name']} ({h_item['scope_label']})"
@@ -5584,10 +5721,8 @@ async def _run_recommended_batch_plan_locked(
             batch_journal.save(body.plan_id, plan)
             try:
                 hb_res = await clean_legacy_auxiliary_folder(cd2_exec, hb_path, h_item.get("inventory"))
-                try:
-                    await cd2_exec.list_files(h_item["parent_path"], force_refresh=True)
-                except Exception:
-                    pass
+                if h_item.get("parent_path"):
+                    hebing_parents_to_refresh.add(str(h_item["parent_path"]))
                 rec_obj = {
                     "status": "completed",
                     "folder_path": hb_path,
@@ -5602,6 +5737,34 @@ async def _run_recommended_batch_plan_locked(
             plan.pop("inflight_step", None)
             batch_journal.save(body.plan_id, plan)
             done_steps += 1
+
+        # 3C. 整批统一强刷去重后的公共父目录并核验所有已删剧根确已消失
+        verified_parents: set[str] = set()
+        if batch_deferred_verifications:
+            _emit("redundant", f"正在统一刷新网盘父目录并核验 {len(batch_deferred_verifications)} 个源目录清理结果...", done_steps, total_steps)
+            verified_parents = {str(it.get("parent") or "") for it in batch_deferred_verifications if it.get("parent")}
+            verify_failures = await _verify_deferred_deleted_dirs_batch(cd2_exec, db, batch_deferred_verifications)
+            if verify_failures:
+                failed_rec_ids = {vf["season_record_id"] for vf in verify_failures}
+                executed_redundant = [er for er in executed_redundant if er.get("season_record_id") not in failed_rec_ids]
+                for vf in verify_failures:
+                    rid = vf["season_record_id"]
+                    step_receipts.pop(f"redundant:{rid}", None)
+                    failed_steps.append({
+                        "step": f"redundant:{rid}",
+                        "kind": "clean_redundant_source",
+                        "title": f"{vf['show_name']} S{vf['season_number']:02d}",
+                        "error": vf["error"],
+                    })
+                batch_journal.save(body.plan_id, plan)
+                await db.commit()
+
+        for hp in (hebing_parents_to_refresh - verified_parents):
+            if hp:
+                try:
+                    await cd2_exec.list_files(hp, force_refresh=True)
+                except Exception:
+                    pass
     finally:
         await cd2_exec.close()
 

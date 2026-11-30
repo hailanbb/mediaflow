@@ -1879,6 +1879,68 @@ async def execute_directory_merge(
                 "invalidated_reason": "",
                 "merged_from": plan.get("merge_from_show_paths", []),
             }
+
+            # 合并分集后同步重算有效总集数、缺失集号与就绪状态，消除合并收齐后仍残留旧缺集列表
+            try:
+                curr_dups = [int(x) for x in json.loads(target_rec.duplicate_episodes_json or "[]") if str(x).isdigit() and int(x) > 0]
+            except Exception:
+                curr_dups = []
+            try:
+                t_conf = json.loads(getattr(target_rec, "conflict_json", None) or "{}")
+            except Exception:
+                t_conf = {}
+            arc_eps_set = {
+                int(x)
+                for x in ((t_ev.get("dual_archive_info") or {}).get("archived_episodes") or [])
+                if str(x).isdigit() and int(x) > 0
+            }
+            pos_union_eps = sorted({int(x) for x in union_eps if str(x).isdigit() and int(x) > 0})
+            combined_cov = sorted(set(pos_union_eps) | arc_eps_set)
+
+            sf_meta = (t_ev.get("source_fusion") or {}) if isinstance(t_ev.get("source_fusion"), dict) else {}
+            b_ev_meta = dict(t_ev.get("broadcast_evidence") or {}) if isinstance(t_ev.get("broadcast_evidence"), dict) else {}
+            sf_db_tot = int(sf_meta.get("douban_total") or 0)
+            sf_tmdb_tot = int(sf_meta.get("tmdb_total") or target_rec.total_episodes or 0)
+            eff_tot = int(target_rec.total_episodes or 0)
+            if sf_db_tot > 0 and sf_tmdb_tot > sf_db_tot:
+                tail_set = set(range(sf_db_tot + 1, sf_tmdb_tot + 1))
+                undated_ign = {int(x) for x in (b_ev_meta.get("undated_extra_ignored") or []) if str(x).isdigit()}
+                undated_eps = {int(x) for x in (b_ev_meta.get("undated_episodes") or []) if str(x).isdigit()}
+                if (tail_set <= undated_ign or tail_set <= undated_eps) and max(combined_cov, default=0) <= sf_db_tot:
+                    eff_tot = sf_db_tot
+                    target_rec.total_episodes = eff_tot
+                    if isinstance(t_ev.get("source_total_conflict"), dict):
+                        t_ev["source_total_conflict"] = {
+                            **t_ev["source_total_conflict"],
+                            "effective_total": eff_tot,
+                            "tail_deferred": True,
+                            "tail_basis": f"尾集 {', '.join(f'E{e:02d}' for e in sorted(tail_set))} 因两来源总数冲突且缺少已核实排播日期暂缓补缺",
+                        }
+
+            if b_ev_meta:
+                b_ev_meta["source_episodes"] = pos_union_eps
+                b_ev_meta["covered_episodes"] = combined_cov
+                aired_list = [int(x) for x in (b_ev_meta.get("aired_episodes") or []) if str(x).isdigit() and int(x) > 0]
+                if aired_list:
+                    b_ev_meta["uncollected_aired_episodes"] = sorted(set(aired_list) - set(combined_cov))
+                t_ev["broadcast_evidence"] = b_ev_meta
+
+            if eff_tot > 0 and target_rec.status in ("download_needed", "archive_ready", "review_needed") and not (isinstance(t_conf, dict) and t_conf.get("blocking")):
+                if target_rec.season_finished:
+                    new_missing = [ep for ep in range(1, eff_tot + 1) if ep not in set(combined_cov)]
+                    target_rec.missing_episodes_json = json.dumps(new_missing)
+                    from app.core.inspector import diagnose_season
+                    new_st, new_det = diagnose_season(
+                        recognized=combined_cov,
+                        total_episodes=eff_tot,
+                        season_finished=True,
+                        has_duplicates=bool(curr_dups),
+                        duplicate_episodes=curr_dups,
+                        allow_bonus_specials=True,
+                    )
+                    target_rec.status = new_st
+                    target_rec.status_detail = new_det
+
             target_rec.evidence_json = json.dumps(t_ev, ensure_ascii=False)
 
         # 将其余已被并入的旧记录标为 source_absent

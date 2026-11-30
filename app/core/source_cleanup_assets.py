@@ -154,11 +154,12 @@ async def sync_missing_root_assets_and_clean_shell(
     *,
     extensions=None,
     before_move=None,
+    defer_parent_refresh: bool = False,
 ) -> dict[str, Any]:
     """清理源剧集外层外壳（v2.5.85）：
     1. 若源剧根含遗留「合并保留」，强读核验纯刮削后原地销毁（绝不搬入归档库）；
     2. 源剧根的标准公共刮削资产：归档剧根缺失的直接补齐至归档剧根，归档剧根已有的原地销毁；
-    3. 核验源剧根彻底为空后删除源剧根并复查父目录。
+    3. 核验源剧根彻底为空后删除源剧根并复查父目录（批量模式下支持延迟合并刷新父目录）。
     """
     norm_source = source_show.rstrip("/")
     norm_archive = archive_show.rstrip("/")
@@ -167,16 +168,22 @@ async def sync_missing_root_assets_and_clean_shell(
     archive_names_cf = {f["name"].casefold(): f for f in archive_items if not f["isDirectory"]}
 
     cleaned_hebing_files = 0
+    had_subdir = False
     for it in source_items:
         if it["isDirectory"]:
+            had_subdir = True
             if it["name"] != "合并保留":
                 raise ValueError(f"源剧根仍有非预期子目录：{it['name']}")
             inv = await read_auxiliary_tree(client, it["path"], extensions=extensions)
             hb_res = await clean_legacy_auxiliary_folder(client, it["path"], inv)
             cleaned_hebing_files += int(hb_res.get("file_count") or 0)
 
-    # 重新强读源剧根处理顶层文件
-    top_files = checked_listing(await client.list_files(norm_source, force_refresh=True), norm_source)
+    # 仅在清理过子目录后才需重新强读源剧根，否则直接复用刚强读的顶层清单，避免无意义二次强刷
+    top_files = (
+        checked_listing(await client.list_files(norm_source, force_refresh=True), norm_source)
+        if had_subdir
+        else source_items
+    )
     migrated_names: list[str] = []
     deleted_redundant_names: list[str] = []
 
@@ -231,9 +238,15 @@ async def sync_missing_root_assets_and_clean_shell(
         raise ValueError("源剧根空壳删除回执未确认成功")
 
     source_parent = posixpath.dirname(norm_source)
-    siblings = checked_listing(await client.list_files(source_parent, force_refresh=True), source_parent)
-    if any(f["path"] == norm_source for f in siblings):
-        raise ValueError("源剧根空壳删除后仍可见")
+    if defer_parent_refresh:
+        receipt["deferred_parent_verify"] = {
+            "parent": source_parent,
+            "deleted_path": norm_source,
+        }
+    else:
+        siblings = checked_listing(await client.list_files(source_parent, force_refresh=True), source_parent)
+        if any(f["path"] == norm_source for f in siblings):
+            raise ValueError("源剧根空壳删除后仍可见")
 
     receipt["migrated_assets"] = migrated_names
     receipt["deleted_redundant_assets"] = deleted_redundant_names

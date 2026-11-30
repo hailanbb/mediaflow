@@ -1195,6 +1195,63 @@ async def reconcile_gap_fill_records(
     return summary
 
 
+def compute_directory_reconciliation(
+    summary_records: list[Any],
+    active_seasons: list[Any],
+    work_records: list[dict[str, Any]],
+    counts: dict[str, int],
+    prev_summary: dict[str, Any] | None = None,
+) -> dict[str, int]:
+    """计算源端物理剧集目录与五模块作品季之间的精确对账指标。"""
+    def _rec_dir(rec: Any) -> str:
+        sp = getattr(rec, "show_path", None) if not isinstance(rec, dict) else rec.get("show_path")
+        snp = getattr(rec, "season_path", None) if not isinstance(rec, dict) else rec.get("season_path")
+        return _norm_path(sp or snp or "")
+
+    def _rec_status(rec: Any) -> str:
+        return str((getattr(rec, "status", None) if not isinstance(rec, dict) else rec.get("status")) or "")
+
+    all_dirs = {d for d in (_rec_dir(r) for r in summary_records) if d}
+    active_dirs = {d for d in (_rec_dir(r) for r in active_seasons) if d}
+    terminal_only_dirs = all_dirs - active_dirs
+
+    legacy_vc_rows = [r for r in summary_records if _rec_status(r) == "verified_complete"]
+    legacy_vc_dirs = {d for d in (_rec_dir(r) for r in legacy_vc_rows) if d} - active_dirs
+
+    merged_extra_dirs = 0
+    for w in work_records:
+        w_dirs = {_rec_dir(w)}
+        for ar in (w.get("associated_records") or []):
+            ad = _rec_dir(ar)
+            if ad:
+                w_dirs.add(ad)
+        w_dirs.discard("")
+        if len(w_dirs) > 1:
+            merged_extra_dirs += len(w_dirs) - 1
+
+    multi_season_extra = max(0, len(active_seasons) - len(active_dirs))
+    prev = prev_summary if isinstance(prev_summary, dict) else {}
+    discovered_dirs = int(prev.get("discovered_show_dirs") or 0)
+    skipped_empty = int(prev.get("skipped_empty_dirs") or 0)
+    source_dir_total = max(len(all_dirs), discovered_dirs)
+    review_total = int(counts.get("review", 0) or 0)
+    review_clean = int(counts.get("review_clean", 0) or 0)
+
+    return {
+        "review_merge_only_seasons": max(0, review_total - review_clean),
+        "source_dir_count": source_dir_total,
+        "discovered_show_dirs": discovered_dirs,
+        "active_source_dir_count": len(active_dirs),
+        "merged_extra_dir_count": merged_extra_dirs,
+        "multi_season_extra_count": multi_season_extra,
+        "terminal_season_count": max(0, len(summary_records) - len(active_seasons)),
+        "terminal_dir_count": len(terminal_only_dirs),
+        "legacy_sidecar_season_count": len(legacy_vc_rows),
+        "legacy_sidecar_dir_count": len(legacy_vc_dirs),
+        "skipped_empty_dirs": skipped_empty,
+    }
+
+
 async def refresh_task_summary(task_id: str, db: AsyncSession) -> dict[str, Any]:
     """统一重算 Task.summary_json（按作品季互斥分流与唯一主待办归并）。"""
     task = await db.get(Task, task_id)
@@ -1280,9 +1337,16 @@ async def refresh_task_summary(task_id: str, db: AsyncSession) -> dict[str, Any]
             "gap_fill_state": gap_view,
         })
 
-    _, counts = consolidate_seasons_to_work_records(records_with_gap_view, pending_dir_group_ids)
+    work_records, counts = consolidate_seasons_to_work_records(records_with_gap_view, pending_dir_group_ids)
 
     prev_summary = _parse_json_safe(getattr(task, "summary_json", None), {}) if task else {}
+    reconcile_stats = compute_directory_reconciliation(
+        summary_records=summary_records,
+        active_seasons=all_seasons,
+        work_records=work_records,
+        counts=counts,
+        prev_summary=prev_summary if isinstance(prev_summary, dict) else None,
+    )
     summary = {
         "archive_ready": counts["archive"],
         "review_needed": counts["review"],
@@ -1299,6 +1363,7 @@ async def refresh_task_summary(task_id: str, db: AsyncSession) -> dict[str, Any]
         "anomaly_decision": counts.get("anomaly_decision", 0),
         "anomaly_cleanable": counts.get("anomaly_cleanable", 0),
         "anomaly_pending_evidence": counts.get("anomaly_pending_evidence", 0),
+        **reconcile_stats,
     }
     if isinstance(prev_summary, dict) and prev_summary.get("last_airing_transitions"):
         summary["last_airing_transitions"] = prev_summary["last_airing_transitions"]

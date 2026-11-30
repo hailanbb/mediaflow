@@ -1,6 +1,27 @@
 # MediaFlow 版本管理
 
-## v2.5.94（2026-11-29）
+## v2.5.95（2026-12-01）
+
+- **源目录数与五模块剧集数实时对账、同名纯附件已归档源端统一纳管与无季剧根外壳自动发现**：
+  - **打通 CloudDrive2 源目录数 ↔ 五模块作品季数全透明对账条（`app/schemas/task.py`、`app/services/gap_fill_tracker.py`、`app/services/task_service.py`、`app/api/tasks.py`、`frontend/index.html`）**：
+    - 复盘现网「日本剧集」源目录共 `100` 个一级目录而五模块仅展示约 `33` 季的认知落差：新增 `compute_directory_reconciliation` 并在 `TaskSummary`（含旧任务只读懒回填 `_compute_missing_reconcile_map`）输出完整目录对账指标（`source_dir_count`、`discovered_show_dirs`、`active_source_dir_count`、`merged_extra_dir_count`、`multi_season_extra_count`、`terminal_dir_count`、`legacy_sidecar_dir_count`、`skipped_empty_dirs`、`review_merge_only_seasons`）；
+    - 前端任务顶栏新增 `#taskDirectoryReconcileBar` 实时拆解源目录去向（当前待办源目录、同剧多目录合并差额、一剧多季差额、已结案终态目录、历史纯附件记录与纯空杂项目录），支持对存量纯附件记录一键触发 **「纳入待复核清理 (N 季)」**；「待复核清理」卡片副文案同步升级为 **`另待归并 M 组目录（含 K 季）`**。
+  - **统一同名／异名纯附件已归档源端准入与无 `Season` 子目录剧根外壳发现（`app/core/inspector.py`、`app/api/tasks.py`）**：
+    - 根治同名归档已齐且源端仅剩刮削附件的剧季此前被置为终态 `verified_complete` 从五模块静默隐藏导致 50+ 源目录空壳无法清理的缺陷：凡归档库已完整覆盖正片、本季已播毕且源季（`actual != season_path`）仅含标准刮削／临时垃圾文件，无论同名或异名一律置为 `already_archived` 归入「待复核清理」；离线「重新核算」（`/recalculate`）支持将历史 `verified_complete` 原地无感升级为 `already_archived`；
+    - 升级 `_discover_shows` 与 `_inspect_single_show`：对非根目录下无 `Season N` 子目录且无视频、但携带 `[tmdbid=...]`、`(YYYY)` 或 `tvshow.nfo / season*.nfo / seasonXX-poster.*` 剧级标记的目录自动发现建档——归档库唯一单季已齐时关联虚拟源季置 `already_archived` + `source_root_followup=True`（如 TMDB `315209`《鲭鱼罐头，飞向宇宙》），待首播／缺集则按平铺目录精准归入「连载留源」或「缺集待补」（如 TMDB `334352`《小麦与黄油与复仇》），无任何标记的纯空目录计入 `skipped_empty_dirs`。
+- **「批量冗余清理」防 115 / CD2 限流合并刷新与交互文案通俗化打磨**：
+  - **批量清源公共父目录合并单次 `force_refresh=True` 与假删除单条回退（`app/core/source_cleanup_assets.py`、`app/api/archive.py`）**：
+    - `_inspect_and_cleanup_source_show_dir` 优先直读 `show_path`、仅在 `NotFound` 时回退读父目录；`sync_missing_root_assets_and_clean_shell` 在未清理子目录时省去二次重复强读源剧根；
+    - `_clean_source_redundant_impl` 与推荐批次执行新增 `defer_parent_refresh=True` 协同 `_verify_deferred_deleted_dirs_batch`：单剧删除期间跳过公共分类父目录及无写入 `archive_target` 的逐次重复强刷，整批删完后按去重父目录**仅执行 1 次 `force_refresh=True` 集中核验**（含 `0.5s → 1.0s` 一致性短退避；若个别目录删后仍可见，精准将该单条记录回退为 `already_archived` 防假删），50+ 季批量清源可减少超 `250` 次远程强读请求。
+  - **清理与归并预览提示文案去术语化、去冗余（`frontend/index.html`）**：
+    - 将晦涩的「先保护独有资产，再移入回收站」升级为直白易懂的 **「先补移缺失字幕/海报至归档库，再清理源目录」** 并补充大白话前置说明；移除多目录批量预览底部多余的「· 绝不生成『合并保留』目录」赘述，精简为 **「计划编号 xxx · 覆盖全部季度并自动清理空目录」**。
+- **TMDB 尾部无日期占位空壳集双源自动收敛与多目录归并后即刻重算分流**：
+  - **根治《律政节拍：逆转法庭 (2026) `[tmdbid=326139]`》S01 伪缺集 `[10, 11]` 与整季包口径冲突拒收（`app/core/inspector.py`、`app/core/directory_merge.py`、`app/api/tasks.py`）**：
+    - 升级 `_merge_season_sources`：当 `douban_total < tmdb_total` 且超出豆瓣集数的争议尾集 `disputed_tail` 全部属于无播出日期占位集（`undated_episodes / undated_extra_ignored`）时，统一纳入 `tail_unverified` 并移除 `and consensus_missing` 限制，自动收敛有效总集数为豆瓣核实集数（如 `9` 集），本地集齐 `1..9` 直接判定 `archive_ready` 进入「齐全可归档」；
+    - `execute_directory_merge` 在合并多目录分集（如 `[1, 2]` + `[3..9]`）后当场收敛无日期争议尾集并调用 `diagnose_season` 即刻重算 `missing_episodes` 与 `status`；离线 `_apply_in_place_recalculate` 同步收敛总数并将超界历史陈旧 `GapFillEpisode` 台账标记为 `superseded`。
+- **新增专项回归测试与五模块方案文档全量升级**：新增 `tests/test_v2595_reconcile_batch_and_undated_tail.py`（注册至 `tests/run_all_tests.py`）并扩充 `test_inspection.py`、`test_v2560_source_root.py`、`test_frontend_logic.js`；全面更新优化五份模块《需求与交互方案》文档并统一重命名为 `-v2.5.95.md`。
+
+## v2.5.94（2026-11-29，已同步 GitHub）
 
 - **「待复核清理 ／ 齐全可归档」异名归档目录原地重命名对齐闭环，彻底根治跨季双目录分裂**：
   - **支持「确认并合并目录」同步将归档库唯一旧异名目录原地重命名为标准剧名（`app/core/directory_governance.py`、`app/core/directory_merge.py`、`frontend/index.html`）**：
@@ -660,7 +681,7 @@ v2.5.37 修复候选资料误报与异常列表连载条目操作不一致：
 2. 旧候选资料误报经只读重算转为「作品资料待核实」，保留原 ID 和实际集号；真实文件显式 ID 冲突及已确认映射继续按原规则处理。
 3. 异常列表里的连载目录组仍保持异常主分类，同时携带连载保护状态和多目录合并进度；隐藏不可用的「已手动处理」，主操作直达「确认目录」，并提供只读「重新核查」。
 4. 重新核查覆盖同卡所有关联目录，核查失败保留旧判断；扫描中阻止并发核算。修复核查异常路径引用未定义日志对象的问题。
-5. 上述规则当时整合入 v2.5.39 方案，原 v2.5.34 方案已更名；现行规则见 [异常剧集模块需求与交互方案 v2.5.45](MediaFlow异常剧集模块需求与交互方案-v2.5.92.md)，后续修订已替代部分旧交互。本次历史实现的验证范围与环境限制详见 [修正说明](MediaFlow异常误报与连载条目操作修正-v2.5.37.md)。
+5. 上述规则当时整合入 v2.5.39 方案，原 v2.5.34 方案已更名；现行规则见 [异常剧集模块需求与交互方案 v2.5.45](MediaFlow异常剧集模块需求与交互方案-v2.5.95.md)，后续修订已替代部分旧交互。本次历史实现的验证范围与环境限制详见 [修正说明](MediaFlow异常误报与连载条目操作修正-v2.5.37.md)。
 
 v2.5.36 重点落实《MediaFlow连载留源模块需求与交互方案-v2.5.34.md》全部优化规范（覆盖 L01–L12 验收场景）：
 1. **季级播出证据扩充与 180 天/旧布尔推定解耦（`app/core/inspector.py` + `app/core/segments.py`）**：

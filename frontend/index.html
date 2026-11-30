@@ -641,6 +641,7 @@
                 <span id="currentTaskBinding"></span>
                 <span id="currentTaskCheckTime"></span>
               </div>
+              <div id="taskDirectoryReconcileBar" class="hidden mt-2"></div>
             </div>
 
             <!-- 当前任务操作按钮 -->
@@ -2890,6 +2891,71 @@
       });
     }
 
+    function renderTaskDirectoryReconcileBar(task) {
+      const barEl = document.getElementById('taskDirectoryReconcileBar');
+      if (!barEl) return;
+      const s = (task && ((task.raw && task.raw.summary) || task.summary)) || null;
+      if (!task || !s || !s.source_dir_count) {
+        barEl.classList.add('hidden');
+        barEl.innerHTML = '';
+        return;
+      }
+      const sourceDirCount = Number(s.source_dir_count) || 0;
+      const activeDirCount = Number(s.active_source_dir_count) || 0;
+      const mergedExtraDirs = Number(s.merged_extra_dir_count) || 0;
+      const multiSeasonExtra = Number(s.multi_season_extra_count) || 0;
+      const terminalDirCount = Number(s.terminal_dir_count) || 0;
+      const legacySidecarDirs = Number(s.legacy_sidecar_dir_count) || 0;
+      const legacySidecarSeasons = Number(s.legacy_sidecar_season_count) || 0;
+      const skippedEmptyDirs = Number(s.skipped_empty_dirs) || 0;
+      const closedOtherDirs = Math.max(0, terminalDirCount - legacySidecarDirs);
+
+      let totalWork = Number(s.total_seasons) || 0;
+      let mergeOnlySeasons = Number(s.review_merge_only_seasons) || 0;
+      if (task._seasonsLoaded && task.categories) {
+        const allReviewLen = Array.isArray(task.categories.review) ? task.categories.review.length : 0;
+        const cleanLen = (typeof getReviewSingleSeasonItems === 'function') ? getReviewSingleSeasonItems(task).length : allReviewLen;
+        mergeOnlySeasons = Math.max(0, allReviewLen - cleanLen);
+        totalWork = allReviewLen
+          + ((task.categories.anomaly || []).length)
+          + ((task.categories.download || []).length)
+          + ((task.categories.download_pushed || []).length)
+          + ((task.categories.archive || []).length)
+          + ((task.categories.airing || []).length)
+          + ((task.categories.held || []).length);
+      }
+
+      const chips = [];
+      chips.push(`<span class="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-slate-200"><i class="fa-solid fa-scale-balanced text-indigo-500 text-[11px]"></i>源目录对账：已记录 <b>${sourceDirCount}</b> 个剧集目录</span>`);
+      if (legacySidecarDirs > 0) {
+        chips.push(`<span class="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800 font-medium">归档已齐仅留刮削附件 −${legacySidecarDirs} 目录 (${legacySidecarSeasons} 季)</span>`);
+      }
+      if (closedOtherDirs > 0) {
+        chips.push(`<span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">已结案退出 −${closedOtherDirs} 目录</span>`);
+      }
+      if (terminalDirCount > 0) {
+        chips.push(`<span class="text-slate-600 dark:text-slate-300">活跃源目录 <b>${activeDirCount}</b> 个</span>`);
+      }
+      if (mergedExtraDirs > 0) {
+        chips.push(`<span class="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">同剧多源目录归并 −${mergedExtraDirs} 目录</span>`);
+      }
+      if (multiSeasonExtra > 0) {
+        chips.push(`<span class="px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">同目录多季 +${multiSeasonExtra} 季</span>`);
+      }
+      const mergeSeasonHint = mergeOnlySeasons > 0 ? `（含待归并目录组内 ${mergeOnlySeasons} 季）` : '';
+      chips.push(`<span class="font-semibold text-emerald-700 dark:text-emerald-400">→ 五模块合计 ${totalWork} 季待办${mergeSeasonHint}</span>`);
+      if (skippedEmptyDirs > 0) {
+        chips.push(`<span class="text-slate-400 dark:text-slate-500">· 另跳过无标识空目录 ${skippedEmptyDirs} 个</span>`);
+      }
+
+      const actionHtml = legacySidecarSeasons > 0
+        ? `<button type="button" onclick="recalculateCurrentTask()" class="ml-auto px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold shadow-sm transition flex items-center gap-1 shrink-0" title="将归档正片已齐、源端仅残留元数据附件的记录纳入『待复核清理』，以便批量回收源盘空壳目录"><i class="fa-solid fa-broom text-[10px]"></i><span>纳入待复核清理 (${legacySidecarSeasons} 季)</span></button>`
+        : '';
+
+      barEl.className = 'mt-2 px-3 py-2 rounded-xl bg-slate-50/90 dark:bg-slate-900/70 border border-slate-200/90 dark:border-slate-800 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[11px]';
+      barEl.innerHTML = `<div class="flex flex-wrap items-center gap-x-2 gap-y-1 flex-1">${chips.join('<span class="text-slate-300 dark:text-slate-600">·</span>')}</div>${actionHtml}`;
+    }
+
     function updateTaskDetailHeader(taskId) {
       const task = taskList.find(t => t.id === taskId);
       if (!task) return;
@@ -2907,6 +2973,7 @@
         const text = task.time ? `• 检查时间: ${task.time}` : '';
         if (checkTimeEl.textContent !== text) checkTimeEl.textContent = text;
       }
+      renderTaskDirectoryReconcileBar(task);
     }
 
     async function loadTasks() {
@@ -2926,10 +2993,12 @@
             summaryText: formatSummaryText(t),
             status: t.status,
             raw: t,
+            summary: t.summary || null,
             counts: t.summary ? {
               archive: t.summary.archive_ready || 0,
               review: t.summary.review_needed || 0,
               review_clean: t.summary.review_clean_seasons ?? null,
+              review_merge_only: t.summary.review_merge_only_seasons || 0,
               download: t.summary.download_needed || 0,
               download_pushed: t.summary.download_pushed || 0,
               download_no_resource: t.summary.download_no_resource ?? null,
@@ -2937,7 +3006,7 @@
               archive_check: t.summary.archive_check || 0,
               already_archived: t.summary.already_archived || 0,
               pending_directory_groups: t.summary.pending_directory_groups || 0,
-            } : { archive: 0, review: 0, review_clean: 0, download: 0, download_pushed: 0, airing: 0, archive_check: 0, already_archived: 0, pending_directory_groups: 0 },
+            } : { archive: 0, review: 0, review_clean: 0, review_merge_only: 0, download: 0, download_pushed: 0, airing: 0, archive_check: 0, already_archived: 0, pending_directory_groups: 0 },
             _seasonsLoaded: isSameStatus ? (old._seasonsLoaded || false) : false,
             _seasonsLoadError: isSameStatus ? (old._seasonsLoadError || false) : false,
             categories: isSameStatus && old.categories ? old.categories : { archive: [], review: [], download: [], download_pushed: [], airing: [], anomaly: [], archive_check: [] },
@@ -3086,6 +3155,7 @@
       if (bindingEl) bindingEl.textContent = '';
       const checkTimeEl = document.getElementById('currentTaskCheckTime');
       if (checkTimeEl) checkTimeEl.textContent = '';
+      if (typeof renderTaskDirectoryReconcileBar === 'function') renderTaskDirectoryReconcileBar(null);
 
       const catIds = ['catCountArchive', 'catCountReview', 'catCountAnomaly', 'catCountDownload', 'catCountAiring'];
       catIds.forEach(id => {
@@ -3171,6 +3241,7 @@
       if (checkTimeEl) {
         checkTimeEl.textContent = task.time ? `• 检查时间: ${task.time}` : '';
       }
+      if (typeof renderTaskDirectoryReconcileBar === 'function') renderTaskDirectoryReconcileBar(task);
 
 
       if (_lastGapTaskId !== taskId) {
@@ -3181,7 +3252,8 @@
       document.getElementById('catCountArchive').innerHTML = `${task.counts.archive} <span class="text-xs font-normal">季已齐</span>`;
       const initReviewClean = (task.counts.review_clean != null) ? task.counts.review_clean : task.counts.review;
       const initPendingDg = task.counts.pending_directory_groups || 0;
-      document.getElementById('catCountReview').innerHTML = formatReviewCategoryCount(initReviewClean, initPendingDg);
+      const initMergeOnly = (task.counts.review_merge_only != null) ? task.counts.review_merge_only : Math.max(0, (task.counts.review || 0) - initReviewClean);
+      document.getElementById('catCountReview').innerHTML = formatReviewCategoryCount(initReviewClean, initPendingDg, initMergeOnly);
       const alreadyEl = document.getElementById('catCountAnomaly');
       const initHeld = (task.summary && task.summary.held_seasons) || 0;
       const initDec = (task.summary && task.summary.anomaly_decision) || 0;
@@ -3439,8 +3511,11 @@
         const pendingDgCount = (task && Array.isArray(task.directoryGroups))
           ? task.directoryGroups.filter(g => g.status === 'pending_confirm').length
           : (task.counts.pending_directory_groups || 0);
+        const allReviewSeasons = (task.categories && Array.isArray(task.categories.review)) ? task.categories.review.length : (task.counts.review || 0);
         const revCleanSeasons = getReviewSingleSeasonItems(task).length;
-        document.getElementById('catCountReview').innerHTML = formatReviewCategoryCount(revCleanSeasons, pendingDgCount);
+        const revMergeOnlySeasons = Math.max(0, allReviewSeasons - revCleanSeasons);
+        document.getElementById('catCountReview').innerHTML = formatReviewCategoryCount(revCleanSeasons, pendingDgCount, revMergeOnlySeasons);
+        if (typeof renderTaskDirectoryReconcileBar === 'function') renderTaskDirectoryReconcileBar(task);
         const anomList = (task.categories && Array.isArray(task.categories.anomaly)) ? task.categories.anomaly : [];
         const anomCount = anomList.length || (task.counts.archive_check || 0);
         const cleanableCount = anomList.filter(it => it.actionType === 'clean_redundant' || it.raw?.status === 'already_archived').length;
@@ -4128,11 +4203,13 @@
       });
     }
 
-    function formatReviewCategoryCount(cleanSeasons, pendingDgCount) {
+    function formatReviewCategoryCount(cleanSeasons, pendingDgCount, mergeOnlySeasons = 0) {
       const clean = Number(cleanSeasons) || 0;
       const dg = Number(pendingDgCount) || 0;
+      const mergeOnly = Math.max(0, Number(mergeOnlySeasons) || 0);
       if (dg > 0) {
-        return `${clean} <span class="text-xs font-normal">季清理</span><div class="text-[11px] font-normal mt-1">另待归并 ${dg} 组目录</div>`;
+        const mergeNote = mergeOnly > 0 ? `（含 ${mergeOnly} 季）` : '';
+        return `${clean} <span class="text-xs font-normal">季清理</span><div class="text-[11px] font-normal mt-1">另待归并 ${dg} 组目录${mergeNote}</div>`;
       }
       return `${clean} <span class="text-xs font-normal">季</span>`;
     }
@@ -4156,11 +4233,13 @@
       const pendingGroups = allGroups.filter(g => g.status === 'pending_confirm');
       const reviewCountEl = document.getElementById('catCountReview');
       if (reviewCountEl) {
+        const allRevCount = (task && task.categories && Array.isArray(task.categories.review)) ? task.categories.review.length : 0;
         const cleanCount = (typeof getReviewSingleSeasonItems === 'function')
           ? getReviewSingleSeasonItems(task).length
-          : (task.categories?.review?.length || 0);
+          : allRevCount;
+        const mergeOnlyCount = Math.max(0, allRevCount - cleanCount);
         reviewCountEl.innerHTML = (typeof formatReviewCategoryCount === 'function')
-          ? formatReviewCategoryCount(cleanCount, pendingGroups.length)
+          ? formatReviewCategoryCount(cleanCount, pendingGroups.length, mergeOnlyCount)
           : `${cleanCount} <span class="text-xs font-normal">季清理</span><div class="text-[11px] font-normal mt-1">另待归并 ${pendingGroups.length} 组目录</div>`;
       }
 
@@ -6671,9 +6750,10 @@
           parts.push(`
             <div class="p-3 rounded-xl bg-purple-50/50 dark:bg-purple-950/20 border border-purple-200 dark:border-purple-800/60 space-y-1.5">
               <div class="font-bold text-purple-800 dark:text-purple-300">${effMode === 'redundant_clean' ? '② ' : '③ '}已归档源端清理（${srcItems.length} 季）</div>
+              <div class="text-[11px] text-slate-500">归档库正片已齐全：若源目录有归档库缺失的字幕、花絮或海报，会先自动补移到归档库，再删除源端残留目录（进网盘回收站）。</div>
               ${srcItems.map(s => `<div class="text-[11px] flex justify-between gap-2 border-t border-purple-100 dark:border-purple-900/40 pt-1">
                 <span class="font-semibold">${escapeHtml(s.show_name)} S${String(s.season_number || 1).padStart(2, '0')}</span>
-                <span class="text-purple-600 dark:text-purple-300">先保护独有资产，再移入回收站</span>
+                <span class="text-purple-600 dark:text-purple-300">先补移缺失字幕/海报至归档库，再清理源目录</span>
               </div>`).join('')}
             </div>
           `);
@@ -6697,7 +6777,7 @@
         if (bodyEl) bodyEl.innerHTML = parts.join('');
         if (footEl) {
           footEl.textContent = effMode === 'merge_directory'
-            ? `计划编号 ${res.plan_id || '-'} · 全季覆盖与空壳安全核验 · 绝不生成「合并保留」目录`
+            ? `计划编号 ${res.plan_id || '-'} · 覆盖全部季度并自动清理空目录`
             : `计划编号 ${res.plan_id || '-'} · 预计释放 ${c.reclaimable_display || '0 B'} · 自动校验文件指纹`;
         }
         if (execBtn) {

@@ -1628,5 +1628,33 @@ console.log("===================================================================
     assert(!dlgBody.includes('已为你默认勾选与 TMDB 页面当前名称一致的目录'), '默认勾选项与 TMDB 名称不同时严禁显示误导文案');
 
     console.log('✓ v2.5.91 待复核卡片问题定性徽章、字符级差异高亮、已存季标注与弹窗诚实提示契约测试通过');
+
+    // 5. 验证源目录与五模块季数对账条与待归并含季数表达
+    uxEls.taskDirectoryReconcileBar = mkNode();
+    vm.runInContext(extractFn('renderTaskDirectoryReconcileBar'), uxCtx);
+    const revFmtHtml = uxCtx.formatReviewCategoryCount(9, 13, 8);
+    assert(revFmtHtml.includes('另待归并 13 组目录（含 8 季）'), '待复核清理副计数必须点明纯归并季数，消除 33 vs 41 季数差额疑惑');
+    uxCtx.renderTaskDirectoryReconcileBar({
+      summary: {
+        source_dir_count: 98,
+        active_source_dir_count: 48,
+        merged_extra_dir_count: 7,
+        multi_season_extra_count: 0,
+        terminal_dir_count: 50,
+        legacy_sidecar_dir_count: 50,
+        legacy_sidecar_season_count: 51,
+        total_seasons: 41,
+        review_merge_only_seasons: 8,
+        skipped_empty_dirs: 0,
+      },
+      _seasonsLoaded: false,
+    });
+    const recBarHtml = uxEls.taskDirectoryReconcileBar.innerHTML;
+    assert(recBarHtml.includes('已记录 <b>98</b> 个剧集目录'), '对账条必须显示已记录源目录总数');
+    assert(recBarHtml.includes('归档已齐仅留刮削附件 −50 目录 (51 季)'), '对账条必须醒目标出存量仅留附件的源目录与季数');
+    assert(recBarHtml.includes('同剧多源目录归并 −7 目录'), '对账条必须显示多目录归并折叠数');
+    assert(recBarHtml.includes('五模块合计 41 季待办（含待归并目录组内 8 季）'), '对账条必须展示五模块合计季数与待归并组内季数');
+    assert(recBarHtml.includes('纳入待复核清理 (51 季)'), '存在存量纯附件残留目录时应提供一键纳入待复核清理按钮');
+    console.log('✓ 源目录与五模块对账条及纯归并季数表达契约测试通过');
   }
 })().catch(error => {console.error(error); process.exitCode = 1;});

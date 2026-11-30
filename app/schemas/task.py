@@ -12,8 +12,10 @@ class TaskSummary(BaseModel):
     archive_ready: int = 0
     review_needed: int = 0
     review_clean_seasons: int | None = None
+    review_merge_only_seasons: int = 0
     download_needed: int = 0
     download_pushed: int = 0
+    download_no_resource: int = 0
     airing: int = 0
     archive_check: int = 0
     already_archived: int = 0
@@ -23,6 +25,17 @@ class TaskSummary(BaseModel):
     anomaly_decision: int = 0
     anomaly_cleanable: int = 0
     anomaly_pending_evidence: int = 0
+    # 源端物理目录与五模块作品季对账指标
+    source_dir_count: int = 0
+    discovered_show_dirs: int = 0
+    active_source_dir_count: int = 0
+    merged_extra_dir_count: int = 0
+    multi_season_extra_count: int = 0
+    terminal_season_count: int = 0
+    terminal_dir_count: int = 0
+    legacy_sidecar_season_count: int = 0
+    legacy_sidecar_dir_count: int = 0
+    skipped_empty_dirs: int = 0
 
 
 class TaskCreate(BaseModel):

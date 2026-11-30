@@ -66,12 +66,14 @@ router = APIRouter()
 log = logging.getLogger(__name__)
 
 
-def _task_to_out(task: Task) -> TaskOut:
+def _task_to_out(task: Task, extra_summary: dict[str, Any] | None = None) -> TaskOut:
     """将 ORM Task 转为 API 输出，解析 summary_json。"""
     summary = None
     if task.summary_json:
         try:
             d = json.loads(task.summary_json)
+            if isinstance(d, dict) and extra_summary:
+                d = {**d, **extra_summary}
             summary = TaskSummary(**d)
         except Exception:
             pass
@@ -89,13 +91,73 @@ def _task_to_out(task: Task) -> TaskOut:
     )
 
 
+async def _compute_missing_reconcile_map(db: AsyncSession, tasks_list: list[Task]) -> dict[str, dict[str, Any]]:
+    """对历史未持久源目录对账字段的任务，执行轻量只读补算（不占用写锁）。"""
+    need_ids: list[str] = []
+    raw_by_id: dict[str, dict[str, Any]] = {}
+    for t in tasks_list:
+        if not t.summary_json:
+            continue
+        try:
+            d = json.loads(t.summary_json)
+        except Exception:
+            continue
+        if isinstance(d, dict) and "source_dir_count" not in d:
+            need_ids.append(t.id)
+            raw_by_id[t.id] = d
+    if not need_ids:
+        return {}
+
+    from app.core.season_classifier import consolidate_seasons_to_work_records
+    from app.services.gap_fill_tracker import compute_directory_reconciliation
+    from app.services.source_cleanup_state import pending_root_cleanup_ids
+
+    all_srs = list((await db.execute(select(SeasonRecord).where(SeasonRecord.task_id.in_(need_ids)))).scalars().all())
+    all_dgs = list(
+        (
+            await db.execute(
+                select(DirectoryGroup).where(
+                    DirectoryGroup.task_id.in_(need_ids),
+                    DirectoryGroup.status == "pending_confirm",
+                )
+            )
+        ).scalars().all()
+    )
+    srs_by_tid: dict[str, list[SeasonRecord]] = {}
+    for r in all_srs:
+        srs_by_tid.setdefault(r.task_id, []).append(r)
+    dg_ids_by_tid: dict[str, set[str]] = {}
+    for g in all_dgs:
+        dg_ids_by_tid.setdefault(g.task_id, set()).add(g.id)
+
+    out: dict[str, dict[str, Any]] = {}
+    terminal_set = {"manually_handled", "verified_complete", "cleaned_redundant", "source_absent", "archived"}
+    for tid in need_ids:
+        recs = srs_by_tid.get(tid, [])
+        if not recs:
+            continue
+        p_roots = await pending_root_cleanup_ids(db, recs)
+        active_recs = [r for r in recs if r.id in p_roots or r.status not in terminal_set]
+        work_recs, counts = consolidate_seasons_to_work_records(active_recs, dg_ids_by_tid.get(tid, set()))
+        out[tid] = compute_directory_reconciliation(
+            summary_records=recs,
+            active_seasons=active_recs,
+            work_records=work_recs,
+            counts=counts,
+            prev_summary=raw_by_id.get(tid),
+        )
+    return out
+
+
 @router.get("/", response_model=list[TaskOut])
 async def list_tasks(db: AsyncSession = Depends(get_db)) -> list[TaskOut]:
     """列出全部初检任务."""
     result = await db.execute(
         select(Task).order_by(Task.created_at.desc())
     )
-    return [_task_to_out(t) for t in result.scalars().all()]
+    tasks_list = list(result.scalars().all())
+    extra_map = await _compute_missing_reconcile_map(db, tasks_list)
+    return [_task_to_out(t, extra_map.get(t.id)) for t in tasks_list]
 
 
 @router.post("/", response_model=TaskOut, status_code=201)
@@ -123,7 +185,8 @@ async def get_task(task_id: str, db: AsyncSession = Depends(get_db)) -> TaskOut:
     task = await db.get(Task, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
-    return _task_to_out(task)
+    extra_map = await _compute_missing_reconcile_map(db, [task])
+    return _task_to_out(task, extra_map.get(task.id))
 
 
 @router.delete("/{task_id}", response_model=StatusResponse)
@@ -317,7 +380,29 @@ async def _apply_in_place_recalculate(
     fetch_remote: bool = False,
 ) -> bool:
     """只读重算单季状态（保留 record.id、不删除源/归档端文件、不修改 manually_handled）。"""
-    if rec.status in ("manually_handled", "verified_complete", "cleaned_redundant", "source_absent", "archived"):
+    if rec.status in ("manually_handled", "cleaned_redundant", "source_absent", "archived"):
+        return False
+    if rec.status == "verified_complete" and not fetch_remote:
+        ev_vc = _safe_json(getattr(rec, "evidence_json", None), {})
+        dual_vc = (ev_vc.get("dual_archive_info") or {}) if isinstance(ev_vc, dict) else {}
+        arc_eps_vc = {int(x) for x in (dual_vc.get("archived_episodes") or []) if str(x).isdigit() and int(x) > 0}
+        tot_vc = int(rec.total_episodes or 0)
+        src_p_vc = normalize_dir_path(rec.season_path or "")
+        dst_p_vc = normalize_dir_path(rec.archive_target_path or "")
+        if (
+            rec.season_finished is True
+            and int(rec.local_episode_count or 0) == 0
+            and tot_vc > 0
+            and dst_p_vc
+            and dst_p_vc != src_p_vc
+            and set(range(1, tot_vc + 1)) <= arc_eps_vc
+        ):
+            rec.status = "already_archived"
+            rec.status_detail = (
+                f"归档库全 {tot_vc}/{tot_vc} 集正片已齐，"
+                "当前源季仅残留元数据附件（无视频文件），可执行「清理已归档源端」回收残留目录。"
+            )
+            return True
         return False
 
     recognized = [int(x) for x in _safe_json(rec.recognized_episodes_json, []) if str(x).isdigit()]
@@ -653,6 +738,36 @@ async def _apply_in_place_recalculate(
         rec.status_detail = f"证据待决 · 安全保留：{pend_reason}（已用上次初检资料重新核算）"
     elif tot and tot > 0:
         combined_eps = sorted(set(recognized) | archived_eps) if archived_eps else recognized
+        sf_info = (
+            (evidence.get("source_fusion") or {})
+            if isinstance(evidence.get("source_fusion"), dict)
+            else (((cached_season or {}).get("source_fusion") or {}) if isinstance(cached_season, dict) else {})
+        )
+        sf_db_tot = int(
+            sf_info.get("douban_total")
+            or ((cached_season or {}).get("douban_total") if isinstance(cached_season, dict) else 0)
+            or 0
+        )
+        sf_tmdb_tot = int(
+            sf_info.get("tmdb_total")
+            or ((cached_season or {}).get("tmdb_total") if isinstance(cached_season, dict) else 0)
+            or tot
+            or 0
+        )
+        if sf_db_tot > 0 and sf_tmdb_tot > sf_db_tot:
+            tail_set = set(range(sf_db_tot + 1, sf_tmdb_tot + 1))
+            undated_ign = {int(x) for x in (eff_b_ev.get("undated_extra_ignored") or []) if str(x).isdigit()}
+            undated_eps = {int(x) for x in (eff_b_ev.get("undated_episodes") or []) if str(x).isdigit()}
+            pos_comb = [e for e in combined_eps if isinstance(e, int) and e > 0]
+            if (tail_set <= undated_ign or tail_set <= undated_eps) and max(pos_comb, default=0) <= sf_db_tot:
+                tot = sf_db_tot
+                if isinstance(evidence.get("source_total_conflict"), dict):
+                    evidence["source_total_conflict"] = {
+                        **evidence["source_total_conflict"],
+                        "effective_total": tot,
+                        "tail_deferred": True,
+                        "tail_basis": f"尾集 {', '.join(f'E{e:02d}' for e in sorted(tail_set))} 因两来源总数冲突且缺少已核实排播日期暂缓补缺",
+                    }
         expected_set = set(range(1, tot + 1))
         aired_in_ev = [int(x) for x in (eff_b_ev.get("aired_episodes") or []) if str(x).isdigit() and int(x) > 0]
         if not finished and aired_in_ev:
@@ -662,6 +777,20 @@ async def _apply_in_place_recalculate(
         rec.total_episodes = tot
         rec.season_finished = finished
         rec.missing_episodes_json = json.dumps(missing)
+        try:
+            from sqlalchemy import update as _sa_update
+            from app.models.gap_fill import GapFillEpisode
+            await db.execute(
+                _sa_update(GapFillEpisode)
+                .where(
+                    GapFillEpisode.season_record_id == rec.id,
+                    GapFillEpisode.episode_number > tot,
+                    GapFillEpisode.state.in_(("low_seeders", "no_qualified_candidate", "zero_hits", "search_error", "pending")),
+                )
+                .values(state="superseded")
+            )
+        except Exception:
+            pass
         # L06: 仅当已证实本季播毕 (finished=True) 时，才允许提前进入 already_archived 或 archive_ready
         if finished and archived_eps and expected_set <= archived_eps and recognized and set(recognized) <= archived_eps:
             rec.status = "already_archived"
@@ -819,8 +948,9 @@ async def _run_task_reevaluate_impl(
     all_rows = list((await db.execute(stmt)).scalars().all())
     target_set = set(req.record_ids) if req.record_ids else None
 
-    preserved_statuses = ("manually_handled", "verified_complete", "cleaned_redundant", "source_absent", "archived")
-    active_before = [r for r in all_rows if r.status not in preserved_statuses]
+    preserved_statuses = ("manually_handled", "cleaned_redundant", "source_absent", "archived")
+    terminal_statuses = ("manually_handled", "verified_complete", "cleaned_redundant", "source_absent", "archived")
+    active_before = [r for r in all_rows if r.status not in terminal_statuses]
     before_counts = dict(Counter(r.status for r in active_before))
 
     updated_count = 0
@@ -852,6 +982,8 @@ async def _run_task_reevaluate_impl(
         elif req.fetch_remote:
             ev = _safe_json(rec.evidence_json, {})
             remote_failures.append({"id": rec.id, "error": ev.get("last_remote_recheck_error") or "核查未完成"})
+        elif rec.status == "verified_complete":
+            preserved_handled += 1
 
     if target_set is not None and len(target_set) == 1:
         groups = list((await db.scalars(select(DirectoryGroup).where(DirectoryGroup.task_id == task_id))).all())
@@ -860,7 +992,7 @@ async def _run_task_reevaluate_impl(
         )
     else:
         dir_groups = await _rebuild_offline_directory_groups(db, task_id, all_rows)
-    active_after = [r for r in all_rows if r.status not in preserved_statuses]
+    active_after = [r for r in all_rows if r.status not in terminal_statuses]
     after_counts = dict(Counter(r.status for r in active_after))
     task_summary = await refresh_task_summary(task_id, db)
     await db.commit()

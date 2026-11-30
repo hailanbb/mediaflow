@@ -193,6 +193,91 @@ class RootCleanup(unittest.TestCase):
         self.assertTrue(self.run_cleanup(disk, new=False).ok)
         self.assertEqual(disk.deleted, [])
 
+    def test_batch_clean_coalesces_parent_refresh_to_once_and_catches_fake_delete(self):
+        """批量清源防限流优化：同分类多剧仅对公共父目录强刷 1 次，且假删除条目精准回退为待处理。"""
+        disk = Cloud()
+        disk.tree['/src/jp'] = []
+        rec_ids = []
+        recs = []
+        for idx in range(1, 6):
+            sh = f'/src/jp/Show{idx} [tmdbid={100 + idx}]'
+            s1 = f'{sh}/Season 1'
+            dst_sh = f'/arc/jp/Show{idx} [tmdbid={100 + idx}]'
+            dst_s1 = f'{dst_sh}/Season 1'
+            disk.tree['/src/jp'].append(folder(sh))
+            disk.tree[sh] = [folder(s1), item(f'{sh}/poster.jpg', 200)]
+            disk.tree[s1] = [item(f'{s1}/season.nfo', 50)]
+            disk.tree[dst_sh] = [folder(dst_s1)]
+            disk.tree[dst_s1] = [item(f'{dst_s1}/Show{idx}.S01E01.mkv', 1000)]
+            rid = f's-batch-{idx}'
+            rec_ids.append(rid)
+            recs.append(self.season(
+                id=rid, show_name=f'Show{idx}', show_path=sh, season_path=s1,
+                archive_target_path=dst_s1, total_episodes=1, local_episode_count=0,
+                recognized_episodes_json='[]', duplicate_episodes_json='[]',
+                status='already_archived', evidence_json='{}',
+            ))
+
+        async def no_group(*args, **kwargs):
+            return None
+
+        with patch.object(archive, 'get_settings', return_value=SimpleNamespace(source_root='/src', archive_root='/arc')), \
+                patch.object(archive, 'find_blocking_group_for_record', no_group):
+            res = f.immediate(archive._clean_source_redundant_impl(
+                archive._ArchiveRequest(season_record_ids=rec_ids),
+                self.db,
+                cd2_client=disk,
+                skip_summary_refresh=True,
+            ))
+        self.assertTrue(res.ok, res.message)
+        for r in recs:
+            self.assertEqual(r.status, 'cleaned_redundant')
+        parent_refreshes = [p for p, force in disk.reads if p == '/src/jp' and force]
+        self.assertEqual(len(parent_refreshes), 1, f'公共父目录应仅合并强刷 1 次，实际: {len(parent_refreshes)}')
+
+        # 验证某一部剧发生假删除（删除后仍在父目录可见）时，仅该剧精准回退为 already_archived
+        sh_bad = '/src/jp/GhostShow [tmdbid=999]'
+        s1_bad = f'{sh_bad}/Season 1'
+        dst_sh_bad = '/arc/jp/GhostShow [tmdbid=999]'
+        dst_s1_bad = f'{dst_sh_bad}/Season 1'
+        disk.tree['/src/jp'] = [folder(sh_bad)]
+        disk.tree[sh_bad] = [folder(s1_bad)]
+        disk.tree[s1_bad] = [item(f'{s1_bad}/season.nfo', 50)]
+        disk.tree[dst_sh_bad] = [folder(dst_s1_bad)]
+        disk.tree[dst_s1_bad] = [item(f'{dst_s1_bad}/Ghost.S01E01.mkv', 1000)]
+        orig_del = disk.delete_file
+        async def fake_root_del(path):
+            if path == sh_bad:
+                return {'success': True}
+            return await orig_del(path)
+        disk.delete_file = fake_root_del
+        rec_bad = self.season(
+            id='s-bad', show_name='GhostShow', show_path=sh_bad, season_path=s1_bad,
+            archive_target_path=dst_s1_bad, total_episodes=1, local_episode_count=0,
+            recognized_episodes_json='[]', duplicate_episodes_json='[]',
+            status='already_archived', evidence_json='{}',
+        )
+
+        async def fast_sleep(_d):
+            return None
+
+        deferred_out = []
+        with patch.object(archive, 'get_settings', return_value=SimpleNamespace(source_root='/src', archive_root='/arc')), \
+                patch.object(archive, 'find_blocking_group_for_record', no_group), \
+                patch.object(archive.asyncio, 'sleep', fast_sleep):
+            f.immediate(archive._clean_source_redundant_impl(
+                archive._ArchiveRequest(season_record_ids=['s-bad']),
+                self.db,
+                cd2_client=disk,
+                skip_summary_refresh=True,
+                defer_parent_refresh=True,
+                deferred_verifications_out=deferred_out,
+            ))
+            failures = f.immediate(archive._verify_deferred_deleted_dirs_batch(disk, self.db, deferred_out))
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(rec_bad.status, 'already_archived')
+        self.assertIn('删除后仍可见', rec_bad.status_detail)
+
 
 if __name__ == '__main__':
     unittest.main()

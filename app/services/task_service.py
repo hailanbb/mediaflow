@@ -407,6 +407,16 @@ async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult
         final_status = "stopped" if is_stopped else "completed"
 
         task.status = final_status  # type: ignore[assignment]
+        if not is_stopped:
+            try:
+                seed_summary = json.loads(task.summary_json or "{}")
+                if not isinstance(seed_summary, dict):
+                    seed_summary = {}
+            except Exception:
+                seed_summary = {}
+            seed_summary["discovered_show_dirs"] = int(getattr(result, "discovered_show_dirs", 0) or 0)
+            seed_summary["skipped_empty_dirs"] = int(getattr(result, "skipped_empty_dirs", 0) or 0)
+            task.summary_json = json.dumps(seed_summary, ensure_ascii=False)  # type: ignore[assignment]
         summary_dict = await refresh_task_summary(task_id, db)
 
         airing_transitions: list[dict] = []

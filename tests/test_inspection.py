@@ -464,10 +464,10 @@ class TestArchiveEvidence(unittest.IsolatedAsyncioTestCase):
     async def test_sidecars_only_full_archive(self):
         files = [(f"High.Potential.S01E{i:02}.mkv", 100) for i in range(1, 14)]
         d = await self.inspect([("season.nfo", 8), ("S01E01.jpg", 9), ("S01E01.nfo", 4)], files)
-        self.assertEqual((d.status, d.total_episodes, d.local_episode_count), ("verified_complete", 13, 0))
+        self.assertEqual((d.status, d.total_episodes, d.local_episode_count), ("already_archived", 13, 0))
         self.assertEqual((d.recognized_episodes, d.missing_episodes), ([], []))
-        self.assertIn("已完成", d.status_detail)
-        self.assertIn("只留元数据附件", d.status_detail)
+        self.assertIn("清理已归档源端", d.status_detail)
+        self.assertIn("仅残留元数据附件", d.status_detail)
 
     async def test_incomplete_archive_does_not_count_wrong_season_empty_or_extra(self):
         files = [("S01E01.mkv", 10), ("S02E02.mkv", 10), ("S01E03.mkv", 0), ("Clip.S01E04.mkv", 10)]
@@ -767,6 +767,222 @@ class TestAiringRetentionLifecycleL01ToL12(unittest.IsolatedAsyncioTestCase):
             counts_after["total_work_seasons"],
             "L12: 五模块计数之和必须严格等于有待办的作品季数"
         )
+
+
+class TestDirectoryReconcileAndShellDiscovery(unittest.IsolatedAsyncioTestCase):
+    """源目录与五模块对账、剧根无季残留壳发现及存量纯附件记录离线重算测试."""
+
+    async def test_shell_show_dirs_discovered_and_archived_root_followup(self):
+        """无 Season 子目录且无视频的剧根壳：归档已齐转外层待收尾，待播保留连载，纯空杂项目录计入跳过."""
+        from unittest.mock import AsyncMock, patch
+        from app.core.inspector import run_inspection
+        src_cat = "/src/tv/jp"
+        show_arc_done = f"{src_cat}/鲭鱼罐头，飞向宇宙 (2026) [tmdbid=315209]"
+        show_upcoming = f"{src_cat}/小麦与黄油与复仇 (2026) [tmdbid=334352]"
+        empty_misc = f"{src_cat}/新建文件夹"
+        dst_cat = "/dst/tv/jp"
+        dst_show_done = f"{dst_cat}/鲭鱼罐头，飞向宇宙 (2026) [tmdbid=315209]"
+
+        tree = {
+            src_cat: [
+                {"name": "鲭鱼罐头，飞向宇宙 (2026) [tmdbid=315209]", "path": show_arc_done, "isDirectory": True, "size": 0},
+                {"name": "小麦与黄油与复仇 (2026) [tmdbid=334352]", "path": show_upcoming, "isDirectory": True, "size": 0},
+                {"name": "新建文件夹", "path": empty_misc, "isDirectory": True, "size": 0},
+            ],
+            show_arc_done: [
+                {"name": "logo.svg", "path": f"{show_arc_done}/logo.svg", "isDirectory": False, "size": 24069},
+                {"name": "poster.jpg", "path": f"{show_arc_done}/poster.jpg", "isDirectory": False, "size": 390539},
+                {"name": "tvshow.nfo", "path": f"{show_arc_done}/tvshow.nfo", "isDirectory": False, "size": 3308},
+            ],
+            show_upcoming: [
+                {"name": "poster.jpg", "path": f"{show_upcoming}/poster.jpg", "isDirectory": False, "size": 206090},
+                {"name": "tvshow.nfo", "path": f"{show_upcoming}/tvshow.nfo", "isDirectory": False, "size": 2733},
+            ],
+            empty_misc: [],
+            dst_cat: [
+                {"name": "鲭鱼罐头，飞向宇宙 (2026) [tmdbid=315209]", "path": dst_show_done, "isDirectory": True, "size": 0},
+            ],
+            dst_show_done: [
+                {"name": "Season 1", "path": f"{dst_show_done}/Season 1", "isDirectory": True, "size": 0},
+            ],
+            f"{dst_show_done}/Season 1": [
+                {"name": f"Canned.S01E{i:02d}.mkv", "path": f"{dst_show_done}/Season 1/Canned.S01E{i:02d}.mkv", "isDirectory": False, "size": 500}
+                for i in range(1, 5)
+            ],
+        }
+
+        async def _list_files(path, *args, **kwargs):
+            if path not in tree:
+                raise FileNotFoundError(path)
+            return tree[path]
+
+        disk = AsyncMock()
+        disk.list_files.side_effect = _list_files
+
+        async def _mock_resolve(show_name, needed_seasons, tmdb_id_num, *args, **kwargs):
+            if tmdb_id_num == 315209:
+                return 315209, {1: {"total": 4, "finished": True, "broadcast_evidence": {"status": "finished", "schedule_verified": True}}}
+            return 334352, {1: {"total": 8, "finished": False, "broadcast_evidence": {"status": "upcoming", "next_air_date": "2026-12-20", "schedule_verified": True}}}
+
+        with patch("app.core.inspector._resolve_show_metadata", side_effect=_mock_resolve):
+            res = await run_inspection(
+                "task-jp-shell",
+                src_cat,
+                cd2_client=disk,
+                tmdb_client=AsyncMock(),
+                archive_root="/dst",
+                global_source_root="/src",
+            )
+
+        self.assertEqual(res.discovered_show_dirs, 2)
+        self.assertEqual(res.skipped_empty_dirs, 1)
+        self.assertEqual(len(res.seasons), 2)
+        by_tid = {int(s.tmdb_id): s for s in res.seasons}
+        self.assertEqual(by_tid[315209].status, "already_archived")
+        self.assertTrue(by_tid[315209].evidence.get("source_root_followup"))
+        self.assertEqual(by_tid[315209].season_path, f"{show_arc_done}/Season 1")
+        self.assertEqual(by_tid[334352].status, "airing")
+        self.assertEqual(by_tid[334352].season_path, show_upcoming)
+
+    async def test_recalculate_upgrades_legacy_verified_complete_and_reconciles_counts(self):
+        """离线重算将存量 verified_complete 原地升级为 already_archived，且目录对账恒等式成立."""
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from app.api.tasks import _apply_in_place_recalculate
+        from app.core.season_classifier import consolidate_seasons_to_work_records
+        from app.services.gap_fill_tracker import compute_directory_reconciliation
+
+        legacy_rec = SimpleNamespace(
+            id="vc-1",
+            task_id="t1",
+            show_name="PJ ～航空救难团～ (2025) [tmdbid=285009]",
+            show_path="/src/jp/PJ (2025) [tmdbid=285009]",
+            season_path="/src/jp/PJ (2025) [tmdbid=285009]/Season 1",
+            archive_target_path="/dst/jp/PJ (2025) [tmdbid=285009]/Season 1",
+            tmdb_id="285009",
+            season_number=1,
+            total_episodes=9,
+            local_episode_count=0,
+            season_finished=True,
+            status="verified_complete",
+            status_detail="归档正片已齐，源端只留元数据附件，已完成",
+            recognized_episodes_json="[]",
+            duplicate_episodes_json="[]",
+            missing_episodes_json="[]",
+            evidence_json=json.dumps({"dual_archive_info": {"archived_episodes": list(range(1, 10))}}),
+            conflict_json="{}",
+            mapping_json="{}",
+        )
+        dup_dir_a = SimpleNamespace(
+            id="act-1", task_id="t1", show_name="只是营业而已", show_path="/src/jp/只是营业而已 [tmdbid=332803]",
+            season_path="/src/jp/只是营业而已 [tmdbid=332803]/Season 1", archive_target_path="/dst/jp/A/Season 1",
+            tmdb_id="332803", season_number=1, total_episodes=10, local_episode_count=3, season_finished=False,
+            status="airing", status_detail="连载中", recognized_episodes_json="[1,2,3]", duplicate_episodes_json="[]",
+            missing_episodes_json="[]", evidence_json=json.dumps({"directory_group": {"id": "dg-1", "requires_confirm": True}}),
+            conflict_json="{}", mapping_json="{}",
+        )
+        dup_dir_b = SimpleNamespace(
+            id="act-2", task_id="t1", show_name="只是逢场作戏", show_path="/src/jp/只是逢场作戏 [tmdbid=332803]",
+            season_path="/src/jp/只是逢场作戏 [tmdbid=332803]/Season 1", archive_target_path="/dst/jp/B/Season 1",
+            tmdb_id="332803", season_number=1, total_episodes=10, local_episode_count=2, season_finished=False,
+            status="airing", status_detail="连载中", recognized_episodes_json="[1,2]", duplicate_episodes_json="[]",
+            missing_episodes_json="[]", evidence_json=json.dumps({"directory_group": {"id": "dg-1", "requires_confirm": True}}),
+            conflict_json="{}", mapping_json="{}",
+        )
+
+        # 重算前：legacy_rec 为 verified_complete 终态
+        all_rows = [legacy_rec, dup_dir_a, dup_dir_b]
+        active_before = [dup_dir_a, dup_dir_b]
+        w_before, c_before = consolidate_seasons_to_work_records(active_before, {"dg-1"})
+        rec_stats_before = compute_directory_reconciliation(all_rows, active_before, w_before, c_before)
+        self.assertEqual(rec_stats_before["source_dir_count"], 3)
+        self.assertEqual(rec_stats_before["legacy_sidecar_dir_count"], 1)
+        self.assertEqual(rec_stats_before["active_source_dir_count"], 2)
+        self.assertEqual(rec_stats_before["merged_extra_dir_count"], 1)
+        self.assertEqual(rec_stats_before["review_merge_only_seasons"], 1)
+
+        # 执行离线重算后：legacy_rec 升级为 already_archived 纳入待复核清理
+        changed = await _apply_in_place_recalculate(AsyncMock(), legacy_rec, fetch_remote=False)
+        self.assertTrue(changed)
+        self.assertEqual(legacy_rec.status, "already_archived")
+        w_after, c_after = consolidate_seasons_to_work_records(all_rows, {"dg-1"})
+        rec_stats_after = compute_directory_reconciliation(all_rows, all_rows, w_after, c_after)
+        self.assertEqual(rec_stats_after["legacy_sidecar_dir_count"], 0)
+        self.assertEqual(rec_stats_after["active_source_dir_count"], 3)
+        self.assertEqual(c_after["review"], 2)
+        self.assertEqual(c_after["review_clean"], 1)
+        self.assertEqual(rec_stats_after["review_merge_only_seasons"], 1)
+
+    async def test_legal_beat_326139_undated_tmdb_tail_converges_to_douban_9_archive_ready(self):
+        """复现 326139《律政节拍：逆转法庭》：TMDB 11 集含无日期空壳 [10,11]、豆瓣 9 集且本地 1..9 已齐时，初检与离线重算均判定 9/9 archive_ready."""
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from app.api.tasks import _apply_in_place_recalculate
+        from app.core.inspector import _merge_season_sources, run_inspection
+
+        primary = {
+            "total": 11,
+            "finished": False,
+            "season_year": "2026",
+            "broadcast_evidence": {
+                "status": "evidence_pending",
+                "aired_episodes": list(range(1, 10)),
+                "upcoming_episodes": [],
+                "today_scheduled_episodes": [],
+                "undated_episodes": [10, 11],
+            },
+        }
+        secondary = {"total": 9, "finished": False, "bound": False, "douban_id": "38520915"}
+        fused = _merge_season_sources(primary, secondary)
+
+        show_dir = "/src/jp/律政节拍：逆转法庭 (2026) [tmdbid=326139]"
+        s1_dir = f"{show_dir}/Season 1"
+        tree = {
+            show_dir: [{"name": "Season 1", "path": s1_dir, "isDirectory": True, "size": 0}],
+            s1_dir: [
+                {"name": f"Legal.Beat.S01E{i:02d}.1080p.mkv", "path": f"{s1_dir}/Legal.Beat.S01E{i:02d}.1080p.mkv", "isDirectory": False, "size": 1000}
+                for i in range(1, 10)
+            ],
+        }
+        disk = AsyncMock()
+        disk.list_files.side_effect = lambda p, *a, **kw: tree[p]
+        with patch("app.core.inspector._resolve_show_metadata", new=AsyncMock(return_value=(326139, {1: fused}))):
+            res = await run_inspection("t-326139", show_dir, cd2_client=disk, tmdb_client=AsyncMock(), archive_root="/dst", global_source_root="/src")
+
+        self.assertEqual(len(res.seasons), 1)
+        diag = res.seasons[0]
+        self.assertEqual(diag.total_episodes, 9)
+        self.assertEqual(diag.missing_episodes, [])
+        self.assertEqual(diag.status, "archive_ready")
+        self.assertTrue((diag.evidence.get("source_total_conflict") or {}).get("tail_deferred"))
+
+        # 验证已存旧记录（total=11, missing=[1,2,10,11] 但 recognized=[1..9]）执行离线重新核算后立即收敛为 9/9 archive_ready
+        stale_rec = SimpleNamespace(
+            id="cbd8f5", task_id="t1", show_name="律政节拍：逆转法庭 (2026) [tmdbid=326139]",
+            show_path=show_dir, season_path=s1_dir, archive_target_path="/dst/jp/律政节拍/Season 1",
+            tmdb_id="326139", season_number=1, total_episodes=11, local_episode_count=9, season_finished=True,
+            status="download_needed", status_detail="缺失 [1, 2, 10, 11]",
+            recognized_episodes_json=json.dumps(list(range(1, 10))),
+            missing_episodes_json=json.dumps([1, 2, 10, 11]),
+            duplicate_episodes_json="[]",
+            evidence_json=json.dumps({
+                "source_fusion": fused["source_fusion"],
+                "broadcast_evidence": fused["broadcast_evidence"],
+                "source_total_conflict": {"tmdb_total": 11, "douban_total": 9, "effective_total": 11, "tail_deferred": False},
+            }),
+            conflict_json="{}", mapping_json="{}", last_checked_at=None,
+        )
+        with patch("app.api.tasks.get_verified_metadata_snapshot", new=AsyncMock(return_value=fused)), \
+                patch("app.api.tasks.resolve_active_season_mapping", new=AsyncMock(return_value=None)), \
+                patch("app.api.tasks.resolve_active_manual_confirmation", new=AsyncMock(return_value=None)), \
+                patch("app.api.tasks.supersede_changed_identity_records", new=AsyncMock()):
+            ok = await _apply_in_place_recalculate(AsyncMock(), stale_rec, fetch_remote=False)
+        self.assertTrue(ok)
+        self.assertEqual(stale_rec.total_episodes, 9)
+        self.assertEqual(json.loads(stale_rec.missing_episodes_json), [])
+        self.assertEqual(stale_rec.status, "archive_ready")
 
 
 if __name__ == "__main__":
