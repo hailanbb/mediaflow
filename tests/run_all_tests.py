@@ -19,6 +19,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.5.98 综艺七大类异常系统治理、Emby花絮智能命名、站点整季包探针与CD2目录直达回归", "cmd": [sys.executable, "tests/test_v2598_variety_anomalies_and_cd2_links.py"], "type": "python"},
     {"name": "v2.5.97 智能分段完整性识别、免手动自动归档与残缺单分段转缺集回归", "cmd": [sys.executable, "tests/test_v2597_smart_segment_auto_archive.py"], "type": "python"},
     {"name": "v2.5.96 Emby原子写UUID刮削临时文件识别与外层清源闭环回归", "cmd": [sys.executable, "tests/test_v2596_uuid_scrape_temp_cleanup.py"], "type": "python"},
     {"name": "v2.5.95 源目录对账、批量清源防限流与TMDB无日期尾集收敛回归", "cmd": [sys.executable, "tests/test_v2595_reconcile_batch_and_undated_tail.py"], "type": "python"},

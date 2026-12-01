@@ -2427,7 +2427,21 @@
     let currentCategory = 'archive';
     let currentGapView = 'todo';
     let _lastGapTaskId = null;
-    let configRoots = { source_root: '/115/Library_incs/nas', archive_root: '/115/Library_incs/nas.finish' };
+    let configRoots = { source_root: '/115/Library_incs/nas', archive_root: '/115/Library_incs/nas.finish', cd2_url: '' };
+
+    function buildCd2WebUrl(dirPath) {
+      const base = String((configRoots && configRoots.cd2_url) || '').trim().replace(/\/+$/, '');
+      const cleanPath = String(dirPath || '').trim();
+      if (!base || !cleanPath || !cleanPath.startsWith('/')) return '';
+      return `${base}/?path=${encodeURIComponent(cleanPath)}`;
+    }
+
+    function renderCd2DirJumpBtn(dirPath, label = '直达 CD2', titleHint = '') {
+      const url = buildCd2WebUrl(dirPath);
+      if (!url) return '';
+      const tip = titleHint || `在 CloudDrive2 网页端直接打开目录：${dirPath}`;
+      return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(tip)}" class="inline-flex items-center gap-1 ml-1.5 px-2 py-0.5 rounded-md border border-sky-300 dark:border-sky-700/80 bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 hover:border-sky-400 text-[11px] font-medium align-baseline transition-colors no-underline"><i class="fa-solid fa-folder-open text-[10px]"></i><span>${escapeHtml(label)}</span><i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-80"></i></a>`;
+    }
 
     // ── 3. 顶部健康状态指示器 ────────────────────────────────
     async function checkAppVersion() {
@@ -2435,6 +2449,9 @@
       const pageVersion = document.querySelector('meta[name="mediaflow-version"]')?.content || '';
       try {
         const data = await api('/api/system/version', {cache: 'no-store'});
+        if (data && data.cd2_url && configRoots && !configRoots.cd2_url) {
+          configRoots.cd2_url = data.cd2_url;
+        }
         if (badge && data.version) {
           const mismatch = pageVersion && !pageVersion.startsWith('__') && pageVersion !== data.version;
           badge.textContent = mismatch ? `页面 v${pageVersion} / 服务 v${data.version} · 请刷新` : `v${data.version}`;
@@ -6245,8 +6262,9 @@
         const mcTmdbLink = /^\d+$/.test(mcTid)
           ? `<a href="https://www.themoviedb.org/tv/${mcTid}" target="_blank" rel="noopener noreferrer" class="font-mono text-indigo-600 dark:text-indigo-400 hover:underline font-semibold">${escapeHtml(mcTid)} · 查看 TMDB 页面 <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i></a>`
           : `<span class="font-mono">${escapeHtml(mcTid || '未标注')}</span>`;
+        const mcJumpPath = ev.source_root_followup ? (item.raw?.show_path || item.pathA || '') : (item.pathA || '');
         sumEl.innerHTML = `
-          <div><b>当前目录:</b> <span class="font-mono">${escapeHtml(item.pathA || '')}</span></div>
+          <div><b>当前目录:</b> <span class="font-mono">${escapeHtml(item.pathA || '')}</span>${typeof renderCd2DirJumpBtn === 'function' ? renderCd2DirJumpBtn(mcJumpPath, '直达 CD2') : ''}</div>
           <div><b>目录 TMDB ID:</b> ${mcTmdbLink} · <b>季号:</b> <span class="font-mono">${escapeHtml(item.season)}</span> · <b>本轮已识别正片:</b> <span class="font-mono">${escapeHtml(epSpan)}</span></div>
         `;
       }
@@ -8564,14 +8582,38 @@
       const detailForceActionHtml = canForceFromDetail
         ? `<div class="pt-1 flex flex-wrap items-center gap-2"><button type="button" onclick="openForceArchiveFromDetail('${escapeHtml(item.id)}')" class="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 text-xs font-semibold hover:bg-amber-100">已复核无误 · 强制归档</button><span class="text-[11px] text-slate-500">先生成只读搬移清单确认，严格保持同名零覆盖</span></div>`
         : '';
+      const srcDisplayPath = item.pathA || item.raw?.season_path || '未记录';
+      const srcJumpPath = ev.source_root_followup ? (item.raw?.show_path || item.pathA || '') : (item.pathA || item.raw?.season_path || '');
+      const arcDisplayPath = item.pathB || item.raw?.archive_target_path || '待确定';
+      const arcJumpPath = ev.dual_archive_info?.primary_path || item.pathB || item.raw?.archive_target_path || '';
+      const arcHasPhysical = Boolean(ev.dual_archive_info?.primary_path || (ev.dual_archive_info?.archived_episodes && ev.dual_archive_info.archived_episodes.length > 0));
+      const arcJumpHint = arcHasPhysical
+        ? `在 CloudDrive2 网页端直接打开已存在的归档目录：${arcJumpPath}`
+        : `在 CloudDrive2 网页端打开归档目标路径（若尚未执行归档则目录可能尚未创建）：${arcJumpPath}`;
+      const mpPackHtml = (ev.mp_pack_evidence && ev.mp_pack_evidence.count)
+        ? `<div class="text-xs text-indigo-700 dark:text-indigo-300"><b>站点资源核验：</b>MoviePilot 检索到「${escapeHtml(ev.mp_pack_evidence.site || 'PT站点')}」整季包 <b>全${escapeHtml(ev.mp_pack_evidence.count)}${escapeHtml(ev.mp_pack_evidence.unit || '集')}</b>${ev.mp_pack_evidence.sample ? `（参考：${escapeHtml(ev.mp_pack_evidence.sample)}）` : ''}</div>`
+        : '';
+      const extrasPlanList = Array.isArray(ev.emby_extras_plan) ? ev.emby_extras_plan : [];
+      const canNormalizeExtrasNow = extrasPlanList.length > 0 && !['archived', 'source_absent', 'cleaned_redundant'].includes(item.raw?.status || '');
+      const extrasSmartHtml = canNormalizeExtrasNow
+        ? `<div class="text-xs p-2 rounded-lg border border-violet-200 dark:border-violet-800 bg-violet-50/70 dark:bg-violet-950/30 space-y-1">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-violet-800 dark:text-violet-200 font-medium"><i class="fa-solid fa-wand-magic-sparkles mr-1"></i>识别到 ${extrasPlanList.length} 个越界/无集号彩蛋花絮（归档时自动按 Emby 规范移入 <code>extras/</code>，也可立即原地整理）</span>
+              <button type="button" onclick="normalizeSeasonEmbyExtras('${escapeHtml(item.id)}')" class="px-2.5 py-1 rounded-md bg-violet-600 hover:bg-violet-700 text-white text-[11px] font-semibold transition-colors cursor-pointer">按 Emby 规范智能命名花絮</button>
+            </div>
+            <div class="font-mono text-[11px] text-slate-600 dark:text-slate-300 break-all">示例：${escapeHtml(extrasPlanList[0].old_name || '')} → extras/${escapeHtml(extrasPlanList[0].new_name || '')}</div>
+          </div>`
+        : '';
       const summaryHtml = `<div class="p-3 rounded-xl border bg-slate-50 dark:bg-slate-800 space-y-2">
         <div class="font-bold">当前结论</div><div>${escapeHtml(decision)}</div>
         <div class="text-xs"><b>下一步：</b>${escapeHtml(nextStep)}</div>
         <div class="text-xs flex flex-wrap items-center gap-x-1.5 gap-y-1"><span><b>资料收录：</b>${escapeHtml(total)} 集 · <b>播期：</b>${escapeHtml(broadcast)} ·</span> ${tmdbMetaHtml}</div>
         ${ev.review_resolution?.all_distinct_retained ? '<div class="text-xs text-emerald-600">同集独立版本已保留，无需作为重复副本处理。</div>' : ''}
-        <div class="text-xs break-all"><b>源端：</b>${escapeHtml(item.pathA || item.raw?.season_path || '未记录')}</div>
-        <div class="text-xs break-all"><b>归档目标：</b>${escapeHtml(item.pathB || item.raw?.archive_target_path || '待确定')}（目标路径不代表已经归档）</div>
+        ${mpPackHtml}
+        <div class="text-xs break-all"><b>源端：</b>${escapeHtml(srcDisplayPath)}${typeof renderCd2DirJumpBtn === 'function' ? renderCd2DirJumpBtn(srcJumpPath, '直达源目录') : ''}</div>
+        <div class="text-xs break-all"><b>归档目标：</b>${escapeHtml(arcDisplayPath)}（目标路径不代表已经归档）${typeof renderCd2DirJumpBtn === 'function' ? renderCd2DirJumpBtn(arcJumpPath, '直达归档目录', arcJumpHint) : ''}</div>
         ${renderDoubanLookup(lookup, fusion.douban_id, tmdbVerified)}
+        ${extrasSmartHtml}
         ${detailForceActionHtml}
       </div>`;
       bodyEl.innerHTML = summaryHtml + `<details class="mt-3"><summary class="cursor-pointer font-semibold">识别依据、文件与历史记录</summary><div class="mt-3 space-y-3"><div class="text-xs break-words">${escapeHtml(fullDecision)}</div>${parts.join('')}</div></details>`;
@@ -9207,6 +9249,26 @@
         if (tid) await selectTask(tid);
       } catch (err) {
         alert(`核对失败: ${err.message || String(err)}`);
+      }
+    }
+
+    async function normalizeSeasonEmbyExtras(recordId) {
+      if (!recordId) return;
+      if (!confirm('确认按 Emby 官方规范将该季越界/无集号彩蛋花絮智能重命名并移入本季 extras 目录？')) return;
+      try {
+        const res = await api('/api/archive/normalize-season-extras', {
+          method: 'POST',
+          body: JSON.stringify({ season_record_id: recordId }),
+        });
+        document.getElementById('gapFillDetailDialog')?.close();
+        alert(res.message || '已按 Emby 规范完成花絮智能命名');
+        const tid = currentTaskId;
+        const task = taskList.find(t => t.id === tid);
+        if (task) task._seasonsLoaded = false;
+        await loadTasks();
+        if (tid) await selectTask(tid);
+      } catch (err) {
+        alert(`花絮智能命名失败: ${err.message || String(err)}`);
       }
     }
 

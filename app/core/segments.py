@@ -1,8 +1,9 @@
-"""按期号和上下段保留文件覆盖证据（v2.5.45 统一内容单元与无视频/附件分类诊断）。"""
+"""按期号和上下段保留文件覆盖证据（v2.5.45 统一内容单元与无视频/附件分类诊断，v2.5.98 升级流媒体衍生占号并存与期号多段对齐）。"""
 import re
 from collections import defaultdict
 from app.core.episode_parser import (
     detect_segment_part,
+    is_slot_eligible_derivative,
     is_video_file,
     parse_episode,
 )
@@ -96,6 +97,7 @@ def diagnose_periods_structured(
 ) -> dict:
     """结构化分段/期号诊断：明确区分读取结果、无视频/仅附件、子目录、未识别视频与覆盖成功。"""
     numbered = set()
+    slot_derivative_numbers = set()
     explicit = set()
     versions = defaultdict(set)
     part_files = set()
@@ -105,6 +107,8 @@ def diagnose_periods_structured(
     regular_files = []
     regular_episode_files = defaultdict(list)
     explicit_parts_by_period = defaultdict(set)
+    pending_segmented_entries: list[tuple[str, int, int]] = []
+    raw_parts_by_ep_num: dict[int, set[int]] = defaultdict(set)
     subdirs = []
     unrecognized_videos = []
     strm_files = []
@@ -128,26 +132,22 @@ def diagnose_periods_structured(
                 attachment_files.append(fname)
             continue
         ep = parse_episode(fname, item.get("path", ""), item.get("size", 0))
-        if ep.is_extra or ep.is_special or ep.content_kind != "regular":
+        if ep.is_extra or ep.is_special or ep.content_kind != "regular" or ep.episode_numbers == [0]:
             derivative_files.append(item)
+            eligible_slot = (
+                ep.season_number in (None, season)
+                and is_slot_eligible_derivative(ep)
+            )
             for num in ep.episode_numbers:
                 if num > 0:
                     derivative_periods.add(num)
                     if num in norm_ordinals:
                         derivative_periods.add(norm_ordinals[num])
+                    if eligible_slot:
+                        slot_derivative_numbers.add(num)
             continue
         if not ep.episode_numbers or ep.season_number not in (None, season) or ep.file_size_bytes <= 0:
             unrecognized_videos.append(fname)
-            continue
-
-        # 隔离加码/Plus/投递/先导等衍生版本，不污染正片
-        if DERIVATIVE_PATTERN.search(fname) or ep.episode_numbers == [0]:
-            derivative_files.append(item)
-            for num in ep.episode_numbers:
-                if num > 0:
-                    derivative_periods.add(num)
-                    if num in norm_ordinals:
-                        derivative_periods.add(norm_ordinals[num])
             continue
 
         regular_files.append(item)
@@ -163,20 +163,38 @@ def diagnose_periods_structured(
                     " ",
                     fname,
                 )
-                norm_name = re.sub(r"(S\d+E|第\s*)\d+", r"\1#", norm_name, flags=re.I)
+                norm_name = re.sub(r"(S\d+[._\s-]?E|第\s*)\d+", r"\1#", norm_name, flags=re.I)
                 norm_name = re.sub(r"\s+", " ", norm_name).strip()
                 versions[norm_name.casefold()].add(number)
                 part_files.add((number, 0))
                 regular_episode_files[number].append(fname)
             else:
-                m_per = re.search(r"第\s*(\d+)\s*期", fname)
-                p_num = int(m_per[1]) if m_per else norm_ordinals.get(number, number)
-                explicit.add(p_num)
-                if 3 in norm_mapping.get(p_num, []) and re.search(r"第\s*\d+\s*[期集]下", fname):
-                    part = 3
-                part_files.add((p_num, part))
-                explicit_parts_by_period[p_num].add(part)
-                regular_episode_files[p_num].append(fname)
+                raw_parts_by_ep_num[number].add(part)
+                pending_segmented_entries.append((fname, number, part))
+
+    # 判断显式分段文件（如 S01E01-PartA / S01E01-PartB）中的 E 编号本身是否已是期号而非流水集号
+    ep_num_is_direct_period = bool(
+        pending_segmented_entries
+        and (
+            any(len(pts) >= 2 for pts in raw_parts_by_ep_num.values())
+            or (total and total > 0 and max(raw_parts_by_ep_num.keys(), default=0) <= total)
+        )
+    )
+    for fname, number, part in pending_segmented_entries:
+        m_per = re.search(r"第\s*(\d+)\s*期", fname)
+        if m_per:
+            p_num = int(m_per[1])
+        elif ep_num_is_direct_period:
+            p_num = number
+        else:
+            p_num = norm_ordinals.get(number, number)
+        explicit.add(p_num)
+        eff_part = part
+        if 3 in norm_mapping.get(p_num, []) and re.search(r"第\s*\d+\s*[期集]下", fname):
+            eff_part = 3
+        part_files.add((p_num, eff_part))
+        explicit_parts_by_period[p_num].add(eff_part)
+        regular_episode_files[p_num].append(fname)
 
     # 明确区分：存在子目录 / 未识别视频 / STRM / 仅附件 / 空目录（G15, G16）
     if subdirs or unrecognized_videos or strm_files:
@@ -200,9 +218,10 @@ def diagnose_periods_structured(
 
     expected = set(range(1, total + 1)) if total and total > 0 else set()
     detail = f"本季共 {total} 期。"
+    effective_numbered = numbered | slot_derivative_numbers
 
     # 仅见附件或完全无正片视频（非读取失败，G15）
-    if not (numbered or explicit) and not derivative_files:
+    if not (effective_numbered or explicit) and not derivative_files:
         outcome_kind = "attachments_only" if attachment_files else "empty_dir"
         if not finished:
             msg = (
@@ -257,12 +276,15 @@ def diagnose_periods_structured(
             if 1 in got_p and 2 not in got_p and p_no not in numbered:
                 partial_period_nums.add(p_no)
                 partial_notes.append(f"第 {p_no} 期上段已收，下段播期待确认")
-        complete_recognized = sorted(((numbered | explicit) & expected) - partial_period_nums)
+        linear_rec_periods = {
+            norm_ordinals[k] for k in effective_numbered if k in norm_ordinals
+        }
+        complete_recognized = sorted((((effective_numbered | explicit | linear_rec_periods) & expected)) - partial_period_nums)
         airing_detail = detail + f"当前分段资料列出 {len(norm_mapping)} 期，本季仍在连载中，源端文件继续保留。"
         if partial_notes:
             airing_detail += " " + "；".join(partial_notes) + "。"
         if derivative_files:
-            airing_detail += f" 纯享/先导等 {len(derivative_files)} 个非正片文件已单列，不补足正片下段。"
+            airing_detail += f" 纯享/先导等 {len(derivative_files)} 个衍生版本随季保留。"
         return {
             "outcome_kind": "ok",
             "result": ("airing", airing_detail, [], complete_recognized),
@@ -274,11 +296,17 @@ def diagnose_periods_structured(
             "detail": airing_detail,
         }
 
-    # 1. 整期编号解释覆盖
-    direct_covered = {num for num in numbered if num in expected}
+    partial_explicit_only = {
+        p_no
+        for p_no, got_p in explicit_parts_by_period.items()
+        if 1 in got_p and 2 not in got_p and p_no not in numbered
+    }
+
+    # 1. 整期编号解释覆盖（认可纯享/加更/陪看/彩蛋等正片级衍生版本并存或单独覆盖期号，但半期残段不冒充整期）
+    direct_covered = {num for num in (effective_numbered - partial_explicit_only) if num in expected}
     direct_missing = expected - direct_covered
 
-    # 2. 分段流水号解释覆盖
+    # 2. 分段流水号解释覆盖（兼容纯享/加更等在流媒体统一流水号中独立占号）
     linear_covered = set()
     for p in expected:
         req_parts = norm_mapping.get(p, [])
@@ -286,34 +314,9 @@ def diagnose_periods_structured(
             linear_covered.add(p)
         else:
             req_linear_eps = [k for k, v in norm_ordinals.items() if v == p]
-            if req_linear_eps and all(k in numbered for k in req_linear_eps):
+            if req_linear_eps and all(k in effective_numbered for k in req_linear_eps):
                 linear_covered.add(p)
     linear_missing = expected - linear_covered
-
-    # 3. 双重解释均确认缺失 -> period_missing
-    both_missing = sorted((direct_missing & linear_missing) - derivative_periods)
-    if both_missing and norm_ordinals:
-        missing_str = ", ".join(map(str, both_missing))
-        ambig_deriv = sorted((direct_missing & linear_missing) & derivative_periods)
-        extra_note = ""
-        if ambig_deriv:
-            extra_note = f"（另有第 {', '.join(map(str, ambig_deriv))} 期仅见纯享/加更等衍生文件或段数待核对，已暂缓自动补缺）"
-        res_tuple = (
-            "period_missing",
-            detail + f"按期号和分段集号分别核对，两种编号下都缺第 {missing_str} 期。补缺时请按期号选择资源。{extra_note}",
-            both_missing,
-            sorted((numbered | explicit) & expected)
-        )
-        return {
-            "outcome_kind": "ok",
-            "result": res_tuple,
-            "subdirs": [],
-            "unrecognized_videos": [],
-            "strm_files": [],
-            "attachment_files": attachment_files,
-            "derivative_files": derivative_files,
-            "detail": res_tuple[1],
-        }
 
     all_parts = {(n, p) for n, parts in norm_mapping.items() for p in parts}
     explicit_complete = set(norm_mapping) == expected and all_parts <= part_files
@@ -322,10 +325,9 @@ def diagnose_periods_structured(
         and len(norm_ordinals) > total
         and (
             any(numbers == set(norm_ordinals) for numbers in versions.values())
-            or set(norm_ordinals) <= numbered
+            or set(norm_ordinals) <= effective_numbered
         )
     )
-
     direct_confirmed = direct_covered == expected and (
         douban_total == total
         or whole_period_verified
@@ -333,8 +335,36 @@ def diagnose_periods_structured(
     )
 
     if not archive_present and (explicit_complete or linear_complete or direct_confirmed) and all(v != [1] for v in norm_mapping.values()):
-        evidence = "逐期核实了全部上下段" if explicit_complete else ("整期发行版编号齐全" if direct_confirmed else "同一版本的分段编号齐全")
+        if explicit_complete:
+            evidence = "逐期核实了全部上下段"
+        elif direct_confirmed:
+            evidence = "整期发行版编号齐全"
+        else:
+            evidence = "流媒体分集流水号齐全（含纯享/加更等并存或独立占号期）" if (slot_derivative_numbers - numbered) else "同一版本的分段编号齐全"
         res_tuple = ("period_ready", detail + evidence + "，可将整季连同其他版本一起归档。", [], sorted(expected))
+        return {
+            "outcome_kind": "ok",
+            "period_complete": True,
+            "result": res_tuple,
+            "subdirs": [],
+            "unrecognized_videos": [],
+            "strm_files": [],
+            "attachment_files": attachment_files,
+            "derivative_files": derivative_files,
+            "detail": res_tuple[1],
+        }
+
+    # 3. 双重解释均确认缺失 -> period_missing
+    both_missing = sorted(direct_missing & linear_missing)
+    if both_missing and norm_ordinals:
+        missing_str = ", ".join(map(str, both_missing))
+        covered_periods = sorted((direct_covered | linear_covered | explicit) & expected)
+        res_tuple = (
+            "period_missing",
+            detail + f"按期号和分段集号分别核对，两种编号下都缺第 {missing_str} 期。补缺时请按期号选择资源。",
+            both_missing,
+            covered_periods,
+        )
         return {
             "outcome_kind": "ok",
             "result": res_tuple,
@@ -346,28 +376,29 @@ def diagnose_periods_structured(
             "detail": res_tuple[1],
         }
 
-    if explicit_complete or linear_complete:
+    if explicit_complete or linear_complete or direct_confirmed:
         detail += "两库合计已覆盖全季。请比较源端与归档中同号文件的版本。"
+        period_complete_flag = True
     else:
-        direct_gaps = sorted(expected - numbered - explicit)
-        flat_gaps = sorted(set(norm_ordinals) - numbered)
+        period_complete_flag = False
+        direct_gaps = sorted(expected - effective_numbered - explicit)
+        flat_gaps = sorted(set(norm_ordinals) - effective_numbered)
         if direct_covered == expected:
             detail += f"集数口径待核对：已识别第 1–{total} 期编号，暂缺能确认整期版的发行资料（文件已保留，可补充整期/豆瓣条目核对）。"
-        elif direct_covered | derivative_periods >= expected:
-            detail += f"集数口径待核对：已识别 {len(direct_covered)} 期正片，另有期号仅见衍生版本文件已隔离留存。"
         else:
             detail += (
                 f"集数口径待核对：按整期编号尚未看到第 {direct_gaps or '无'} 期；"
                 f"按分段编号未标段文件中尚缺编号 {flat_gaps[:10] or '无'}。"
             )
         if derivative_files:
-            detail += f" 识别到 {len(derivative_files)} 个衍生版本文件已隔离留存。"
+            detail += f" 已保留 {len(derivative_files)} 个纯享/加更等衍生版本文件。"
 
     if samples:
         detail += " 可查看：" + "、".join(samples) + "。"
-    res_tuple = ("period_review", detail, [], sorted((numbered | explicit) & expected))
+    res_tuple = ("period_review", detail, [], sorted((effective_numbered | explicit | linear_covered) & expected))
     return {
         "outcome_kind": "ok",
+        "period_complete": period_complete_flag,
         "result": res_tuple,
         "subdirs": [],
         "unrecognized_videos": [],
@@ -406,6 +437,71 @@ def diagnose_periods(
     return structured.get("result")
 
 
+def count_effective_segmented_units(files: list[dict], season_number: int) -> dict:
+    """统计目录中按期号 + PartA/PartB（或 Part1/Part2）命名的等效集数单元总数。
+
+    适用于 TMDB 按拆分集数给出 total_episodes（如 24 集或 16 集），
+    而本地/归档库按期号命名（如 E01-PartA + E01-PartB ... E12-PartA + E12-PartB 共 24 段，
+    或部分期拆 Part1+Part2、部分期单集累计正好等于 16 段）的场景。
+    """
+    whole_eps: set[int] = set()
+    parts_by_ep: dict[int, set[int]] = defaultdict(set)
+    slot_deriv_eps: set[int] = set()
+
+    for f in (files or []):
+        if f.get("isDirectory"):
+            continue
+        fname = str(f.get("name") or "")
+        if not fname or not is_video_file(fname):
+            continue
+        raw_size = int(f.get("size") or 0)
+        ep_obj = parse_episode(fname, f.get("path", ""), raw_size)
+        if ep_obj.file_size_bytes <= 0 or ep_obj.season_number not in (None, season_number):
+            continue
+        pos_eps = [int(n) for n in (ep_obj.episode_numbers or []) if isinstance(n, int) and n > 0]
+        if not pos_eps:
+            continue
+        if ep_obj.is_extra or ep_obj.is_special or ep_obj.content_kind != "regular":
+            if is_slot_eligible_derivative(ep_obj):
+                slot_deriv_eps.update(pos_eps)
+            continue
+        seg = segment_number(fname)
+        if seg is None or is_story_arc_episode_title_part(fname):
+            whole_eps.update(pos_eps)
+        else:
+            for ep_n in pos_eps:
+                parts_by_ep[ep_n].add(seg)
+
+    all_ep_keys = sorted(whole_eps | set(parts_by_ep.keys()) | slot_deriv_eps)
+    if not all_ep_keys:
+        return {"unit_count": 0, "max_period": 0, "contiguous": False, "has_paired_parts": False, "has_incomplete": False}
+
+    max_p = max(all_ep_keys)
+    contiguous = set(all_ep_keys) == set(range(1, max_p + 1))
+    has_paired = False
+    has_incomplete = False
+    unit_total = 0
+
+    for ep_n in all_ep_keys:
+        pts = parts_by_ep.get(ep_n, set())
+        if len(pts) >= 2 and pts == set(range(1, max(pts) + 1)):
+            has_paired = True
+            unit_total += len(pts)
+        elif pts and ep_n not in whole_eps:
+            has_incomplete = True
+            unit_total += 1
+        else:
+            unit_total += 1
+
+    return {
+        "unit_count": unit_total,
+        "max_period": max_p,
+        "contiguous": contiguous,
+        "has_paired_parts": has_paired,
+        "has_incomplete": has_incomplete,
+    }
+
+
 _NON_STORY_TITLE_TOKENS = {
     "part", "ep", "episode", "vol", "volume", "chapter", "ver", "version", "edition",
     "complete", "vip", "svip", "extended", "uncut", "cut", "plus", "extra", "pure",
@@ -427,7 +523,7 @@ def is_story_arc_episode_title_part(filename: str) -> bool:
         return False
 
     stem = re.sub(r"\.[^.]+$", "", filename or "")
-    se_matches = list(re.finditer(r"[Ss]\d{1,2}[Ee]\d{1,4}(?:-[Ee]?\d{1,4})?", stem))
+    se_matches = list(re.finditer(r"[Ss]\d{1,2}[._\s-]?[Ee]\d{1,4}(?:-[Ee]?\d{1,4})?", stem))
     if not se_matches:
         return False
 
@@ -468,17 +564,7 @@ def analyze_regular_segment_integrity(
     *,
     require_positive_size: bool = False,
 ) -> dict:
-    """统一核验季内正片视频的分段完整性（全自动免人工干预引擎 · v2.5.97）。
-
-    自动放行以下 4 类合法分段形态：
-    1. 衍生/花絮/附件分段（加更、福利局、纯享、彩蛋、Extra、Plus 及 .nfo/.jpg）：不影响正片完整性；
-    2. 整集兜底共存（同集既有无分段完整正片，又保留 Part1/Part2 分段版本）；
-    3. 成套连续分段配齐（同集内含 Part1+Part2[+Part3] 从 1 起连续多段，或跨相邻集 E01->Part1, E02->Part2 顺序成对）；
-    4. 分集英文篇章副标题（如 S16E18.Finale.Part.2 / S03E08.Elevation.Part.1 独立成集）。
-
-    自动检出真正残缺的孤立单分段（如 E01 仅有 S03E01-part4 而无整集、无 Part1..3）：
-    返回 incomplete_episodes 供初检/重算/归档预检自动转入「缺集待补」寻源补齐。
-    """
+    """统一核验季内正片视频的分段完整性（全自动免人工干预引擎 · v2.5.97）。"""
     has_any_segment_tag = False
     whole_eps: set[int] = set()
     story_arc_eps: set[int] = set()
@@ -625,5 +711,3 @@ def analyze_regular_segment_integrity(
         "unnumbered_segment_files": unnumbered_seg_files,
         "summary_note": summary_note,
     }
-
-

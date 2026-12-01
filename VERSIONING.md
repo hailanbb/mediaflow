@@ -1,5 +1,27 @@
 # MediaFlow 版本管理
 
+## v2.5.98（2026-12-01）
+
+- **「异常剧集 · 综艺全场景」七大类异常根因治理、Emby 花絮智能命名、MoviePilot 站点整季包探针与 CloudDrive2 目录一键直达**：
+  - **1. 点分隔集号识别与英文片名防误吸花絮（`app/core/episode_parser.py`）**：
+    - 复盘《17号音乐仓库 (2023) `[tmdbid=224983]`》S03 归档库实存 10 集却提示「归档库已核实 6/10 集，缺 [7, 8, 9, 10]」根因：`E07–E10` 采用 `No.17.Live.House.2025.S03.E07` 点分隔集号，旧正则未识别 `S03.E07` 导致英文片名 `Live.House` 残留并误中 `Live -> is_extra=True`；
+    - 全面升级 `_EPISODE_PATTERNS` 与 `se_matches` 兼容 `S03.E07 / S03_E07 / S03-E07` 分隔写法，同时在剥离剧名后单独提取双 `SxxExx` 之间的中文衍生提示（如 `彩蛋`、`超前营业`、`纯享`），彻底消除英文片名误吸并保持中文衍生标记零漏识。
+  - **2. 归档库 `PartA/PartB` 分段单元折算与去除 `segmented` 阻塞（`app/core/segments.py`、`app/core/inspector.py`、`app/api/tasks.py`）**：
+    - 复盘《一年一度喜剧大赛 (2021) `[tmdbid=136503]`》S01/S02、《灿烂的市集 `[tmdbid=298626]`》S01、《你好，种地少年 `[tmdbid=238136]`》S03、《恰好去远方》S02、《我们恋爱吧》S06 卡在 `archive_check` 的根因；
+    - 新增 `count_effective_segmented_units` 自动折算归档库成对 `PartA+PartB / Part1+Part2` 等效集数单元（如 `12×2=24` 对齐官方 `24` 集），同步对归档目录执行 `diagnose_periods_structured` 期段核验，并移除 `already_archived` 判定的 `and not segmented` 历史枷锁；打通单季远程重查对「源端全剧目录已外部移删」及「仅剩无季剧根外壳」的自动对账结案（`source_absent` / `already_archived`）。
+  - **3. 越界彩蛋／花絮自动按 Emby 官方规范智能重命名至 `extras` 目录（`app/core/episode_parser.py`、`app/core/auxiliary_inventory.py`、`app/core/inspector.py`、`app/api/archive.py`、`frontend/index.html`）**：
+    - 针对《一见你就笑 (2025) `[tmdbid=289210]`》S01 正片 20 集齐全但附带 `S01E25...彩蛋...Egg.mp4` 被报越界待核实的问题：新增 `build_emby_extra_filename` / `build_emby_extra_companion_name` 及 `is_emby_extra_subdir`（原生认可 `extras / specials / behind the scenes` 等 Emby 官方花絮子目录）；
+    - 正片齐全时越界/无集号彩蛋花絮不再阻塞进入「齐全可归档」，归档执行时自动创建 `Season X/extras/`、剥离误导性的 `S01E25` 集号智能重命名为 `剧名 - 彩蛋25 - ...`（同步迁移缩略图/字幕并清除错误的越界集号 `.nfo`），详情弹窗同时提供 **「按 Emby 规范智能命名花絮」** 一键原地整理按钮。
+  - **4. MoviePilot PT 站点整季包完结与期数自动探针（`app/core/inspector.py`）**：
+    - 针对《一起开麦吧 (2025) `[tmdbid=302997]`》S01、《话说山海》S01、《炸裂吧！女孩》S01 等 TMDB/豆瓣缺失分集排播日期导致 `播期：待核实` 的综艺：新增 `_probe_mp_season_pack_evidence` 与 `_parse_mp_season_pack_torrents`；
+    - 仅在 `evidence_pending` 或无总集数时按需检索 MoviePilot 站点资源（如观众、馒头等），严格过滤单集散种、跨季合集与连载种子，精准提取 `全10期 / 全15集 / S01 Complete` 整季包共识，自动核实完结状态并收敛虚高无日期集数，驱动条目直入「缺集待补」或「齐全可归档」。
+  - **5. 流媒体流水号「纯享／加更／陪看／超前营业」并存与独立占号识别 + 中文拼音混合发行名桥接（`app/core/episode_parser.py`、`app/core/segments.py`、`app/core/inspector.py`、`app/core/identity_resolver.py`）**：
+    - 解决《令人心动的offer》S07、《现在就出发》S02、《地球超新鲜》S01 等流媒体按统一流水号编排（部分集号由 `纯享 Pure / 陪看 Watch / 加更 Plus` 独立占据或与正片并存）误报「另有期号仅见衍生版本文件已隔离留存」的问题，同时严守短预告／零碎切片（`Trailer/Clip/花絮`）与半期残段防误充正片底线；
+    - 新增 TMDB 原始未剥离分集总数对齐（修复《快乐老友记》S02 `E07 超前营业` + `E11 加更` 共 `15/15` 集被误报缺 `E11` 且越界 `[14, 15]`），并升级 `_titles_compatible` 支持同目录「中文+拼音」簇与英文译名簇自动桥接（消除《种地吧》S01、《一饭封神》S01、《至爱的亲爱的》S01 伪冲突）。
+  - **6. 详情与手动复核弹窗新增 CloudDrive2 目录一键直达按钮（`app/api/system.py`、`frontend/index.html`）**：
+    - `/api/system/config/roots` 与 `/api/system/version` 安全透出脱敏 `cd2_url`（严禁暴露 `cd2_token`）；在「查看详情」弹窗的 **源端：**、**归档目标：** 行尾及「手动复核」弹窗的 **当前目录:** 行尾新增 **「直达源目录」／「直达归档目录」／「直达 CD2」** 跳转按钮（精确编码 `/?path=...`），一键新标签页直达对应网盘目录。
+  - **7. 新增专项回归测试与方案文档升级**：新增 `tests/test_v2598_variety_anomalies_and_cd2_links.py` 并注册至 `tests/run_all_tests.py`；升级《MediaFlow异常剧集模块需求与交互方案》至 `v2.5.98`。
+
 ## v2.5.97（2026-12-01，已同步 GitHub）
 
 - **「齐全可归档 · 初检／归档全链路」智能分段完整性自动核验放行与残缺单分段自动转入「缺集待补」免手动闭环**：
@@ -707,7 +729,7 @@ v2.5.37 修复候选资料误报与异常列表连载条目操作不一致：
 2. 旧候选资料误报经只读重算转为「作品资料待核实」，保留原 ID 和实际集号；真实文件显式 ID 冲突及已确认映射继续按原规则处理。
 3. 异常列表里的连载目录组仍保持异常主分类，同时携带连载保护状态和多目录合并进度；隐藏不可用的「已手动处理」，主操作直达「确认目录」，并提供只读「重新核查」。
 4. 重新核查覆盖同卡所有关联目录，核查失败保留旧判断；扫描中阻止并发核算。修复核查异常路径引用未定义日志对象的问题。
-5. 上述规则当时整合入 v2.5.39 方案，原 v2.5.34 方案已更名；现行规则见 [异常剧集模块需求与交互方案 v2.5.45](MediaFlow异常剧集模块需求与交互方案-v2.5.95.md)，后续修订已替代部分旧交互。本次历史实现的验证范围与环境限制详见 [修正说明](MediaFlow异常误报与连载条目操作修正-v2.5.37.md)。
+5. 上述规则当时整合入 v2.5.39 方案，原 v2.5.34 方案已更名；现行规则见 [异常剧集模块需求与交互方案 v2.5.45](MediaFlow异常剧集模块需求与交互方案-v2.5.98.md)，后续修订已替代部分旧交互。本次历史实现的验证范围与环境限制详见 [修正说明](MediaFlow异常误报与连载条目操作修正-v2.5.37.md)。
 
 v2.5.36 重点落实《MediaFlow连载留源模块需求与交互方案-v2.5.34.md》全部优化规范（覆盖 L01–L12 验收场景）：
 1. **季级播出证据扩充与 180 天/旧布尔推定解耦（`app/core/inspector.py` + `app/core/segments.py`）**：

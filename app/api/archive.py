@@ -428,17 +428,230 @@ async def _migrate_specials_to_season_0(
     return remaining_contents, moved_names
 
 
+def _identify_emby_extras_in_season(
+    contents: list[dict],
+    show_name: str,
+    season_number: int,
+    total_episodes: int | None,
+) -> dict[str, Any]:
+    """只读识别季内越界/无集号彩蛋花絮（如 S01E25 彩蛋，不含已由 Season 0 处理的 E00），生成 Emby extras 规范命名计划。"""
+    from app.core.episode_parser import build_emby_extra_companion_name, build_emby_extra_filename
+
+    tot = int(total_episodes or 0)
+    extra_videos: list[dict[str, Any]] = []
+    for f in contents:
+        if f.get("isDirectory"):
+            continue
+        fname = str(f.get("name") or "")
+        if not fname or not is_video_file(fname):
+            continue
+        parsed = parse_episode(fname, f.get("path", ""), int(f.get("size") or 0))
+        if parsed.season_number not in (None, season_number):
+            continue
+        if not (parsed.is_extra or parsed.is_special) or (0 in (parsed.episode_numbers or [])):
+            continue
+        is_overflow_extra = bool(tot > 0 and parsed.episode_numbers and any(n > tot for n in parsed.episode_numbers))
+        is_unnumbered_extra = not parsed.episode_numbers
+        if is_overflow_extra or is_unnumbered_extra:
+            new_vname = build_emby_extra_filename(fname, show_name, parsed)
+            extra_videos.append({
+                "entry": f,
+                "old_name": fname,
+                "new_name": new_vname,
+                "parsed": parsed,
+            })
+
+    if not extra_videos:
+        return {
+            "extra_plans": [],
+            "stale_nfos": [],
+            "remaining_contents": list(contents),
+        }
+
+    handled_paths_or_names: set[str] = set()
+    extra_plans: list[dict[str, Any]] = []
+    stale_nfos: list[dict[str, Any]] = []
+
+    for ev_info in extra_videos:
+        v_entry = ev_info["entry"]
+        old_vname = ev_info["old_name"]
+        new_vname = ev_info["new_name"]
+        handled_paths_or_names.add(v_entry.get("path") or old_vname)
+        companions: list[dict[str, Any]] = []
+        for cf in contents:
+            if cf.get("isDirectory") or cf is v_entry:
+                continue
+            cf_name = str(cf.get("name") or "")
+            if not cf_name or is_video_file(cf_name):
+                continue
+            if companion_matches_video(cf_name, old_vname):
+                handled_paths_or_names.add(cf.get("path") or cf_name)
+                if cf_name.lower().endswith(".nfo"):
+                    stale_nfos.append(cf)
+                else:
+                    companions.append({
+                        "entry": cf,
+                        "old_name": cf_name,
+                        "new_name": build_emby_extra_companion_name(cf_name, old_vname, new_vname),
+                    })
+        extra_plans.append({
+            "video_entry": v_entry,
+            "old_name": old_vname,
+            "new_name": new_vname,
+            "companions": companions,
+        })
+
+    remaining_contents = [
+        f for f in contents
+        if (f.get("path") or f.get("name", "")) not in handled_paths_or_names
+    ]
+    return {
+        "extra_plans": extra_plans,
+        "stale_nfos": stale_nfos,
+        "remaining_contents": remaining_contents,
+    }
+
+
+async def _migrate_or_normalize_emby_extras(
+    cd2: CloudDrive2Client,
+    contents: list[dict],
+    source_season_path: str,
+    target_season_path: str,
+    show_name: str,
+    season_number: int,
+    total_episodes: int | None,
+) -> dict[str, Any]:
+    """将季内越界/无集号彩蛋花絮移入 {target_season_path}/extras 并按 Emby 官方规范重命名。"""
+    from app.core.auxiliary_inventory import is_emby_extra_subdir
+
+    plan_info = _identify_emby_extras_in_season(contents, show_name, season_number, total_episodes)
+    extra_plans = plan_info["extra_plans"]
+    stale_nfos = plan_info["stale_nfos"]
+    existing_src_extras_dirs = [
+        d for d in contents
+        if d.get("isDirectory")
+        and is_emby_extra_subdir(str(d.get("name") or ""))
+        and normalize_dir_path(source_season_path) != normalize_dir_path(target_season_path)
+    ]
+
+    if not extra_plans and not existing_src_extras_dirs:
+        return {"moved_extras": [], "remaining_contents": list(contents)}
+
+    extras_dir = f"{target_season_path.rstrip('/')}/extras"
+    await cd2.mkdir(extras_dir)
+    try:
+        existing_in_extras = await cd2.list_files(extras_dir, force_refresh=True)
+    except Exception:
+        existing_in_extras = []
+    taken_names = {
+        str(x.get("name") or "").lower()
+        for x in existing_in_extras
+        if not x.get("isDirectory") and x.get("name")
+    }
+
+    def _dedup_extra_name(desired: str) -> str:
+        if desired.lower() not in taken_names:
+            taken_names.add(desired.lower())
+            return desired
+        stem, ext = os.path.splitext(desired)
+        idx = 2
+        while f"{stem} ({idx}){ext}".lower() in taken_names:
+            idx += 1
+        final_n = f"{stem} ({idx}){ext}"
+        taken_names.add(final_n.lower())
+        return final_n
+
+    moved_extras: list[dict[str, str]] = []
+    all_video_ok = True
+
+    for ep_plan in extra_plans:
+        v_ent = ep_plan["video_entry"]
+        old_vname = ep_plan["old_name"]
+        src_vpath = (
+            f"{target_season_path.rstrip('/')}/{old_vname}"
+            if normalize_dir_path(source_season_path) == normalize_dir_path(target_season_path)
+            else (v_ent.get("path") or f"{source_season_path.rstrip('/')}/{old_vname}")
+        )
+        final_vname = _dedup_extra_name(ep_plan["new_name"])
+        mv_res = await cd2.move_file(src_vpath, extras_dir, skip_existing=True)
+        if not mv_res.get("success", True):
+            all_video_ok = False
+            log.warning("移动彩蛋花絮至 extras 失败: %s -> %s", src_vpath, mv_res.get("errorMessage"))
+            continue
+        moved_in_extras_path = f"{extras_dir}/{old_vname}"
+        if final_vname != old_vname:
+            await cd2.rename_file(moved_in_extras_path, final_vname)
+        moved_extras.append({"old_name": old_vname, "new_name": final_vname, "target_dir": extras_dir})
+
+        for comp in ep_plan["companions"]:
+            c_ent = comp["entry"]
+            old_cname = comp["old_name"]
+            src_cpath = (
+                f"{target_season_path.rstrip('/')}/{old_cname}"
+                if normalize_dir_path(source_season_path) == normalize_dir_path(target_season_path)
+                else (c_ent.get("path") or f"{source_season_path.rstrip('/')}/{old_cname}")
+            )
+            stem_v, _ = os.path.splitext(final_vname)
+            _, ext_c = os.path.splitext(comp["new_name"])
+            is_thumb = old_cname.lower().endswith("-thumb" + ext_c.lower())
+            final_cname = _dedup_extra_name(f"{stem_v}-thumb{ext_c}" if is_thumb else f"{stem_v}{ext_c}")
+            try:
+                cmv = await cd2.move_file(src_cpath, extras_dir, skip_existing=True)
+                if cmv.get("success", True) and final_cname != old_cname:
+                    await cd2.rename_file(f"{extras_dir}/{old_cname}", final_cname)
+            except Exception as c_err:
+                log.warning("迁移花絮伴生文件 %s 异常: %s", old_cname, c_err)
+
+    # 跨库增量合并时，若源季已有 extras/ 子目录，一并迁入目标季 extras/
+    for src_ext_d in existing_src_extras_dirs:
+        src_ext_path = src_ext_d.get("path") or f"{source_season_path.rstrip('/')}/{src_ext_d.get('name')}"
+        try:
+            sub_items = await cd2.list_files(src_ext_path, force_refresh=True)
+            for si in sub_items:
+                if si.get("isDirectory"):
+                    continue
+                si_path = si.get("path") or f"{src_ext_path}/{si.get('name')}"
+                await cd2.move_file(si_path, extras_dir, skip_existing=True)
+            rem_sub = await cd2.list_files(src_ext_path, force_refresh=True)
+            if not rem_sub:
+                await cd2.delete_file(src_ext_path)
+        except Exception as sub_err:
+            log.warning("合并源季已有花絮目录 %s 异常: %s", src_ext_path, sub_err)
+
+    # 核实目标 extras 目录已就位后，清理源季旧越界集号 NFO（防止错误 <episode> 干扰刮削）
+    if all_video_ok and stale_nfos:
+        for nfo_ent in stale_nfos:
+            nfo_name = nfo_ent.get("name", "")
+            nfo_path = (
+                f"{target_season_path.rstrip('/')}/{nfo_name}"
+                if normalize_dir_path(source_season_path) == normalize_dir_path(target_season_path)
+                else (nfo_ent.get("path") or f"{source_season_path.rstrip('/')}/{nfo_name}")
+            )
+            try:
+                await cd2.delete_file(nfo_path)
+            except Exception:
+                pass
+
+    rem_after = [
+        d for d in plan_info["remaining_contents"]
+        if d not in existing_src_extras_dirs
+    ]
+    return {"moved_extras": moved_extras, "remaining_contents": rem_after}
+
+
 def _find_cross_season_or_unisolated_items(
     regular_contents: list[dict],
     season_number: int,
     is_flat_show: bool,
 ) -> list[str]:
     """检查源目录是否存在跨季文件或平铺剧根未隔离的子目录 (A07)。"""
+    from app.core.auxiliary_inventory import is_emby_extra_subdir
+
     offending: list[str] = []
     for f in regular_contents:
         fname = f.get("name", "")
         if f.get("isDirectory"):
-            if is_flat_show:
+            if is_flat_show and not is_emby_extra_subdir(fname):
                 offending.append(f"子目录:{fname}")
             continue
         if is_video_file(fname):
@@ -1387,7 +1600,11 @@ async def preview_archive(
                     target_parent_files = []
 
             spec_info = _identify_specials_in_season(contents, norm_target_parent, target_parent_files)
-            regular_contents = spec_info["regular_contents"]
+            emby_extras_preview = _identify_emby_extras_in_season(
+                spec_info["regular_contents"], rec.show_name, rec.season_number, rec.total_episodes
+            )
+            regular_contents = emby_extras_preview["remaining_contents"]
+            emby_extra_plans = emby_extras_preview["extra_plans"]
             special_files_to_move = spec_info["special_files_to_move"]
             target_s0_path = spec_info["target_s0_path"]
             candidate_s0_dirs = spec_info["candidate_s0_dirs"]
@@ -1738,6 +1955,15 @@ async def preview_archive(
                 sp_vid_count = sum(1 for x in item_plan["special_files_to_move"] if x.get("is_video"))
                 summary_lines.append(
                     f"• 先导特辑分流：{sp_vid_count} 部特辑（共 {len(item_plan['special_files_to_move'])} 个文件）将移入 {item_plan['specials_target_path']}"
+                )
+            if emby_extra_plans:
+                sample_extra = emby_extra_plans[0]
+                item_plan["emby_extras_to_normalize"] = [
+                    {"old_name": ep_p["old_name"], "new_name": ep_p["new_name"], "target_subdir": "extras"}
+                    for ep_p in emby_extra_plans
+                ]
+                summary_lines.append(
+                    f"• 彩蛋花絮智能命名：{len(emby_extra_plans)} 部越界/无集号花絮将按 Emby 规范移入 extras 目录（如 {sample_extra['new_name']}）"
                 )
             if item_plan["expected_retained"]:
                 ret_names = ", ".join(x["name"] for x in item_plan["expected_retained"][:3])
@@ -2180,11 +2406,14 @@ async def execute_archive(
                                 season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="retry_preview"))
                                 continue
 
-                        # 1. 只读识别先导特辑与常规内容（严禁在冲突检查前写入！）
+                        # 1. 只读识别先导特辑、越界彩蛋花絮与常规内容（严禁在冲突检查前写入！）
                         spec_info = _identify_specials_in_season(
                             contents, target_parent, target_parent_files_cache or []
                         )
-                        regular_contents = spec_info["regular_contents"]
+                        exec_emby_extras = _identify_emby_extras_in_season(
+                            spec_info["regular_contents"], rec.show_name, rec.season_number, rec.total_episodes
+                        )
+                        regular_contents = exec_emby_extras["remaining_contents"]
                         special_files_to_move = spec_info["special_files_to_move"]
                         target_s0_path = spec_info["target_s0_path"]
                         candidate_s0_dirs = spec_info["candidate_s0_dirs"]
@@ -2381,7 +2610,18 @@ async def execute_archive(
                         if existing_season:
                             log.info("发现目标归档库已存在同季目录: %s，启动季内文件级增量合并通道 (F08)", existing_season_path)
                             try:
-                                # 重新基于剥离完合并保留与 E00 特辑后的最新 contents 计算精确执行清单
+                                ext_mig = await _migrate_or_normalize_emby_extras(
+                                    cd2=cd2,
+                                    contents=contents,
+                                    source_season_path=source_season_path,
+                                    target_season_path=existing_season_path,
+                                    show_name=rec.show_name,
+                                    season_number=rec.season_number,
+                                    total_episodes=rec.total_episodes,
+                                )
+                                contents = ext_mig["remaining_contents"]
+                                moved_emby_extras = ext_mig["moved_extras"]
+                                # 重新基于剥离完合并保留、E00 特辑与 Emby 花絮后的最新 contents 计算精确执行清单
                                 active_merge_plan = _plan_cross_library_incremental_merge(
                                     contents,
                                     dest_season_files,
@@ -2833,12 +3073,33 @@ async def execute_archive(
                                     )
                                     continue
 
+                        moved_emby_extras_8b: list[dict[str, str]] = []
+                        if exec_emby_extras.get("extra_plans"):
+                            try:
+                                ext_res_8b = await _migrate_or_normalize_emby_extras(
+                                    cd2=cd2,
+                                    contents=contents,
+                                    source_season_path=actual_target_season,
+                                    target_season_path=actual_target_season,
+                                    show_name=rec.show_name,
+                                    season_number=rec.season_number,
+                                    total_episodes=rec.total_episodes,
+                                )
+                                moved_emby_extras_8b = ext_res_8b.get("moved_extras") or []
+                            except Exception as ext_8b_err:
+                                log.warning("%s S%02d 归档后整理 Emby 花絮子目录异常: %s", rec.show_name, rec.season_number, ext_8b_err)
+
                         success_count += 1
                         rec.status = "archived"
+                        extra_suffix = (
+                            f"（含 {len(moved_emby_extras_8b)} 部彩蛋/花絮已按 Emby 规范智能命名至 extras 目录）"
+                            if moved_emby_extras_8b
+                            else ""
+                        )
                         rec.status_detail = (
-                            f"已成功归档至 {actual_target_season}（人工复核强制归档）"
+                            f"已成功归档至 {actual_target_season}{extra_suffix}（人工复核强制归档）"
                             if is_force
-                            else f"已成功归档至 {actual_target_season}"
+                            else f"已成功归档至 {actual_target_season}{extra_suffix}"
                         )
                         rec.archive_target_path = actual_target_season
                         affected_tasks.add(rec.task_id)
@@ -6155,6 +6416,91 @@ async def stop_recommended_batch_plan(job_id: str) -> dict[str, Any]:
         batch_journal.save(job["plan_id"], plan)
         job["message"] = "已请求停止；当前步骤核验结束后停止，已完成结果保留"
     return _build_recommended_job_snapshot(job)
+
+
+class NormalizeSeasonExtrasRequest(BaseModel):
+    season_record_id: str
+
+
+@router.post("/normalize-season-extras")
+async def normalize_season_emby_extras(
+    body: NormalizeSeasonExtrasRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """一键将源季内越界/无集号彩蛋花絮（如 S01E25 彩蛋）按 Emby 官方规范重命名并归入本季 extras 目录，随后局部刷新该季状态。"""
+    rec = await db.get(SeasonRecord, body.season_record_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="未找到对应的剧季记录")
+
+    settings = get_settings()
+    norm_source_root = posixpath.normpath(settings.source_root.rstrip("/")) if settings.source_root else ""
+    norm_season = posixpath.normpath((rec.season_path or "").rstrip("/"))
+    if not norm_source_root or not (norm_season.startswith(norm_source_root + "/") and norm_season != norm_source_root):
+        raise HTTPException(status_code=400, detail="源季路径不在受控源库范围内，安全拦截")
+
+    cd2 = CloudDrive2Client()
+    try:
+        try:
+            contents = await cd2.list_files(norm_season, force_refresh=True)
+        except Exception as read_err:
+            raise HTTPException(status_code=503, detail=f"读取源季目录失败: {read_err}") from read_err
+
+        spec_info = _identify_specials_in_season(contents, "", [])
+        plan_info = _identify_emby_extras_in_season(
+            spec_info["regular_contents"], rec.show_name, rec.season_number, rec.total_episodes
+        )
+        if not plan_info["extra_plans"]:
+            return {
+                "ok": True,
+                "moved_count": 0,
+                "moved_extras": [],
+                "message": "当前季目录未检测到需要按 Emby 规范智能命名的越界/无集号彩蛋花絮",
+            }
+
+        mig_res = await _migrate_or_normalize_emby_extras(
+            cd2=cd2,
+            contents=spec_info["regular_contents"],
+            source_season_path=norm_season,
+            target_season_path=norm_season,
+            show_name=rec.show_name,
+            season_number=rec.season_number,
+            total_episodes=rec.total_episodes,
+        )
+        moved_list = mig_res.get("moved_extras") or []
+        db.add(
+            OperationLog(
+                task_id=rec.task_id,
+                season_record_id=rec.id,
+                action="normalize_emby_extras",
+                status="completed",
+                detail_json=json.dumps(
+                    {
+                        "show": rec.show_name,
+                        "season": rec.season_number,
+                        "season_path": norm_season,
+                        "moved_extras": moved_list,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+
+        # 原地重新核验本季状态
+        from app.api.tasks import _apply_in_place_recalculate
+        await _apply_in_place_recalculate(db, rec, fetch_remote=True)
+        summary = await _refresh_task_summary(rec.task_id, db) if rec.task_id else {}
+        await db.commit()
+        return {
+            "ok": True,
+            "moved_count": len(moved_list),
+            "moved_extras": moved_list,
+            "status": rec.status,
+            "status_detail": rec.status_detail,
+            "summary": summary,
+            "message": f"已按 Emby 规范智能命名并移入 extras 目录（共 {len(moved_list)} 部花絮/彩蛋）",
+        }
+    finally:
+        await cd2.close()
 
 
 # 用户主动放弃缺集季与归档已齐清源分离，旧接口门禁不放宽。

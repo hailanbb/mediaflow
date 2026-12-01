@@ -381,6 +381,12 @@ def _titles_compatible(title_a: str, known_norms: set[str]) -> bool:
         return True
     na_stripped = strip_leading_article(na)
     candidates_a = {na, na_stripped, normalize_title_token(title_a.replace('[', ' ').replace(']', ' '))}
+    cjk_runs = [seg for seg in re.findall(r"[\u4e00-\u9fff]+", title_a) if len(seg) >= 3]
+    if cjk_runs:
+        candidates_a.update(normalize_title_token(seg) for seg in cjk_runs)
+        joined_cjk = normalize_title_token("".join(cjk_runs))
+        if len(joined_cjk) >= 3:
+            candidates_a.add(joined_cjk)
     latin_a = normalize_title_token(_extract_latin_core(title_a))
     if latin_a and len(latin_a) >= 3:
         candidates_a.add(latin_a)
@@ -419,6 +425,7 @@ def analyze_season_release_signals(
     title_files_by_norm: dict[str, list[str]] = {}
     title_eps_by_norm: dict[str, set[int]] = {}
     title_lineages_by_norm: dict[str, set[str]] = {}
+    title_all_prefixed_by_norm: dict[str, bool] = {}
     unverified_catalog_prefixes: list[str] = []
     ep_title_hints: dict[int, str] = {}
     years_seen: list[int] = []
@@ -442,7 +449,8 @@ def analyze_season_release_signals(
         parsed = ep_by_path.get(path) or _parse_ep_fallback(name, path, int(item.get("size") or 0))
         file_ep_nums = {int(e) for e in (parsed.episode_numbers if parsed else []) if isinstance(e, int) and e > 0}
         cat_pref = str(clue.get("catalog_prefix") or "").strip()
-        if cat_pref and known_norms and not _titles_compatible(cat_pref, known_norms):
+        pref_verified = bool(cat_pref and known_norms and _titles_compatible(cat_pref, known_norms))
+        if cat_pref and known_norms and not pref_verified:
             if cat_pref not in unverified_catalog_prefixes:
                 unverified_catalog_prefixes.append(cat_pref)
         for fid in clue.get("file_tmdb_ids") or []:
@@ -463,6 +471,7 @@ def analyze_season_release_signals(
                 release_titles.setdefault(norm_rt, rtitle)
                 title_files_by_norm.setdefault(norm_rt, []).append(name)
                 title_eps_by_norm.setdefault(norm_rt, set()).update(file_ep_nums)
+                title_all_prefixed_by_norm[norm_rt] = title_all_prefixed_by_norm.get(norm_rt, True) and pref_verified
                 lin_set = title_lineages_by_norm.setdefault(norm_rt, set())
                 r_grp = str(clue.get("release_group") or "").strip()
                 if r_grp:
@@ -485,9 +494,6 @@ def analyze_season_release_signals(
     release_title_bridged = False
 
     # 同季同源分集切换罗马音/外文译名桥接：
-    # 当目录带明确有效 TMDB ID、无文件级异作品 ID 冲突、前缀一致，且至少一簇发行名已匹配官方标题/别名，
-    # 其余簇与已验证簇集号严格互补不重叠、并共享相同发布组或流媒体平台来源时（如 moupapa E01-E02 + Thats.Enough.Dad E03-E06 均来自 friDay/MWeb），
-    # 确认属于同一作品在中途切换译名写法，自动桥接免误报混放。
     has_explicit_work_id = bool(
         (primary_tid and primary_tid.isdigit())
         or re.search(r"\[tmdbid[=:]\d+\]", show_name or "", re.I)
@@ -500,7 +506,6 @@ def analyze_season_release_signals(
         and len(distinct_file_tmdb_ids) < 2
         and not unverified_catalog_prefixes
     ):
-        # 重建每个聚合簇对应的成员 norm、集号集合、来源签名与已验证标记
         cluster_meta: list[dict[str, Any]] = []
         for rep in clustered_titles:
             members = [
@@ -513,10 +518,12 @@ def analyze_season_release_signals(
             c_lin: set[str] = set()
             c_files: list[str] = []
             c_verified = False
+            c_all_prefixed = bool(members)
             for m_norm in members:
                 c_eps |= title_eps_by_norm.get(m_norm, set())
                 c_lin |= title_lineages_by_norm.get(m_norm, set())
                 c_files.extend(title_files_by_norm.get(m_norm, []))
+                c_all_prefixed = c_all_prefixed and bool(title_all_prefixed_by_norm.get(m_norm, False))
                 if _titles_compatible(release_titles[m_norm], known_norms):
                     c_verified = True
             cluster_meta.append({
@@ -525,6 +532,7 @@ def analyze_season_release_signals(
                 "lineages": c_lin,
                 "files": c_files,
                 "verified": c_verified,
+                "all_prefixed": c_all_prefixed,
             })
 
         verified_clusters = [c for c in cluster_meta if c["verified"]]
@@ -541,7 +549,12 @@ def analyze_season_release_signals(
             lineage_ok = bool(verified_lineages) and all(
                 bool(c["lineages"] & verified_lineages) for c in unverified_clusters
             )
-            if disjoint_ok and lineage_ok:
+            # 纯中文主条目（TMDB 缺英文别名）下，若拼音簇已验证且另一纯拉丁译名簇全部带有已验证的本剧中文标准前缀（如 种地吧 Zhong Di Ba + Believe in the Land）
+            cjk_pinyin_en_coexist = (
+                not has_latin_identity
+                and all(c["all_prefixed"] and _is_predominantly_latin(c["rep"]) for c in unverified_clusters)
+            )
+            if (disjoint_ok and lineage_ok) or cjk_pinyin_en_coexist:
                 release_title_bridged = True
                 bridged_files = {fn for c in unverified_clusters for fn in c["files"]}
                 incompatible_files = [fn for fn in incompatible_files if fn not in bridged_files]

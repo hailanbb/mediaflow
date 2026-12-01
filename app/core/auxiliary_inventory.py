@@ -1,4 +1,4 @@
-"""Validate legacy auxiliary folders by contents, never by directory name alone."""
+"""Validate legacy auxiliary folders and Emby official extras folders by contents, never by directory name alone."""
 
 from __future__ import annotations
 
@@ -8,6 +8,26 @@ import re
 _AUX_EXTENSIONS = {".nfo", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif", ".tbn", ".svg", ".xml", ".txt"}
 
 _IGNORABLE_JUNK_NAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
+
+# Emby / Jellyfin 官方标准季级或剧级花絮子目录名称（内部存放合法花絮视频与伴生刮削文件，不占用正片集号）
+EMBY_EXTRA_SUBDIR_NAMES = frozenset({
+    "extras",
+    "specials",
+    "behind the scenes",
+    "interviews",
+    "featurettes",
+    "trailers",
+    "scenes",
+    "shorts",
+    "other",
+    "花絮",
+    "彩蛋",
+})
+_EMBY_EXTRA_ALLOWED_EXTS = frozenset({
+    ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv", ".webm",
+    ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup",
+    ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif", ".tbn", ".svg", ".xml", ".txt",
+})
 
 _SCRAPE_IMAGE_EXT_PATTERN = r"(?:jpg|jpeg|png|webp|avif|bmp|gif|tbn|svg)"
 
@@ -41,6 +61,12 @@ _STANDARD_SCRAPE_ASSET_RE = re.compile(
     rf"(?!.*(?<![a-z0-9])s\d{{1,2}}e\d{{1,4}}).+-(?:poster|fanart|banner|logo|clearart|clearlogo|landscape|backdrop)\.{_SCRAPE_IMAGE_EXT_PATTERN}"
     rf")$"
 )
+
+
+def is_emby_extra_subdir(name: str | None) -> bool:
+    """判断子目录名是否为 Emby 官方支持的花絮/彩蛋子目录（如 extras / interviews / behind the scenes）。"""
+    s = str(name or "").strip().casefold()
+    return bool(s and s in EMBY_EXTRA_SUBDIR_NAMES)
 
 
 def is_ignorable_junk_or_scrape_temp(name: str | None) -> bool:
@@ -78,7 +104,7 @@ def is_disposable_legacy_aux_file(name: str | None) -> bool:
 async def mark_verified_auxiliary_folders(files, client):
     result = [dict(f) for f in files]
 
-    async def verify(path, depth, budget):
+    async def verify_legacy_aux(path, depth, budget):
         if depth > 3 or budget[0] <= 0:
             return False
         children = await client.list_files(path, force_refresh=True)
@@ -90,17 +116,49 @@ async def mark_verified_auxiliary_folders(files, client):
             if budget[0] < 0 or not child_path.startswith(path.rstrip("/") + "/"):
                 return False
             if child.get("isDirectory"):
-                if not await verify(child_path, depth + 1, budget):
+                if not await verify_legacy_aux(child_path, depth + 1, budget):
                     return False
             elif not is_disposable_legacy_aux_file(child.get("name", "")):
                 return False
         return True
 
+    async def verify_emby_extras(path, budget):
+        if budget[0] <= 0:
+            return False
+        children = await client.list_files(path, force_refresh=True)
+        if not isinstance(children, list):
+            return False
+        for child in children:
+            budget[0] -= 1
+            child_path = str(child.get("path") or "")
+            if budget[0] < 0 or not child_path.startswith(path.rstrip("/") + "/"):
+                return False
+            if child.get("isDirectory"):
+                return False
+            cname = str(child.get("name") or "")
+            if is_ignorable_junk_or_scrape_temp(cname):
+                continue
+            ext = posixpath.splitext(cname)[1].lower()
+            if ext not in _EMBY_EXTRA_ALLOWED_EXTS:
+                return False
+        return True
+
     for item in result:
         item.pop("verified_auxiliary_only", None)
-        if item.get("isDirectory") and item.get("name") == "合并保留" and item.get("path"):
+        item.pop("emby_extra_folder", None)
+        if not item.get("isDirectory") or not item.get("path"):
+            continue
+        dname = str(item.get("name") or "")
+        if dname == "合并保留":
             try:
-                item["verified_auxiliary_only"] = await verify(item["path"], 0, [500])
+                item["verified_auxiliary_only"] = await verify_legacy_aux(item["path"], 0, [500])
+            except Exception:
+                item["verified_auxiliary_only"] = False
+        elif is_emby_extra_subdir(dname):
+            try:
+                ok_extra = await verify_emby_extras(item["path"], [500])
+                item["verified_auxiliary_only"] = ok_extra
+                item["emby_extra_folder"] = ok_extra
             except Exception:
                 item["verified_auxiliary_only"] = False
     return result

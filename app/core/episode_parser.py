@@ -87,8 +87,8 @@ SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".sub", ".idx", ".sup"}
 
 # ── 集号提取正则（按优先级排列）──────────────────────────
 _EPISODE_PATTERNS: list[tuple[str, str]] = [
-    # S01E01-E03  / S01E01
-    (r"[Ss](\d{1,2})[Ee](\d{1,4})(?:-[Ee]?(\d{1,4}))?", "se"),
+    # S01E01-E03 / S01E01 / S03.E07 / S03_E07
+    (r"[Ss](\d{1,2})[._\s-]?[Ee](\d{1,4})(?:-[Ee]?(\d{1,4}))?", "se"),
     # EP01-03 / EP01
     (r"[Ee][Pp](\d{1,4})(?:-[Ee]?[Pp]?(\d{1,4}))?", "ep"),
     # 第01集 / 第1话 / 第1話
@@ -113,17 +113,31 @@ _SEGMENT_PART_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _CONTENT_KIND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("vlog", re.compile(r"(?:^|[\s._\-\(\[（])(?:Vlog|Diary)(?:$|[\s._\-\)\]）\d])|(?:日记|VLOG)", re.IGNORECASE)),
-    ("extra_ep", re.compile(r"(?:加更(?:版|期)?|加码(?:版)?|福利局|(?<![a-zA-Z])Plus(?![a-zA-Z])|(?<![a-zA-Z])EX\d*(?![a-zA-Z])|投递|Deliver|饭局|请吃饭)", re.IGNORECASE)),
+    ("vlog", re.compile(r"(?:^|[\s._\-\(\[（])(?:Vlog|Diary)(?:$|[\s._\-\)\]）\d])|(?:旅行日记|日记|VLOG)", re.IGNORECASE)),
+    ("extra_ep", re.compile(r"(?:加更(?:版|期)?|加码(?:版)?|福利局|(?<![a-zA-Z])Plus(?![a-zA-Z])|(?<![a-zA-Z])EX\d*(?![a-zA-Z])|偏爱投递|投递|Deliver|饭局|请吃饭)", re.IGNORECASE)),
     ("pure", re.compile(r"(?:纯享(?:版)?|(?<![a-zA-Z])Pure(?![a-zA-Z]))", re.IGNORECASE)),
-    ("pilot", re.compile(r"(?:先导(?:片|期)?|先行片|超前(?:企划|点映|预热)?|前瞻|预热|出发前|(?<![a-zA-Z])Before(?![a-zA-Z]))", re.IGNORECASE)),
+    ("pilot", re.compile(r"(?:先导(?:片|期)?|先行片|超前(?:营业|企划|点映|预热)?|前瞻|预热|出发前|(?<![a-zA-Z])Before(?![a-zA-Z]))", re.IGNORECASE)),
     ("watch", re.compile(r"(?:陪看|(?<![a-zA-Z])Watch(?![a-zA-Z]))", re.IGNORECASE)),
     ("live", re.compile(r"(?:直播|(?<![a-zA-Z])Live(?![a-zA-Z]))", re.IGNORECASE)),
     ("radio", re.compile(r"(?:电台|(?<![a-zA-Z])Radio(?![a-zA-Z]))", re.IGNORECASE)),
     ("hangout", re.compile(r"(?:连麦(?:大会)?|(?<![a-zA-Z])Hangout(?![a-zA-Z]))", re.IGNORECASE)),
     ("interview", re.compile(r"(?:采访|专访|访谈|(?<![a-zA-Z])Interview(?![a-zA-Z]))", re.IGNORECASE)),
-    ("easter_egg", re.compile(r"(?:彩蛋|花絮|花活儿|幕后|母带(?:版)?|切片|看点(?:版)?|片段|预告(?:片)?|(?:^|[\s._\-\(\[])(?:Extra|Preview|Behind[._\s-]the[._\s-]Scenes|Making[._\s-]of|Cut|Clip|Tape)(?:$|[\s._\-\)\]\d]))", re.IGNORECASE)),
+    ("easter_egg", re.compile(r"(?:彩蛋|花絮|花活儿|幕后|母带(?:版)?|切片|看点(?:版)?|片段|预告(?:片)?|(?:^|[\s._\-\(\[])(?:Extra|Preview|Easter[._\s-]*Eggs?|Egg|Behind[._\s-]the[._\s-]Scenes|Making[._\s-]of|Cut|Clip|Tape)(?:$|[\s._\-\)\]\d]))", re.IGNORECASE)),
     ("special", re.compile(r"(?:特辑|收官(?:特辑)?|特别篇|特别节目|特别企划|番外|特典|衍生|搜证事件簿|圆桌复盘局|全纪录|候场|陪看|1[Vv]1|AI档案|(?<![a-zA-Z])Special(?:s)?(?![a-zA-Z])|\b(?:SP\d*|OVA\d*|OAD\d*)\b)", re.IGNORECASE)),
+]
+# 专用于双 SxxExx 之间（剥离剧名后）提取纯中文明确衍生标记，避免误吸英文片名中的 Live/Watch/Special 等词
+_CJK_MID_KIND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("vlog", re.compile(r"(?:旅行日记|日记)")),
+    ("extra_ep", re.compile(r"(?:加更(?:版|期)?|加码(?:版)?|福利局|偏爱投递|投递|饭局|请吃饭)")),
+    ("pure", re.compile(r"纯享(?:版)?")),
+    ("pilot", re.compile(r"(?:先导(?:片|期)?|先行片|超前(?:营业|企划|点映|预热)?|前瞻|预热|出发前)")),
+    ("watch", re.compile(r"陪看")),
+    ("live", re.compile(r"直播")),
+    ("radio", re.compile(r"电台")),
+    ("hangout", re.compile(r"连麦(?:大会)?")),
+    ("interview", re.compile(r"(?:采访|专访|访谈)")),
+    ("easter_egg", re.compile(r"(?:彩蛋|花絮|花活儿|幕后|母带(?:版)?|切片|看点(?:版)?|片段|预告(?:片)?)")),
+    ("special", re.compile(r"(?:特辑|收官(?:特辑)?|特别篇|特别节目|特别企划|企划|番外|特典|衍生|搜证事件簿|圆桌复盘局|全纪录|候场|AI档案)")),
 ]
 _EDIT_VERSION_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("extended", re.compile(r"(?:加长(?:版)?|完整(?:版)?|未删减(?:版)?|导演剪辑(?:版)?|(?<![a-zA-Z])(?:Extended|Uncut|Director'?s?[._\s-]*Cut)(?![a-zA-Z]))", re.IGNORECASE)),
@@ -207,17 +221,26 @@ def parse_episode(filename: str, filepath: str = "", file_size: int = 0) -> Pars
         result.is_special = True
 
     classification_name = filename
-    se_matches = list(re.finditer(r"[Ss]\d{1,2}[Ee]\d+", filename))
+    mid_cjk_hint = ""
+    se_matches = list(re.finditer(r"[Ss]\d{1,2}[._\s-]?[Ee]\d+", filename))
     if se_matches:
         prefix_before_first = filename[:se_matches[0].start()]
         if not (len(se_matches) == 1 and _STANDALONE_EXTRA_PREFIX_RE.match(prefix_before_first)):
             last_se = se_matches[-1]
             classification_name = filename[last_se.start():]
-            if len(se_matches) == 1 and " - " in filename[:last_se.start()]:
-                title_tokens = re.findall(r"\w+", filename[:last_se.start()].rstrip(" -._"))
-                if title_tokens:
-                    title_pattern = r"[\W_]*".join(re.escape(t) for t in title_tokens)
-                    classification_name = re.sub(title_pattern, "", classification_name, flags=re.I)
+            title_tokens = (
+                re.findall(r"\w+", prefix_before_first.rstrip(" -._"))
+                if " - " in filename[:last_se.start()]
+                else []
+            )
+            title_pattern = r"[\W_]*".join(re.escape(t) for t in title_tokens) if title_tokens else ""
+            if len(se_matches) == 1 and title_pattern:
+                classification_name = re.sub(title_pattern, "", classification_name, flags=re.I)
+            elif len(se_matches) >= 2:
+                raw_mid = filename[se_matches[0].end():last_se.start()]
+                if title_pattern:
+                    raw_mid = re.sub(title_pattern, " ", raw_mid, flags=re.I)
+                mid_cjk_hint = raw_mid
     else:
         season_only_matches = list(
             re.finditer(r"(?:^|[\s._\-\(\[])([Ss]\d{1,2})(?:$|[\s._\-\)\]])", filename)
@@ -235,6 +258,11 @@ def parse_episode(filename: str, filepath: str = "", file_size: int = 0) -> Pars
         if pat.search(cls_stem):
             result.content_kind = kind
             break
+    if result.content_kind == "regular" and mid_cjk_hint:
+        for kind, pat in _CJK_MID_KIND_PATTERNS:
+            if pat.search(mid_cjk_hint):
+                result.content_kind = kind
+                break
 
     # 统一识别剪辑版本 (edit_version)
     for ev_name, pat in _EDIT_VERSION_PATTERNS:
@@ -364,3 +392,113 @@ def companion_matches_video(attachment_name: str, video_name: str) -> bool:
     video_stem = re.sub(r"\.[^.]+$", "", video_name).casefold()
     stem = re.sub(r"(?:\.(?:zh|chs|cht|chi|eng|sc|tc|jpn|default|forced))+$", "", stem)
     return bool(video_stem) and stem in (video_stem, video_stem + "-thumb")
+
+
+_TRAILER_OR_SHORT_CLIP_RE = re.compile(
+    r"(?:预告(?:片)?|花絮|切片|片段|"
+    r"(?:^|[\s._\-\(\[])(?:Trailer|Teaser|Preview|PV\d*|Clip|Cut|Tape|Behind[._\s-]the[._\s-]Scenes|Making[._\s-]of|Extra)(?:$|[\s._\-\)\]\d]))",
+    re.IGNORECASE,
+)
+
+
+def is_trailer_or_preview_only(filename: str, ep: ParsedEpisode | None = None) -> bool:
+    """判断是否为纯短预告或零碎切片花絮（如 Trailer/Preview/Clip/花絮），此类短片不充当独立期号正片。"""
+    return bool(_TRAILER_OR_SHORT_CLIP_RE.search(filename or ""))
+
+
+def is_slot_eligible_derivative(ep: ParsedEpisode) -> bool:
+    """判断非 regular 视频是否属于流媒体统一流水号中可并存或独立占号的正片级衍生期（如纯享/加更/陪看/彩蛋/日记/超前等）。"""
+    if ep.file_size_bytes <= 0 or not ep.episode_numbers:
+        return False
+    if is_trailer_or_preview_only(ep.filename, ep):
+        return False
+    return ep.content_kind in {
+        "pure", "extra_ep", "pilot", "watch", "vlog",
+        "easter_egg", "interview", "live", "radio", "hangout", "special",
+    }
+
+
+def extract_extra_display_tag(filename: str, ep: ParsedEpisode | None = None) -> str:
+    """从文件名提取直观可读的中文花絮/特辑标签（供 Emby extras 规范命名展示）。"""
+    pe = ep or parse_episode(filename)
+    explicit_cjk = re.search(
+        r"(收官特辑|超前营业|超前企划|先导片|先行片|旅行日记|圆桌复盘局|福利局|纯享版|加更版|母带版|"
+        r"彩蛋|花絮|专访|采访|访谈|幕后|特辑|特别篇|番外|纯享|加更|加码|陪看|日记|企划)",
+        filename or "",
+    )
+    if explicit_cjk:
+        return explicit_cjk.group(1)
+    kind_fallback = {
+        "easter_egg": "彩蛋花絮",
+        "extra_ep": "加更",
+        "pure": "纯享",
+        "pilot": "先导片",
+        "interview": "专访",
+        "vlog": "日记",
+        "watch": "陪看",
+        "live": "直播",
+        "special": "特辑",
+    }
+    return kind_fallback.get(pe.content_kind, "花絮")
+
+
+def build_emby_extra_filename(
+    filename: str,
+    show_name: str = "",
+    ep: ParsedEpisode | None = None,
+) -> str:
+    """将误带越界正片集号 SxxEyy 的衍生视频转换为符合 Emby 官方 extras 子目录规范的文件名。
+
+    示例：
+      输入: 一见你就笑 - S01E25 - 一见你就笑.彩蛋.Yi.Jian.Ni.Jiu.Xiao.S01E25.Egg.2025.1080p.WEB-DL.H265.AAC-ADWeb.mp4
+      输出: 一见你就笑 - 彩蛋25 - Yi.Jian.Ni.Jiu.Xiao.Egg.2025.1080p.WEB-DL.H265.AAC-ADWeb.mp4
+    """
+    pe = ep or parse_episode(filename)
+    dot_idx = filename.rfind(".")
+    ext = filename[dot_idx:] if dot_idx > 0 else ""
+    stem = filename[:dot_idx] if dot_idx > 0 else filename
+
+    clean_show = re.sub(r"\s*\[.*?\]\s*|\s*[（(](?:19|20)\d{2}[)）]\s*", "", show_name or "").strip()
+    parts = [p.strip() for p in stem.split(" - ")]
+    if not clean_show and len(parts) >= 2:
+        clean_show = parts[0]
+
+    tag = extract_extra_display_tag(filename, pe)
+    num_suffix = ""
+    if pe.episode_numbers:
+        first_n = pe.episode_numbers[0]
+        if first_n > 0:
+            num_suffix = f"{first_n:02d}"
+    seg_suffix = f"-{pe.segment_label}" if pe.segment_label else ""
+    label_part = f"{tag}{num_suffix}{seg_suffix}"
+
+    raw_tail = parts[-1] if len(parts) >= 2 else stem
+    if clean_show and raw_tail.startswith(clean_show + "."):
+        raw_tail = raw_tail[len(clean_show) + 1:]
+    if tag and raw_tail.startswith(tag + "."):
+        raw_tail = raw_tail[len(tag) + 1:]
+    # 剥离会令 Emby 误判为正片集号的 SxxEyy / EPyy 标记
+    raw_tail = re.sub(r"(?<![a-zA-Z0-9])[Ss]\d{1,2}[._\s-]*[Ee]\d{1,4}(?:-[Ee]?\d{1,4})?(?:-[Pp]art[A-Za-z0-9]+)?(?![a-zA-Z0-9])", "", raw_tail)
+    raw_tail = re.sub(r"(?<![a-zA-Z0-9])[Ee][Pp]?\d{1,4}(?![a-zA-Z0-9])", "", raw_tail)
+    raw_tail = re.sub(r"\.{2,}", ".", raw_tail).strip(" ._-")
+
+    head = f"{clean_show} - {label_part}" if clean_show else label_part
+    if raw_tail and raw_tail.casefold() != (clean_show or "").casefold():
+        return f"{head} - {raw_tail}{ext}"
+    return f"{head}{ext}"
+
+
+def build_emby_extra_companion_name(
+    attachment_name: str,
+    old_video_name: str,
+    new_video_name: str,
+) -> str:
+    """将花絮视频的同名外挂字幕或缩略图同步重命名为新花絮词干。"""
+    old_v_stem = re.sub(r"\.[^.]+$", "", old_video_name)
+    new_v_stem = re.sub(r"\.[^.]+$", "", new_video_name)
+    if attachment_name.startswith(old_v_stem):
+        return new_v_stem + attachment_name[len(old_v_stem):]
+    # 大小写不敏感匹配
+    if attachment_name.casefold().startswith(old_v_stem.casefold()):
+        return new_v_stem + attachment_name[len(old_v_stem):]
+    return attachment_name

@@ -426,6 +426,7 @@ async def _apply_in_place_recalculate(
             cd2 = CloudDrive2Client()
             mp = MoviePilotClient()
             tmdb = TMDBClient()
+            source_absent_closed = False
             try:
                 res = await run_inspection(
                     task_id=rec.task_id,
@@ -439,10 +440,50 @@ async def _apply_in_place_recalculate(
                     db=db,
                 )
                 diag = next((s for s in res.seasons if s.season_path == rec.season_path), None)
+                if diag is None and settings.source_root:
+                    prior_ev = _safe_json(getattr(rec, "evidence_json", None), {})
+                    has_pending_pres = bool(
+                        isinstance(prior_ev, dict)
+                        and (prior_ev.get("source_root_preservation") or prior_ev.get("source_cleanup_auxiliary"))
+                    )
+                    try:
+                        show_hit = await source_entry(cd2, rec.show_path, settings.source_root)
+                    except Exception:
+                        show_hit = "unknown"
+                    if show_hit is None and not has_pending_pres:
+                        await record_source_absent(db, rec, show_absent=True)
+                        source_absent_closed = True
+                    elif show_hit not in (None, "unknown"):
+                        try:
+                            season_hit = await source_entry(cd2, rec.season_path, settings.source_root)
+                        except Exception:
+                            season_hit = "unknown"
+                        if season_hit is None:
+                            res_shell = await run_inspection(
+                                task_id=rec.task_id,
+                                source_path=rec.show_path,
+                                cd2_client=cd2,
+                                mp_client=mp,
+                                tmdb_client=tmdb,
+                                archive_root=settings.archive_root,
+                                global_source_root=settings.source_root,
+                                only_season_path=None,
+                                db=db,
+                            )
+                            diag = next(
+                                (s for s in res_shell.seasons if int(s.season_number) == int(rec.season_number)),
+                                None,
+                            )
+                            if diag is None and res_shell.seasons and not has_pending_pres:
+                                await record_source_absent(db, rec, show_absent=False)
+                                source_absent_closed = True
             finally:
                 await cd2.close()
                 await mp.close()
                 await tmdb.close()
+            if source_absent_closed:
+                rec.last_checked_at = datetime.now(timezone.utc)
+                return True
         except Exception as exc:
             remote_error = f"{type(exc).__name__}: {exc}"
             log.warning("远程实时核查重算未完成 [任务 %s 季记录 %s (%s)]: %s", rec.task_id, rec.id, rec.show_name, exc, exc_info=True)
@@ -795,6 +836,21 @@ async def _apply_in_place_recalculate(
         if finished and archived_eps and expected_set <= archived_eps and recognized and set(recognized) <= archived_eps:
             rec.status = "already_archived"
             rec.status_detail = f"归档库已包含源端正片集号 {sorted(set(recognized))}，可复核源端重复版本"
+        elif (
+            finished
+            and rec.status == "archive_check"
+            and int(rec.local_episode_count or 0) == 0
+            and not recognized
+            and archived_eps
+            and expected_set <= archived_eps
+            and dual_info.get("primary_path")
+            and normalize_dir_path(dual_info.get("primary_path") or "") != normalize_dir_path(rec.season_path or "")
+        ):
+            rec.status = "already_archived"
+            rec.status_detail = (
+                f"归档库全 {tot}/{tot} 集正片已齐，"
+                "当前源季仅残留元数据附件（无视频文件），可执行「清理已归档源端」回收残留目录。"
+            )
         elif finished and archived_eps and not missing and not duplicates and (set(recognized) - archived_eps):
             rec.status = "archive_ready"
             rec.status_detail = f"两库合计已齐，源端含增量集 {sorted(set(recognized) - archived_eps)}"
