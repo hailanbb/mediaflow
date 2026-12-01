@@ -609,20 +609,55 @@ async def compute_season_gap_fill_view(
 
     actionable_missing = [] if pending_review else sorted(phys_set - set(blocking_eps))
     is_gap_season = rec.status in ("download_needed", "period_missing")
+    searched_raw = _parse_json_safe(run_row.target_episodes_json, []) if run_row else []
+    searched = {int(ep) for ep in searched_raw if str(ep).isdigit()} if isinstance(searched_raw, list) else set()
+    all_ep_rows_no_resource = bool(
+        actionable_missing
+        and all(
+            (ep_by_num.get(ep) is not None and ep_by_num[ep].outcome_code in NO_RESOURCE_OUTCOMES)
+            for ep in actionable_missing
+        )
+    )
+    unsearched_eps = sorted(
+        ep for ep in actionable_missing
+        if (
+            run_row is None
+            or run_row.outcome_status == "aborted_unstarted"
+            or ep not in searched
+            or (ep_by_num.get(ep) is not None and ep_by_num[ep].outcome_code == "aborted_unstarted")
+        )
+    )
+    partial_exhausted = False
     if pending_review:
         view_bucket = "pushed_pending"
     elif not is_gap_season:
         view_bucket = "none"
     elif actionable_missing:
-        # 仅已搜索且本轮覆盖当前全部可补缺号的确定性无资源结果进入独立页签。
-        # 部分在途、接口失败、中止未开始和新增缺号仍留在待补页，不暗示可以删源。
-        searched_raw = _parse_json_safe(run_row.target_episodes_json, []) if run_row else []
-        searched = {int(ep) for ep in searched_raw if str(ep).isdigit()} if isinstance(searched_raw, list) else set()
+        # 仅已搜索且覆盖当前全部可补缺号的确定性无资源结果进入独立页签（兼容原 partial 在途集已全部入库后的剩余无源集自动收口）。
         no_resource = bool(
-            run_row and run_row.outcome_status in NO_RESOURCE_OUTCOMES
-            and not blocking_eps and set(actionable_missing) <= searched
+            run_row
+            and not blocking_eps
+            and set(actionable_missing) <= searched
+            and (
+                run_row.outcome_status in NO_RESOURCE_OUTCOMES
+                or (run_row.outcome_status == "partial" and all_ep_rows_no_resource)
+            )
         )
-        view_bucket = "no_resource" if no_resource else "todo"
+        # 已有分集在途下载，且剩余全部可补缺号均已逐集检索确认无合格资源：
+        # 归入「等待入库／回执」消除待补页反复无效陪跑重搜，同时隔离「无合格资源」批量删源池。
+        partial_exhausted = bool(
+            blocking_eps
+            and run_row
+            and run_row.outcome_status in (NO_RESOURCE_OUTCOMES | {"partial"})
+            and set(actionable_missing) <= searched
+            and all_ep_rows_no_resource
+        )
+        if no_resource:
+            view_bucket = "no_resource"
+        elif partial_exhausted:
+            view_bucket = "pushed_pending"
+        else:
+            view_bucket = "todo"
     elif blocking_eps:
         view_bucket = "pushed_pending"
     else:
@@ -654,6 +689,7 @@ async def compute_season_gap_fill_view(
         "identity_key": identity_key,
         "physical_missing_episodes": physical_missing,
         "actionable_missing_episodes": actionable_missing,
+        "unsearched_episodes": unsearched_eps,
         "pushed_episodes": pushed_sorted,
         "queued_episodes": queued_sorted,
         "unverified_episodes": unverified_sorted,
@@ -662,6 +698,7 @@ async def compute_season_gap_fill_view(
         "unverified_count": len(unverified_sorted),
         "todo_count": len(actionable_missing),
         "only_unverified_pending": bool(pushed_sorted and len(unverified_sorted) == len(pushed_sorted)),
+        "partial_exhausted": partial_exhausted,
         "last_outcome": run_row.outcome_status if run_row else None,
         "reconciled_in_library_episodes": sorted(set(reconciled_in_lib_eps)),
         "cancelled_freed_episodes": sorted(set(cancelled_freed_eps)),

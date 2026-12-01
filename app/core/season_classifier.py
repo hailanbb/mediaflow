@@ -622,6 +622,11 @@ def consolidate_seasons_to_work_records(
                    for it in active_items):
                 gap_state = {**gap_state, "view_bucket": "todo"}
                 base_dict["gap_fill_state"] = gap_state
+        if best_cat == "download" and gap_state.get("view_bucket") == "pushed_pending" and not pending_review_items:
+            if any((get_record_field(it[0], "gap_fill_state") or {}).get("view_bucket") == "todo"
+                   for it in active_items):
+                gap_state = {**gap_state, "view_bucket": "todo", "partial_exhausted": False}
+                base_dict["gap_fill_state"] = gap_state
         is_pushed_pending = (best_cat == "download" and gap_state.get("view_bucket") == "pushed_pending")
 
         # 计算待复核清理子动作与完成后预测去向 + 异常剧集具体问题分类 (v2.5.45)

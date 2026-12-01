@@ -3423,20 +3423,25 @@
             }
 
             let targetCatKey = catKey;
+            const uWord = s.status === 'period_missing' ? '期' : '集';
             if (catKey === 'download' && gapState && gapState.view_bucket === 'pushed_pending') {
               targetCatKey = 'download_pushed';
               actionType = 'inspect_gap_detail';
               actionText = '查看进度';
               const pLen = (gapState.pushed_episodes || []).length;
               const uLen = gapState.unverified_count ?? (gapState.unverified_episodes || []).length ?? 0;
-              statusText += (uLen > 0 && uLen === pLen)
-                ? `（已提交 ${pLen} 集待确认）`
-                : `（已推 ${pLen} 集等待入库/回执）`;
+              const remLen = (gapState.actionable_missing_episodes || []).length;
+              if (gapState.partial_exhausted && remLen > 0) {
+                statusText += `（已推 ${pLen} ${uWord}待入库 · 余 ${remLen} ${uWord}暂无源）`;
+              } else {
+                statusText += (uLen > 0 && uLen === pLen)
+                  ? `（已提交 ${pLen} ${uWord}待确认）`
+                  : `（已推 ${pLen} ${uWord}等待入库/回执）`;
+              }
             } else if (catKey === 'download') {
               const actEps = (gapState && Array.isArray(gapState.actionable_missing_episodes)) ? gapState.actionable_missing_episodes : missing;
               const pEps = (gapState && Array.isArray(gapState.pushed_episodes)) ? gapState.pushed_episodes : [];
               const lrOut = gapState && gapState.last_run ? gapState.last_run.outcome_status : '';
-              const uWord = s.status === 'period_missing' ? '期' : '集';
               if (pEps.length > 0 && actEps.length > 0) {
                 actionText = `推送剩余 ${actEps.length} ${uWord}`;
                 statusText += `（待补 ${actEps.length} · 已推 ${pEps.length}）`;
@@ -4721,11 +4726,23 @@
       const all = task?.categories?.download || [];
       const no_resource = all.filter(it => it.gapFillState?.view_bucket === 'no_resource');
       const todo = all.filter(it => it.gapFillState?.view_bucket !== 'no_resource');
+      const isErr = (it) => ['search_error', 'submit_error', 'rejected'].includes(it.gapFillState?.last_run?.outcome_status);
+      const isUnsearchedOrNewGap = (it) => {
+        if (isErr(it) || (it.gapFillState?.pushed_episodes || []).length > 0) return false;
+        const g = it.gapFillState;
+        if (!g) return true;
+        if (Array.isArray(g.unsearched_episodes) && g.unsearched_episodes.length > 0) return true;
+        const lr = g.last_run;
+        if (!lr || !lr.outcome_status || lr.outcome_status === 'aborted_unstarted') return true;
+        const act = Array.isArray(g.actionable_missing_episodes) ? g.actionable_missing_episodes : [];
+        const tgt = new Set((Array.isArray(lr.target_episodes) ? lr.target_episodes : []).map(Number));
+        return act.length > 0 && act.some(ep => !tgt.has(Number(ep)));
+      };
       return {
         todo, no_resource, pushed_pending: task?.categories?.download_pushed || [],
-        unsearched: todo.filter(it => !it.gapFillState?.last_run?.outcome_status || it.gapFillState.last_run.outcome_status === 'aborted_unstarted'),
+        unsearched: todo.filter(isUnsearchedOrNewGap),
         partial: todo.filter(it => (it.gapFillState?.pushed_episodes || []).length && (it.gapFillState?.actionable_missing_episodes || []).length),
-        error: todo.filter(it => ['search_error', 'submit_error', 'rejected'].includes(it.gapFillState?.last_run?.outcome_status))
+        error: todo.filter(isErr)
       };
     }
 
@@ -5186,10 +5203,15 @@
           const todoEps = (gapState.actionable_missing_episodes || []).map(e => `E${String(e).padStart(2, '0')}`);
           const pushedEps = (gapState.pushed_episodes || []).map(e => `E${String(e).padStart(2, '0')}`);
           const segs = [];
-          if (todoEps.length > 0) segs.push(`待补: ${todoEps.slice(0, 6).join(',')}${todoEps.length > 6 ? '...' : ''}`);
-          if (pushedEps.length > 0) segs.push(`已推: ${pushedEps.slice(0, 6).join(',')}${pushedEps.length > 6 ? '...' : ''}`);
+          if (gapState.partial_exhausted) {
+            if (pushedEps.length > 0) segs.push(`已推在途: ${pushedEps.slice(0, 6).join(',')}${pushedEps.length > 6 ? '...' : ''}`);
+            if (todoEps.length > 0) segs.push(`余集暂无源: ${todoEps.slice(0, 6).join(',')}${todoEps.length > 6 ? '...' : ''}（待在途入库核对后自动归入无合格资源）`);
+          } else {
+            if (todoEps.length > 0) segs.push(`待补: ${todoEps.slice(0, 6).join(',')}${todoEps.length > 6 ? '...' : ''}`);
+            if (pushedEps.length > 0) segs.push(`已推: ${pushedEps.slice(0, 6).join(',')}${pushedEps.length > 6 ? '...' : ''}`);
+          }
           if (gapState.unverified_count > 0) segs.push(`超时待确认 ${gapState.unverified_count} 项`);
-          else if (gapState.last_outcome && gapState.last_outcome !== 'accepted') segs.push(`回执: ${gapState.last_outcome}`);
+          else if (gapState.last_outcome && gapState.last_outcome !== 'accepted' && !gapState.partial_exhausted) segs.push(`回执: ${gapState.last_outcome}`);
           if (lr && lr.summary_text) {
             segs.push(`上次检索: ${lr.summary_text}`);
           }
@@ -5321,6 +5343,7 @@
                     <i class="fa-solid ${actionIcon} text-xs"></i>
                     <span>${escapeHtml(item.actionText)}</span>
                   </button>
+                  ${gapState?.partial_exhausted ? `<button type="button" onclick="handleSingleAction('download', '${escapeJsAttr(item.id)}')" class="px-2.5 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400 text-xs font-semibold hover:bg-blue-50 dark:hover:bg-blue-950/30 transition flex items-center gap-1" title="更换补缺站点规则后，可单独重新搜索本季剩余未推缺集" ${['running','paused','stopping'].includes(task.status) ? 'disabled' : ''}><i class="fa-solid fa-magnifying-glass text-[10px]"></i><span>重搜余集</span></button>` : ''}
                 ` : (item.actionType === 'inspect_info') ? '' : `
                   <button onclick="handleSingleAction('${item.actionType}', '${item.id}')" class="px-3 py-1.5 rounded-lg ${actionBtnClass} text-xs font-semibold shadow-sm transition flex items-center gap-1.5">
                     <i class="fa-solid ${actionIcon} text-xs"></i>

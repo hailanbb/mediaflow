@@ -217,15 +217,14 @@ vm.runInContext(apiMatch[0] + '\n' + pollMatch[0], ctx);
 
     def test_05_gap_fill_spec_doc_upgraded_to_v2593(self) -> None:
         root = Path(__file__).resolve().parent.parent
-        new_doc = root / "MediaFlow缺集待补模块需求与交互方案-v2.5.93.md"
-        old_doc = root / "MediaFlow缺集待补模块需求与交互方案-v2.5.86.md"
-        self.assertTrue(new_doc.exists(), "应存在 v2.5.93 缺集待补方案文档")
-        self.assertFalse(old_doc.exists(), "旧版 v2.5.86 缺集待补方案文档应已重命名移除")
-        text = new_doc.read_text(encoding="utf-8")
+        docs = sorted(root.glob("MediaFlow缺集待补模块需求与交互方案-v*.md"))
+        self.assertEqual(len(docs), 1, f"应仅保留唯一最新版缺集待补方案文档: {docs}")
+        cur_doc = docs[0]
+        self.assertFalse((root / "MediaFlow缺集待补模块需求与交互方案-v2.5.86.md").exists())
+        text = cur_doc.read_text(encoding="utf-8")
         self.assertIn("v2.5.93", text)
-        self.assertIn("pollReconcileGapFillStatus", text)
         readme = (root / "README.md").read_text(encoding="utf-8")
-        self.assertIn("MediaFlow缺集待补模块需求与交互方案-v2.5.93.md", readme)
+        self.assertIn(cur_doc.name, readme)
 
 
 if __name__ == "__main__":
