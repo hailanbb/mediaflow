@@ -11,12 +11,13 @@ _IGNORABLE_JUNK_NAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 
 _SCRAPE_IMAGE_EXT_PATTERN = r"(?:jpg|jpeg|png|webp|avif|bmp|gif|tbn|svg)"
 
-# 匹配 Emby/Jellyfin/MP/115 刮削原子写中断产生的临时文件（如 .tvshow.nfo.6TlXQz、poster.cpt54r）及 AppleDouble (._*)
+# 匹配 Emby/Jellyfin/MP/115 刮削原子写中断产生的临时文件（如 .tvshow.nfo.6TlXQz、poster.cpt54r、Emby Guid.NewGuid() 临时刮削 <uuid>.jpg/.nfo）及 AppleDouble (._*)
 _SCRAPE_STEM_PATTERN = (
     r"(?:tvshow|series|season(?:\d+|-specials|-all)?|movie|poster|fanart\d*|backdrop\d*|banner|logo|clearlogo|clearart|"
     r"landscape|thumb|folder|disc|characterart|keyart|theme|"
     r"season(?:\d+|-specials|-all)-(?:poster|fanart|backdrop|banner|clearlogo|logo|clearart|landscape|thumb))"
 )
+_UUID_SCRAPE_TEMP_STEM_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _PROTECTED_MEDIA_OR_SUB_EXTS = frozenset({
     ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv", ".webm", ".iso", ".strm",
     ".srt", ".ass", ".ssa", ".vtt", ".sub", ".idx", ".sup",
@@ -26,7 +27,8 @@ _SCRAPE_TEMP_FILE_RE = re.compile(
     rf"(?i)^(?:"
     rf"\._.+|"
     rf"\.{_SCRAPE_STEM_PATTERN}(?:\.[a-z0-9]{{2,6}})?\.[a-z0-9_-]{{4,24}}|"
-    rf"{_SCRAPE_STEM_PATTERN}(?:\.(?:nfo|xml|{_SCRAPE_IMAGE_EXT_PATTERN}))?\.(?:tmp|temp|bak|(?=[a-z0-9_-]*\d)[a-z0-9_-]{{5,24}})"
+    rf"{_SCRAPE_STEM_PATTERN}(?:\.(?:nfo|xml|{_SCRAPE_IMAGE_EXT_PATTERN}))?\.(?:tmp|temp|bak|(?=[a-z0-9_-]*\d)[a-z0-9_-]{{5,24}})|"
+    rf"\.?[{{]?{_UUID_SCRAPE_TEMP_STEM_PATTERN}[}}]?\.(?:nfo|xml|tmp|temp|bak|{_SCRAPE_IMAGE_EXT_PATTERN})(?:\.(?:tmp|temp|bak))?"
     rf")$"
 )
 

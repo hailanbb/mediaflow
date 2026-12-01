@@ -405,3 +405,225 @@ def diagnose_periods(
     )
     return structured.get("result")
 
+
+_NON_STORY_TITLE_TOKENS = {
+    "part", "ep", "episode", "vol", "volume", "chapter", "ver", "version", "edition",
+    "complete", "vip", "svip", "extended", "uncut", "cut", "plus", "extra", "pure",
+    "special", "live", "web", "dl", "webrip", "bluray", "bdrip", "hdtv", "remux",
+    "dsnp", "nf", "amzn", "atvp", "hmax", "iqiyi", "youku", "wetv", "mangotv", "baha",
+    "friday", "pterweb", "mweb", "adweb", "chdweb", "tjupt", "ntb", "aac", "ddp",
+    "ac", "dts", "atmos", "hevc", "avc", "hdr", "dv", "chs", "cht", "eng", "mp", "mkv",
+}
+
+
+def is_story_arc_episode_title_part(filename: str) -> bool:
+    """识别欧美剧/真人秀分集英文副标题自带的跨集 Part 编号（如 S16E18.Finale.Part.2 / S03E08.Elevation.Part.1）。
+
+    此类文件在最后一个 SxxEyy 标记与 Part N 之间包含明确的英文分集标题词（而非直接紧接 SxxEyy.part4），
+    代表独立成集的分集副标题，而非单集被切成两半的残缺分段。
+    """
+    _, seg_label = detect_segment_part(filename or "")
+    if not seg_label or seg_label in ("上段", "中段", "下段"):
+        return False
+
+    stem = re.sub(r"\.[^.]+$", "", filename or "")
+    se_matches = list(re.finditer(r"[Ss]\d{1,2}[Ee]\d{1,4}(?:-[Ee]?\d{1,4})?", stem))
+    if not se_matches:
+        return False
+
+    tail = stem[se_matches[-1].end():]
+    part_m = re.search(
+        r"(?<![a-zA-Z])Part[ ._-]*(?:\d{1,2}|[A-D])(?=[^a-zA-Z0-9]|$)",
+        tail,
+        re.IGNORECASE,
+    )
+    if not part_m:
+        return False
+
+    between = tail[:part_m.start()]
+    words = [
+        w.lower()
+        for w in re.findall(r"[A-Za-z]{3,}", between)
+        if w.lower() not in _NON_STORY_TITLE_TOKENS
+    ]
+    return len(words) >= 1
+
+
+def format_incomplete_segments_brief(incomplete_episodes: dict[int, list[int]], max_items: int = 3) -> str:
+    """格式化残缺分段简要描述，如 'E01(仅Part4)'。"""
+    chunks: list[str] = []
+    for ep in sorted(incomplete_episodes.keys())[:max_items]:
+        parts = incomplete_episodes[ep]
+        part_str = "+".join(f"Part{p}" for p in parts) if parts else "未知段"
+        chunks.append(f"E{int(ep):02d}(仅{part_str})")
+    if len(incomplete_episodes) > max_items:
+        chunks.append(f"等 {len(incomplete_episodes)} 集")
+    return "、".join(chunks)
+
+
+def analyze_regular_segment_integrity(
+    files: list[dict],
+    season_number: int,
+    total_episodes: int | None = None,
+    *,
+    require_positive_size: bool = False,
+) -> dict:
+    """统一核验季内正片视频的分段完整性（全自动免人工干预引擎 · v2.5.97）。
+
+    自动放行以下 4 类合法分段形态：
+    1. 衍生/花絮/附件分段（加更、福利局、纯享、彩蛋、Extra、Plus 及 .nfo/.jpg）：不影响正片完整性；
+    2. 整集兜底共存（同集既有无分段完整正片，又保留 Part1/Part2 分段版本）；
+    3. 成套连续分段配齐（同集内含 Part1+Part2[+Part3] 从 1 起连续多段，或跨相邻集 E01->Part1, E02->Part2 顺序成对）；
+    4. 分集英文篇章副标题（如 S16E18.Finale.Part.2 / S03E08.Elevation.Part.1 独立成集）。
+
+    自动检出真正残缺的孤立单分段（如 E01 仅有 S03E01-part4 而无整集、无 Part1..3）：
+    返回 incomplete_episodes 供初检/重算/归档预检自动转入「缺集待补」寻源补齐。
+    """
+    has_any_segment_tag = False
+    whole_eps: set[int] = set()
+    story_arc_eps: set[int] = set()
+    split_parts_by_ep: dict[int, set[int]] = defaultdict(set)
+    split_files_by_ep: dict[int, list[str]] = defaultdict(list)
+    derivative_seg_files: list[str] = []
+    unnumbered_seg_files: list[str] = []
+
+    for f in (files or []):
+        if f.get("isDirectory"):
+            continue
+        fname = str(f.get("name") or "")
+        if not fname:
+            continue
+        seg = segment_number(fname)
+        if seg is not None:
+            has_any_segment_tag = True
+        if not is_video_file(fname):
+            continue
+
+        raw_size = int(f.get("size") or 0)
+        eff_size = raw_size if require_positive_size else (raw_size or 1024)
+        ep_obj = parse_episode(fname, f.get("path", ""), eff_size)
+        if require_positive_size and ep_obj.file_size_bytes <= 0:
+            continue
+        if ep_obj.season_number not in (None, season_number):
+            continue
+
+        pos_eps = [int(n) for n in (ep_obj.episode_numbers or []) if isinstance(n, int) and n > 0]
+        is_non_regular = bool(
+            ep_obj.is_special
+            or ep_obj.is_extra
+            or ep_obj.content_kind != "regular"
+            or (ep_obj.episode_numbers and all(n == 0 for n in ep_obj.episode_numbers))
+        )
+        if is_non_regular:
+            if seg is not None:
+                derivative_seg_files.append(fname)
+            continue
+
+        if not pos_eps:
+            if seg is not None:
+                unnumbered_seg_files.append(fname)
+            continue
+
+        if seg is None:
+            whole_eps.update(pos_eps)
+        else:
+            for ep_n in pos_eps:
+                split_parts_by_ep[ep_n].add(seg)
+                split_files_by_ep[ep_n].append(fname)
+
+    # 先识别同集内只有单段、但属于英文分集篇章副标题（如 Finale.Part.2）的独立正片集
+    for ep_n, parts in list(split_parts_by_ep.items()):
+        if ep_n in whole_eps:
+            continue
+        if len(parts) == 1:
+            ep_fnames = split_files_by_ep.get(ep_n, [])
+            if ep_fnames and all(is_story_arc_episode_title_part(fn) for fn in ep_fnames):
+                story_arc_eps.add(ep_n)
+
+    # 同集内从 Part1 开始连续配齐（如 {1, 2} 或 {1, 2, 3}）
+    paired_split_eps: set[int] = set()
+    for ep_n, parts in split_parts_by_ep.items():
+        if ep_n in whole_eps or ep_n in story_arc_eps:
+            continue
+        if len(parts) >= 2 and parts == set(range(1, max(parts) + 1)):
+            paired_split_eps.add(ep_n)
+
+    # 跨相邻集从 Part1 开始连续配齐（如 E01->Part1, E02->Part2）
+    single_seg_candidates: dict[int, int] = {
+        ep_n: next(iter(parts))
+        for ep_n, parts in split_parts_by_ep.items()
+        if len(parts) == 1
+        and ep_n not in whole_eps
+        and ep_n not in story_arc_eps
+        and ep_n not in paired_split_eps
+    }
+    seq_paired_eps: set[int] = set()
+    cand_sorted = sorted(single_seg_candidates.keys())
+    idx = 0
+    while idx < len(cand_sorted):
+        start_ep = cand_sorted[idx]
+        if single_seg_candidates[start_ep] != 1:
+            idx += 1
+            continue
+        run_len = 1
+        while (
+            (start_ep + run_len) in single_seg_candidates
+            and single_seg_candidates[start_ep + run_len] == run_len + 1
+        ):
+            run_len += 1
+        if run_len >= 2:
+            for offset in range(run_len):
+                seq_paired_eps.add(start_ep + offset)
+            idx += run_len
+        else:
+            idx += 1
+
+    # 剩余既无整集、又未成套配齐、也非篇章副标题的正片分段集 -> 真残缺孤立分段
+    incomplete_eps: dict[int, list[int]] = {}
+    incomplete_files: list[str] = []
+    for ep_n, parts in sorted(split_parts_by_ep.items()):
+        if (
+            ep_n in whole_eps
+            or ep_n in paired_split_eps
+            or ep_n in seq_paired_eps
+            or ep_n in story_arc_eps
+        ):
+            continue
+        incomplete_eps[ep_n] = sorted(parts)
+        incomplete_files.extend(split_files_by_ep.get(ep_n, []))
+
+    is_complete = (not incomplete_eps) and (not unnumbered_seg_files)
+
+    note_parts: list[str] = []
+    coexist_eps = sorted(set(split_parts_by_ep.keys()) & whole_eps)
+    if coexist_eps:
+        note_parts.append(f"第 {coexist_eps[:5]} 集整期正片已齐（同集分段版本一并保留）")
+    if paired_split_eps or seq_paired_eps:
+        p_all = sorted(paired_split_eps | seq_paired_eps)
+        note_parts.append(f"共 {len(p_all)} 集上下段已成套配齐")
+    if story_arc_eps:
+        note_parts.append(f"第 {sorted(story_arc_eps)[:4]} 集篇章标题 Part 已核认为独立正片")
+    if derivative_seg_files and not (coexist_eps or paired_split_eps or seq_paired_eps or story_arc_eps):
+        note_parts.append(f"正片均为完整单集（{len(derivative_seg_files)} 个衍生/加更分段随季保留）")
+    elif derivative_seg_files:
+        note_parts.append(f"另含 {len(derivative_seg_files)} 个衍生分段随季保留")
+
+    summary_note = "；".join(note_parts) if note_parts else (
+        "正片与附件分段核验完整，随本季一并归档" if has_any_segment_tag and is_complete else ""
+    )
+
+    return {
+        "is_complete": is_complete,
+        "has_any_segment_tag": has_any_segment_tag,
+        "whole_episodes": sorted(whole_eps),
+        "paired_split_episodes": sorted(paired_split_eps),
+        "sequential_paired_episodes": sorted(seq_paired_eps),
+        "story_arc_episodes": sorted(story_arc_eps),
+        "derivative_segmented_files": derivative_seg_files,
+        "incomplete_episodes": incomplete_eps,
+        "incomplete_files": incomplete_files,
+        "unnumbered_segment_files": unnumbered_seg_files,
+        "summary_note": summary_note,
+    }
+
+

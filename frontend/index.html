@@ -9035,6 +9035,12 @@
         const execCount = preview.executable_count || 0;
         const blockCount = preview.blocked_count || 0;
         const hasForceableBlock = !isForce && items.some(it => !it.executable && it.can_force_archive);
+        if (items.some(it => it.auto_routed_to_download) && currentTaskId) {
+          const tid = currentTaskId;
+          const taskObj = taskList.find(t => t.id === tid);
+          if (taskObj) taskObj._seasonsLoaded = false;
+          loadTasks().then(() => { if (currentTaskId === tid) return selectTask(tid); }).catch(() => {});
+        }
 
         if (retryBtn) {
           if (blockCount > 0 || execCount === 0) retryBtn.classList.remove('hidden');
@@ -9082,7 +9088,7 @@
                 navBtnHtml = `<button type="button" onclick="closeModal('archiveModal'); filterResultCategory('anomaly');" class="px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-sans font-semibold">前往「异常剧集」复核</button>`;
               } else if ((itemCat === 'review' || it.next_step === 'goto_review' || it.next_step === 'goto_anomaly_dir_group') && currentCategory !== 'review') {
                 navBtnHtml = `<button type="button" onclick="closeModal('archiveModal'); filterResultCategory('review');" class="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-sans font-semibold">前往「待复核清理」处理</button>`;
-              } else if (itemCat === 'download' && currentCategory !== 'download') {
+              } else if ((itemCat === 'download' || it.next_step === 'goto_download') && currentCategory !== 'download') {
                 navBtnHtml = `<button type="button" onclick="closeModal('archiveModal'); filterResultCategory('download');" class="px-2.5 py-1 rounded bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-sans font-semibold">前往「缺集待补」查看</button>`;
               } else {
                 navBtnHtml = `<button type="button" onclick="closeModal('archiveModal'); openGapFillDetail('${escapeJsAttr(it.season_record_id)}');" class="px-2.5 py-1 rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-sans font-semibold hover:bg-slate-50">查看本季详情与依据</button>`;

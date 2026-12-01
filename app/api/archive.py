@@ -22,7 +22,7 @@ from app.config import get_settings
 from app.core.directory_governance import find_blocking_group_for_record, normalize_dir_path
 from app.core.episode_parser import companion_matches_video, classify_content_unit, is_subtitle_file, is_video_file, parse_episode
 from app.core.inspector import _parse_season_number, _verified_video, diagnose_season
-from app.core.segments import segment_number
+from app.core.segments import analyze_regular_segment_integrity, format_incomplete_segments_brief, segment_number
 from app.core.source_cleanup_assets import (
     checked_listing,
     clean_legacy_auxiliary_folder,
@@ -618,7 +618,22 @@ def _plan_cross_library_incremental_merge(
                     for ep in s_eps
                 )
             )
-            if allow_pack_overlap_dedup and equiv_unit:
+            complementary_segment = (
+                cu_s.get("segment_part") is not None
+                and not cu_s.get("is_extra")
+                and all(
+                    bool(dest_units_by_ep.get(ep))
+                    and all(
+                        cu_d.get("segment_part") is not None
+                        and cu_d.get("segment_part") != cu_s.get("segment_part")
+                        for cu_d in dest_units_by_ep.get(ep, [])
+                    )
+                    for ep in overlapping_eps
+                )
+            )
+            if complementary_segment:
+                videos_to_move.append(sf)
+            elif allow_pack_overlap_dedup and equiv_unit:
                 redundant_overlap_videos.append(sf)
                 overlap_eps.update(s_eps)
             else:
@@ -1148,6 +1163,7 @@ async def preview_archive(
     blocked_ids: list[str] = []
 
     arc_cat_cache: dict[str, list[dict] | None] = {}
+    auto_healed_task_ids: set[str] = set()
     try:
         from app.core.season_classifier import TERMINAL_STATUSES, get_record_work_main_category
 
@@ -1324,16 +1340,6 @@ async def preview_archive(
                 continue
 
             preserve_versions = rec.status == "period_ready"
-            if not preserve_versions and any(segment_number(f.get("name", "")) is not None for f in contents):
-                if not is_force:
-                    item_plan["block_reason"] = "源季含分段编号文件，请先核对上下段和整期版"
-                    item_plan["next_step"] = _resolve_blocked_next_step(work_cat)
-                    item_plan["can_force_archive"] = True
-                    item_plan["summary_lines"] = [f"✗ {item_plan['block_reason']}"]
-                    blocked_ids.append(rec.id)
-                    items.append(item_plan)
-                    continue
-                force_bypass_notes.append("分段编号文件核对")
 
             # 5. 检查归档库同分类是否存在同 [tmdbid] 异名物理目录，并只读读取目标剧集目录（不创建目录）
             alias_align_info = (
@@ -1494,6 +1500,76 @@ async def preview_archive(
                     items.append(item_plan)
                     continue
 
+            # 智能分段完整性核验（v2.5.97）：衍生分段、整集+分段共存、成套配对分段、英文篇章副标题全自动放行；
+            # 真残缺孤立单分段（如仅存 S03E01-part4）自动自愈归入「缺集待补」寻源补齐
+            seg_check = analyze_regular_segment_integrity(
+                regular_contents + dest_season_files,
+                rec.season_number,
+                rec.total_episodes,
+            )
+            if not preserve_versions and not seg_check["is_complete"]:
+                if not is_force:
+                    if seg_check["incomplete_episodes"]:
+                        inc_eps_sorted = sorted(seg_check["incomplete_episodes"].keys())
+                        brief_parts = format_incomplete_segments_brief(seg_check["incomplete_episodes"])
+                        if rec.season_finished and rec.total_episodes and rec.status == "archive_ready":
+                            try:
+                                old_rec_eps = [
+                                    int(x)
+                                    for x in json.loads(rec.recognized_episodes_json or "[]")
+                                    if str(x).isdigit() and int(x) > 0
+                                ]
+                            except Exception:
+                                old_rec_eps = []
+                            inc_set = set(inc_eps_sorted)
+                            healed_rec_eps = sorted(e for e in old_rec_eps if e not in inc_set)
+                            healed_missing = sorted(
+                                (set(range(1, int(rec.total_episodes) + 1)) - set(healed_rec_eps)) | inc_set
+                            )
+                            rec.recognized_episodes_json = json.dumps(healed_rec_eps)
+                            rec.missing_episodes_json = json.dumps(healed_missing)
+                            rec.status = "download_needed"
+                            rec.status_detail = (
+                                f"已完结但缺 {len(healed_missing)} 集: {healed_missing}"
+                                f"（源端 {brief_parts} 缺少完整正片或配对分段，已自动转入「缺集待补」寻源补齐）"
+                            )
+                            try:
+                                ev_obj = json.loads(rec.evidence_json or "{}") if getattr(rec, "evidence_json", None) else {}
+                            except Exception:
+                                ev_obj = {}
+                            if not isinstance(ev_obj, dict):
+                                ev_obj = {}
+                            ev_obj["segment_integrity"] = seg_check
+                            rec.evidence_json = json.dumps(ev_obj, ensure_ascii=False)
+                            if rec.task_id:
+                                auto_healed_task_ids.add(rec.task_id)
+                            item_plan["current_category"] = "download"
+                            item_plan["next_step"] = "goto_download"
+                            item_plan["auto_routed_to_download"] = True
+                            item_plan["block_reason"] = (
+                                f"第 {inc_eps_sorted} 集仅存残缺分段 ({brief_parts})，缺少完整正片，已自动转入「缺集待补」排队寻源"
+                            )
+                        else:
+                            item_plan["block_reason"] = (
+                                f"第 {inc_eps_sorted} 集仅存残缺分段 ({brief_parts})，缺少完整正片或配对分段"
+                            )
+                            item_plan["next_step"] = _resolve_blocked_next_step(
+                                "download" if rec.status == "download_needed" else work_cat
+                            )
+                        item_plan["conflict_files"] = seg_check["incomplete_files"][:4]
+                    else:
+                        unnum_samples = ", ".join(seg_check["unnumbered_segment_files"][:2])
+                        item_plan["block_reason"] = f"源季含无法识别集号的分段视频 ({unnum_samples})，安全暂停"
+                        item_plan["conflict_files"] = seg_check["unnumbered_segment_files"][:4]
+                        item_plan["next_step"] = _resolve_blocked_next_step(work_cat)
+                    item_plan["can_force_archive"] = True
+                    item_plan["summary_lines"] = [f"✗ {item_plan['block_reason']}"]
+                    blocked_ids.append(rec.id)
+                    items.append(item_plan)
+                    continue
+                force_bypass_notes.append("残缺分段文件核对")
+
+            if existing_season:
                 merge_plan = _plan_cross_library_incremental_merge(
                     regular_contents,
                     dest_season_files,
@@ -1591,8 +1667,13 @@ async def preview_archive(
                             "reason": f"源剧根仍有其他目录 ({', '.join(other_subdirs[:2])})，公共资料留源",
                         })
                 else:
+                    from app.core.auxiliary_inventory import is_ignorable_junk_or_scrape_temp
+
                     known_root = [rf.get("name", "") for rf in root_files if _is_known_show_public_asset(rf.get("name", ""))]
-                    unknown_root = [rf for rf in root_files if not _is_known_show_public_asset(rf.get("name", ""))]
+                    unknown_root = [
+                        rf for rf in root_files
+                        if not (_is_known_show_public_asset(rf.get("name", "")) or is_ignorable_junk_or_scrape_temp(rf.get("name", "")))
+                    ]
                     if unknown_root:
                         item_plan["will_cleanup_show_root"] = False
                         item_plan["show_root_note"] = f"源剧根含未知附件 ({', '.join(u.get('name','') for u in unknown_root[:2])})，将安全留源"
@@ -1646,6 +1727,8 @@ async def preview_archive(
                 summary_lines.append(
                     f"⚡ 人工复核强制归档：已放行「{bypass_desc}」，严格保持同名零覆盖与双端核验"
                 )
+            if not preserve_versions and seg_check.get("has_any_segment_tag") and seg_check.get("summary_note"):
+                summary_lines.append(f"• 智能分段核验：{seg_check['summary_note']}")
             bonus_eps = _extract_adjacent_bonus_episodes(rec)
             if bonus_eps:
                 summary_lines.append(
@@ -1681,6 +1764,11 @@ async def preview_archive(
 
     finally:
         await cd2.close()
+
+    if auto_healed_task_ids:
+        for healed_tid in auto_healed_task_ids:
+            await _refresh_task_summary(healed_tid, db)
+        await db.commit()
 
     _ARCHIVE_PREVIEW_PLANS[plan_id] = {
         "plan_id": plan_id,
@@ -1983,11 +2071,69 @@ async def execute_archive(
                         finally:
                             await mp.close()
 
-                    if not preserve_versions and not is_force and any(segment_number(f.get("name", "")) is not None for f in contents):
-                        err_msg = f"{rec.show_name}: 请先核对上下段和整期版"
-                        errors.append(err_msg)
-                        season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="goto_anomaly"))
-                        continue
+                    if not preserve_versions and not is_force:
+                        exec_seg_check = analyze_regular_segment_integrity(
+                            contents, rec.season_number, rec.total_episodes
+                        )
+                        if not exec_seg_check["is_complete"]:
+                            # 只读检查已有目标季是否存在互补分段或完整正片（零写入，不调用 mkdir）
+                            try:
+                                ro_tgt_parent = await cd2.list_files(target_parent, force_refresh=True)
+                            except Exception:
+                                ro_tgt_parent = []
+                            ro_cand_seasons = [
+                                f for f in ro_tgt_parent if f.get("isDirectory") and (
+                                    _parse_season_number(f.get("name", "")) == rec.season_number
+                                    or f.get("name", "").lower() == season_dir_name.lower()
+                                )
+                            ]
+                            if len(ro_cand_seasons) == 1:
+                                ro_s_path = ro_cand_seasons[0].get("path") or f"{target_parent}/{ro_cand_seasons[0].get('name')}"
+                                try:
+                                    ro_dest_files = await cd2.list_files(ro_s_path, force_refresh=True)
+                                except Exception:
+                                    ro_dest_files = []
+                                if ro_dest_files:
+                                    exec_seg_check = analyze_regular_segment_integrity(
+                                        contents + ro_dest_files, rec.season_number, rec.total_episodes
+                                    )
+                        if not exec_seg_check["is_complete"]:
+                            if exec_seg_check["incomplete_episodes"]:
+                                inc_eps_sorted = sorted(exec_seg_check["incomplete_episodes"].keys())
+                                brief_parts = format_incomplete_segments_brief(exec_seg_check["incomplete_episodes"])
+                                if rec.season_finished and rec.total_episodes and rec.status == "archive_ready":
+                                    try:
+                                        old_rec_eps = [
+                                            int(x)
+                                            for x in json.loads(rec.recognized_episodes_json or "[]")
+                                            if str(x).isdigit() and int(x) > 0
+                                        ]
+                                    except Exception:
+                                        old_rec_eps = []
+                                    inc_set = set(inc_eps_sorted)
+                                    healed_rec_eps = sorted(e for e in old_rec_eps if e not in inc_set)
+                                    healed_missing = sorted(
+                                        (set(range(1, int(rec.total_episodes) + 1)) - set(healed_rec_eps)) | inc_set
+                                    )
+                                    rec.recognized_episodes_json = json.dumps(healed_rec_eps)
+                                    rec.missing_episodes_json = json.dumps(healed_missing)
+                                    rec.status = "download_needed"
+                                    rec.status_detail = (
+                                        f"已完结但缺 {len(healed_missing)} 集: {healed_missing}"
+                                        f"（源端 {brief_parts} 缺少完整正片，已自动转入「缺集待补」寻源补齐）"
+                                    )
+                                    affected_tasks.add(rec.task_id)
+                                    err_msg = f"{rec.show_name} S{rec.season_number:02d}: 第 {inc_eps_sorted} 集仅存残缺分段 ({brief_parts})，已自动转入「缺集待补」"
+                                    errors.append(err_msg)
+                                    season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="goto_download"))
+                                    continue
+                                err_msg = f"{rec.show_name} S{rec.season_number:02d}: 第 {inc_eps_sorted} 集仅存残缺分段 ({brief_parts})，缺少完整正片"
+                            else:
+                                unnum_samples = ", ".join(exec_seg_check["unnumbered_segment_files"][:2])
+                                err_msg = f"{rec.show_name} S{rec.season_number:02d}: 源季含无法识别集号的分段视频 ({unnum_samples})"
+                            errors.append(err_msg)
+                            season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="goto_anomaly"))
+                            continue
 
                     try:
                         # 确保目标父目录存在并初始化/复用快照（若归档库存在已确认对齐的唯一同 [tmdbid] 旧异名目录，先原子重命名防分裂）
@@ -3372,7 +3518,15 @@ async def _clean_duplicates_impl(
                         all_fresh_eps.extend(fv.episode_numbers)
 
                     from collections import Counter
-                    fresh_recognized = sorted(set(all_fresh_eps))
+                    fresh_seg = analyze_regular_segment_integrity(
+                        fresh_files, rec.season_number, rec.total_episodes, require_positive_size=True
+                    )
+                    fresh_inc_eps = (
+                        set(fresh_seg["incomplete_episodes"].keys())
+                        if (not rec.status.startswith("period_") and rec.total_episodes and fresh_seg["incomplete_episodes"])
+                        else set()
+                    )
+                    fresh_recognized = sorted(set(all_fresh_eps) - fresh_inc_eps)
 
                     # 清理后立即以统一内容等价引擎重算是否还存在真重复副本（防止加长版/普通版共存被判成重复循环 · G26）
                     historical_names = deleted_history.get(rec.id, set()) | {posixpath.basename(p) for p in deleted_video_paths}
@@ -3733,6 +3887,17 @@ async def _verify_deferred_deleted_dirs_batch(
     return failures
 
 
+def _compact_single_clean_source_error(raw_msg: str, label: str) -> str:
+    """剥离单季清源回执外层的批量统计包裹头与重复剧名，避免批次失败提示出现套娃重复。"""
+    s = str(raw_msg or "").strip()
+    marker = "项提醒:"
+    if s.startswith("清源结果：0/1 季完成") and marker in s:
+        s = s.split(marker, 1)[1].strip()
+    if label and s.startswith(f"{label}:"):
+        s = s[len(label) + 1 :].strip()
+    return s or str(raw_msg or "").strip()
+
+
 async def _clean_source_redundant_impl(
     body: _ArchiveRequest,
     db: AsyncSession,
@@ -4060,8 +4225,10 @@ async def _clean_source_redundant_impl(
                     continue
 
                 if not src_video_eps and not src_unique_content_videos:
-                    # 源端仅剩附件且归档已独立完整覆盖全季（Section 6.1）
-                    if rec.total_episodes and set(range(1, rec.total_episodes + 1)) <= target_video_eps:
+                    # 源端仅剩附件且归档已独立完整覆盖全季（Section 6.1），或源季已确认清理仅继续收尾外层
+                    if (season_already_deleted and target_video_eps) or (
+                        rec.total_episodes and set(range(1, rec.total_episodes + 1)) <= target_video_eps
+                    ):
                         pass
                     else:
                         has_video = any(not f.get("isDirectory") and is_video_file(f.get("name", "")) for f in src_files)
@@ -5697,7 +5864,12 @@ async def _run_recommended_batch_plan_locked(
                     step_receipts[step_key] = rec_obj
                     executed_redundant.append(rec_obj)
                 else:
-                    failed_steps.append({"step": step_key, "kind": "clean_redundant_source", "title": label, "error": res.message})
+                    failed_steps.append({
+                        "step": step_key,
+                        "kind": "clean_redundant_source",
+                        "title": label,
+                        "error": _compact_single_clean_source_error(res.message, label),
+                    })
             except Exception as e:
                 failed_steps.append({"step": step_key, "kind": "clean_redundant_source", "title": label, "error": str(e)})
             plan.pop("inflight_step", None)

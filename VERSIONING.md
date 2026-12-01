@@ -1,6 +1,32 @@
 # MediaFlow 版本管理
 
-## v2.5.95（2026-12-01）
+## v2.5.97（2026-12-01，已同步 GitHub）
+
+- **「齐全可归档 · 初检／归档全链路」智能分段完整性自动核验放行与残缺单分段自动转入「缺集待补」免手动闭环**：
+  - **统一正片分段完整性语义核验引擎，彻底终结「源季含分段编号文件」一刀切人工阻塞（`app/core/segments.py`、`app/core/episode_parser.py`、`app/api/archive.py`）**：
+    - 复盘现网批量归档预检中 6 部剧集（《厨艺大师》S16、《盲盒旅行局》S01、《女子推理社》S01、《忙忙碌碌寻宝藏》S01、《无限超越班》S01、《喜剧之王单口季》S03）均被 `any(segment_number(...) is not None)` 粗糙拦截的问题；新增 `analyze_regular_segment_integrity` 与 `is_story_arc_episode_title_part`，全自动免人工放行 4 类合法分段形态：
+      1. **非正片衍生与附件分段自动隔离**：正片均为完整单集，仅 `加更 (Extra.Version)`、`福利局 (Plus)`、`纯享`、`花絮` 等衍生视频或 `.nfo/.jpg` 附件携带 `Part1/Part2`（如《盲盒旅行局》S01）；
+      2. **整期正片兜底 + 同集分段共存**：各集已有无分段完整正片，同时保留同集 `Part1+Part2` 版本（如《女子推理社》S01、《忙忙碌碌寻宝藏》S01）；
+      3. **成套连续分段配齐（集内配对／跨相邻集顺序配对／跨库上下段互补）**：同集内具备从 `Part1` 起的连续分段（如《无限超越班》S01 的 `Part1+Part2`），或跨相邻集按 `E01→Part1, E02→Part2` 顺序成对，或源端 `Part2` 与归档库既有 `Part1` 跨库无冲突互补汇入；
+      4. **欧美剧英文分集篇章副标题独立成集**：精准识别集号与 `Part N` 之间含明确英文剧情副标题词的独立单集（如《厨艺大师》S16 的 `S16E18.Finale.Part.2`、`S03E08.Elevation.Part.1`）；同时加固 `detect_segment_part` 正则词边界，兼容紧连 `PartA~PartD` 的同时彻底杜绝将 `Party` / `Parts` / `Apartment` 等英文词误吸为分段。
+  - **孤立残缺单分段全自动剔除伪齐全并自愈导流至「缺集待补」（`app/core/inspector.py`、`app/api/archive.py`、`app/services/download_service.py`、`frontend/index.html`）**：
+    - 针对某集正片仅存孤立残缺单分段（如《喜剧之王单口季》S03 的 `E01` 仅存 `S03E01-part4` 而无整集、缺 `Part1..3`）：初检与重复清理后重算直接从已收齐正片集剔除该集并自动归入「缺集待补」（`download_needed`，`missing=[1]`）；
+    - 对历史存量误标 `archive_ready` 的记录，在归档预检或执行时当场无损自愈更新为 `download_needed`、刷新任务统计并在前端后台静默同步列表（提供「前往『缺集待补』查看」直达按钮），同时完全不阻塞同批其余合格剧集一键归档；同步扩充 `download_service` 多位数分段词干剥离与 `review_engine` 空视频目录保护。
+  - **新增专项回归测试与方案文档升级**：新增 `tests/test_v2597_smart_segment_auto_archive.py` 并注册至 `tests/run_all_tests.py`；同步核对更新《MediaFlow齐全可归档模块需求与交互方案》至 `v2.5.97`。
+
+## v2.5.96（2026-12-01，已同步 GitHub）
+
+- **「待复核清理 · 批量冗余清理」Emby 原子保存残留 UUID 刮削临时文件自动清理与外层收尾闭环**：
+  - **扩展识别 Emby / Jellyfin 定时刮削原子写中断遗留的 `<UUID>.<刮削扩展名>` 临时文件（`app/core/auxiliary_inventory.py`）**：
+    - 复盘现网综艺《新世代厨神 (2025) `[tmdbid=298620]`》S01 与《终极生还组：丛林篇 (2026) `[tmdbid=322803]`》S01 在「批量冗余清理」中报 `源剧集目录存在未知附件 (3e668123-df56-4c1b-b56a-feae20b569e7.jpg, ..., cd9678ef-f469-4572-9d3b-98d3df90cf33.nfo)` 的根因：Emby 每 6 小时定时刷新元数据时先以 `Guid.NewGuid()`（标准 `8-4-4-4-12` 十六进制 UUID）在同目录写出与 `poster.jpg` / `tvshow.nfo` 完全同字节大小的临时文件再覆盖重命名，遇云盘瞬态并发锁竞争时遗留孤儿 UUID 文件。
+    - 升级 `_SCRAPE_TEMP_FILE_RE` 精准匹配标准连字符 UUID 词干（兼容前导 `.`、`{...}` 及尾随 `.tmp/.temp/.bak`）搭配纯刮削扩展名（`nfo/xml/tmp/temp/bak` 及标准图片扩展名）；严格守护安全红线——UUID 命名的视频、字幕、压缩包、`.strm`、`.txt`、`.pdf`、`.bin` 及任意非 UUID 普通未知文件（如 `photo.jpg`、`unknown.bin`）100% 保持拦截保护；清源收尾时对 UUID 临时刮削文件原地直接销毁，**绝不迁入污染归档库**，同时继续将归档剧根缺失的标准公共刮削资产补齐到位后彻底移除空壳源剧根。
+  - **打通归档预检剧根临时垃圾过滤、重复清理 `.tmp` 防误拦与单季清源失败提示去重（`app/api/archive.py`、`app/core/review_engine.py`）**：
+    - 修复 `preview_archive` 检查源剧根未知附件时漏排 `is_ignorable_junk_or_scrape_temp` 导致预检误报“源剧根含未知附件”的不一致；加固 `season_already_deleted` 分支继续清理剧集外层的幂等放行；
+    - `generate_review_clean_plan` 排除刮削器临时 `.tmp` 文件进入 `tmp_files`，避免残留 `poster.jpg.tmp` / `<uuid>.nfo.tmp` 被误判为“临时下载写入中”阻塞同集重复视频清理；
+    - 新增 `_compact_single_clean_source_error` 剥离推荐批次单季清源失败回执外层的 `清源结果：0/1 季完成...` 套娃头与重复剧名，使真实待人工核实附件提示清晰直白。
+  - **新增专项回归测试与方案文档升级**：新增 `tests/test_v2596_uuid_scrape_temp_cleanup.py` 并注册至 `tests/run_all_tests.py`；同步升级《MediaFlow待复核清理模块需求与交互方案》至 `v2.5.96`。
+
+## v2.5.95（2026-12-01，已同步 GitHub）
 
 - **源目录数与五模块剧集数实时对账、同名纯附件已归档源端统一纳管与无季剧根外壳自动发现**：
   - **打通 CloudDrive2 源目录数 ↔ 五模块作品季数全透明对账条（`app/schemas/task.py`、`app/services/gap_fill_tracker.py`、`app/services/task_service.py`、`app/api/tasks.py`、`frontend/index.html`）**：

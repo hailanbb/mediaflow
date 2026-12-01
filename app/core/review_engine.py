@@ -348,8 +348,15 @@ def generate_review_clean_plan(
         if p
     }
 
+    from app.core.auxiliary_inventory import is_ignorable_junk_or_scrape_temp
+
     preserved_subdirs = [f for f in files if f.get("isDirectory") and not f.get("verified_auxiliary_only")]
-    tmp_files = [f for f in files if not f.get("isDirectory") and TMP_DOWNLOAD_REGEX.search(f.get("name", ""))]
+    tmp_files = [
+        f for f in files
+        if not f.get("isDirectory")
+        and TMP_DOWNLOAD_REGEX.search(f.get("name", ""))
+        and not is_ignorable_junk_or_scrape_temp(f.get("name", ""))
+    ]
     videos = [f for f in files if not f.get("isDirectory") and MEDIA_REGEX.search(f.get("name", ""))]
 
     # 1. 安全门禁：0 字节视频安全熔断
@@ -774,6 +781,8 @@ def generate_review_clean_plan(
         reason = distinct_retention_note
     elif all_missing:
         reason = f"现有各集无多余冗余副本 ({missing_desc})"
+    elif not videos:
+        reason = "目录内未检测到视频文件"
     else:
         reason = "全剧已就绪，无需清理任何文件"
 
@@ -801,5 +810,5 @@ def generate_review_clean_plan(
         "unparsed_videos": [u.get("name", "") for u in unparsed_videos if u.get("key") == "unparsed"],
         "all_distinct_retained": all_distinct_retained,
         "distinct_retention_note": distinct_retention_note,
-        "status": "ready" if can_clean else ("skip" if tmp_files else "clean_done"),
+        "status": "ready" if can_clean else ("skip" if (tmp_files or not videos) else "clean_done"),
     }

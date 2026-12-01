@@ -40,9 +40,11 @@ from app.core.directory_governance import (
     sync_directory_groups_for_task,
 )
 from app.core.segments import (
+    analyze_regular_segment_integrity,
     diagnose_periods,
     diagnose_periods_structured,
     episode_segments,
+    format_incomplete_segments_brief,
     segment_number,
 )
 from app.core.review_engine import generate_review_clean_plan
@@ -1282,12 +1284,26 @@ async def run_inspection(
                 tmdb_tot = info.get("tmdb_total") or total_eps
                 is_split = info.get("is_split_edition", False)
 
+            # 智能核验正片分段完整性（v2.5.97）：孤立残缺单分段（如仅存 S03E01-part4 而无整集/前序分段）
+            # 在非期号分段表中不充当已收齐完整正片，自动归入缺集待补寻源补齐
+            is_period_table_season = any(any(v) for v in (info.get("parts") or {}).values())
+            seg_integrity = analyze_regular_segment_integrity(
+                season_files, season_num, total_eps, require_positive_size=True
+            )
+            incomplete_seg_eps: set[int] = (
+                set(seg_integrity["incomplete_episodes"].keys())
+                if (not is_period_table_season and seg_integrity["incomplete_episodes"])
+                else set()
+            )
+
             # 智能剥离断崖孤立集号（如正片 1..12，断崖孤立出现 56）
             ref_max = max(db_tot or 0, total_eps or 0) or None
             regular_nums, outlier_nums = separate_outliers(all_ep_nums, expected_max=ref_max)
             recognized = sorted(set(regular_nums)) if regular_nums else sorted(set(all_ep_nums))
             if not regular_nums:
                 outlier_nums = []
+            if incomplete_seg_eps and (total_eps or info.get("broadcast_evidence")):
+                recognized = [e for e in recognized if e not in incomplete_seg_eps]
 
             source_total_conflict_info: dict[str, Any] | None = None
             if db_tot and tmdb_tot and db_tot != tmdb_tot:
@@ -1436,6 +1452,9 @@ async def run_inspection(
             )
             if outlier_nums:
                 detail = f"{detail}（已自动隔离断崖集: {outlier_nums}）"
+            if incomplete_seg_eps and status == "download_needed":
+                inc_brief = format_incomplete_segments_brief(seg_integrity["incomplete_episodes"])
+                detail = f"{detail}（源端 {inc_brief} 缺少完整正片或配对分段，已自动归入缺集待补）"
 
             archive_target = ""
             archive_verified = False
@@ -1558,6 +1577,14 @@ async def run_inspection(
                         archived_eps.update(mapped_archive_eps)
 
                     if actual or extra_archive_targets:
+                        if incomplete_seg_eps and archive_items:
+                            comb_seg = analyze_regular_segment_integrity(
+                                season_files + archive_items, season_num, total_eps, require_positive_size=True
+                            )
+                            resolved_eps = incomplete_seg_eps - set(comb_seg["incomplete_episodes"].keys())
+                            if resolved_eps:
+                                recognized = sorted(set(recognized) | resolved_eps)
+                                incomplete_seg_eps -= resolved_eps
                         source_eps = set(recognized)
                         source_pos_eps_list = sorted(e for e in source_eps if isinstance(e, int) and e > 0)
                         expected = set(range(1, (total_eps or 0) + 1))
@@ -1825,7 +1852,7 @@ async def run_inspection(
                 ep_n
                 for p_ep in regular_episodes
                 for ep_n in p_ep.episode_numbers
-                if isinstance(ep_n, int) and ep_n > 0
+                if isinstance(ep_n, int) and ep_n > 0 and ep_n not in incomplete_seg_eps
             })
             trailer_or_e00_files = [
                 f["name"]
@@ -2101,6 +2128,9 @@ async def run_inspection(
                             )
                             status = re_st
                             detail = f"{re_det}（{_rp.get('distinct_retention_note') or '多内容版本均已保留'}）"
+                            if incomplete_seg_eps and status == "download_needed":
+                                inc_brief = format_incomplete_segments_brief(seg_integrity["incomplete_episodes"])
+                                detail += f"（源端 {inc_brief} 缺少完整正片，已归入缺集待补）"
                         review_resolution = {
                             "all_distinct_retained": True,
                             "raw_duplicate_episodes": raw_dups_preserved,
@@ -2134,6 +2164,7 @@ async def run_inspection(
                 }} if meta_evidence.get("rejected_douban") else {}),
                 "review_plan_preview": review_plan_preview,
                 "review_resolution": review_resolution,
+                "segment_integrity": seg_integrity if seg_integrity.get("has_any_segment_tag") else {},
                 "meta_error": meta_evidence.get("meta_error") or "",
                 "stale_cache_reused": bool(info.get("stale_cache_reused")),
                 "matched_work": (

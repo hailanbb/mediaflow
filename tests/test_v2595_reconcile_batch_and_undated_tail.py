@@ -89,7 +89,7 @@ class TestV2595ReleaseSuite(unittest.TestCase):
 
     def test_01_version_and_frontend_copy_polish(self):
         """校验版本号升级为 2.5.95，且前端清理与归并预览文案已去晦涩化、去冗余。"""
-        self.assertEqual(VERSION, "2.5.95")
+        self.assertGreaterEqual(tuple(int(x) for x in VERSION.split(".")), (2, 5, 95))
         root = Path(__file__).resolve().parent.parent
         html = (root / "frontend" / "index.html").read_text(encoding="utf-8")
         self.assertIn("先补移缺失字幕/海报至归档库，再清理源目录", html)

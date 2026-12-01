@@ -109,12 +109,12 @@ _HDR_PATTERN = re.compile(r"(HDR10\+?|Dolby\s*Vision|DV|HLG)", re.IGNORECASE)
 
 # ── 统一内容类别、剪辑版本与分段识别正则（全模块共用） ─────────
 _SEGMENT_PART_PATTERN = re.compile(
-    r"(?:Part[ ._-]*(\d{1,2}|[A-Z])(?=[^a-z0-9]|$)|第\s*\d+\s*[期集][ ._-]*([上中下])|[\s._\-\(\[（]([上中下])(?:集|期|半|段)?[\s._\-\)\]）])",
+    r"(?:(?<![a-zA-Z])Part[ ._-]*(\d{1,2}|[A-D])(?=[^a-zA-Z0-9]|$)|第\s*\d+\s*[期集][ ._-]*([上中下])|[\s._\-\(\[（]([上中下])(?:集|期|半|段)?[\s._\-\)\]）])",
     re.IGNORECASE,
 )
 _CONTENT_KIND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("vlog", re.compile(r"(?:^|[\s._\-\(\[（])(?:Vlog|Diary)(?:$|[\s._\-\)\]）\d])|(?:日记|VLOG)", re.IGNORECASE)),
-    ("extra_ep", re.compile(r"(?:加更(?:版|期)?|加码(?:版)?|(?<![a-zA-Z])Plus(?![a-zA-Z])|(?<![a-zA-Z])EX\d*(?![a-zA-Z])|投递|Deliver|饭局|请吃饭)", re.IGNORECASE)),
+    ("extra_ep", re.compile(r"(?:加更(?:版|期)?|加码(?:版)?|福利局|(?<![a-zA-Z])Plus(?![a-zA-Z])|(?<![a-zA-Z])EX\d*(?![a-zA-Z])|投递|Deliver|饭局|请吃饭)", re.IGNORECASE)),
     ("pure", re.compile(r"(?:纯享(?:版)?|(?<![a-zA-Z])Pure(?![a-zA-Z]))", re.IGNORECASE)),
     ("pilot", re.compile(r"(?:先导(?:片|期)?|先行片|超前(?:企划|点映|预热)?|前瞻|预热|出发前|(?<![a-zA-Z])Before(?![a-zA-Z]))", re.IGNORECASE)),
     ("watch", re.compile(r"(?:陪看|(?<![a-zA-Z])Watch(?![a-zA-Z]))", re.IGNORECASE)),
@@ -139,9 +139,9 @@ _STANDALONE_EXTRA_PREFIX_RE = re.compile(
 
 
 def detect_segment_part(filename: str) -> tuple[int | None, str]:
-    """统一提取上下段 / Part 编号与可读标签。"""
+    """统一提取上下段 / Part 编号与可读标签（杜绝误吸 Party / Apartment 等英文词）。"""
     m = re.search(
-        r"(?:Part[ ._-]*(\d{1,2}|[A-Z])(?=[^a-z0-9]|$)|第\s*\d+\s*[期集][ ._-]*([上中下]))",
+        r"(?:(?<![a-zA-Z])Part[ ._-]*(\d{1,2}|[A-D])(?=[^a-zA-Z0-9]|$)|第\s*\d+\s*[期集][ ._-]*([上中下]))",
         filename or "",
         re.IGNORECASE,
     )

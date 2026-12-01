@@ -913,7 +913,7 @@ def _check_part_title_segment_completeness(
             continue
 
         # 普通剧集 / 带 Part 标题剧集：使用正式集号映射，绝不把 Part 当集号或凭文件数充数
-        ep_stem = re.sub(r"(?i)part[ ._-]*(?:0?[123]|[abc])(?=[^a-z0-9]|$)", "", name)
+        ep_stem = re.sub(r"(?i)(?<![a-z])part[ ._-]*(?:\d{1,2}|[a-d])(?=[^a-z0-9]|$)", "", name)
         ep = parse_episode(ep_stem, entry.get("path", ""), entry.get("size") or 1024)
         if ep.is_extra or ep.is_special:
             continue
@@ -1199,7 +1199,7 @@ def _extract_standalone_episodes(
             return []
         return sorted(set(period_nums))
 
-    ep_stem = re.sub(r"(?i)part[ ._-]*(?:0?[123]|[abc])(?=[^a-z0-9]|$)", "", title) if parts_mode else title
+    ep_stem = re.sub(r"(?i)(?<![a-z])part[ ._-]*(?:\d{1,2}|[a-d])(?=[^a-z0-9]|$)", "", title) if parts_mode else title
     parsed = parse_episode(ep_stem)
     if parsed.is_extra or parsed.is_special:
         return []
@@ -2603,7 +2603,7 @@ async def execute_gap_fill_download(
                     name = f["name"]
                     if f.get("isDirectory") or not is_video_file(name) or not segment_number(name):
                         continue
-                    stem = re.sub(r"(?i)part[ ._-]*(?:0?[123]|[abc])(?=[^a-z0-9]|$)", "", name)
+                    stem = re.sub(r"(?i)(?<![a-z])part[ ._-]*(?:\d{1,2}|[a-d])(?=[^a-z0-9]|$)", "", name)
                     ep = parse_episode(stem, f.get("path", ""), f.get("size", 0))
                     if not ep.is_extra and not ep.is_special and ep.season_number in (None, rec.season_number):
                         parts.append((name, ep.episode_numbers))
