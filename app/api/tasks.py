@@ -11,7 +11,7 @@ import time
 import hashlib
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from collections import Counter
 
@@ -57,6 +57,7 @@ from app.schemas.task import TaskCreate, TaskOut, TaskSummary
 from app.services.gap_fill_tracker import (
     build_identity_key,
     compute_season_gap_fill_view,
+    prefetch_gap_fill_state,
     reconcile_gap_fill_records,
     refresh_task_summary,
     supersede_changed_identity_records,
@@ -252,10 +253,13 @@ def _safe_json(raw: str | None, default: Any) -> Any:
         return default
 
 
-async def _serialize_season_record(db: AsyncSession, r: SeasonRecord) -> dict[str, Any]:
+async def _serialize_season_record(
+    db: AsyncSession, r: SeasonRecord, *, ledger: dict | None = None,
+    preferences: dict[str, str] | None = None, task: Task | None = None,
+) -> dict[str, Any]:
     from app.core.season_classifier import resolve_record_gap_category
-    gap_view = await compute_season_gap_fill_view(db, r)
-    gap_cat_info = await resolve_record_gap_category(db, r)
+    gap_view = await compute_season_gap_fill_view(db, r, prefetched=ledger)
+    gap_cat_info = await resolve_record_gap_category(db, r, preferences=preferences, task=task)
     return {
         "id": r.id,
         "show_name": r.show_name,
@@ -287,10 +291,11 @@ async def _serialize_season_record(db: AsyncSession, r: SeasonRecord) -> dict[st
 async def get_task_seasons(
     task_id: str,
     status: str | None = None,
-    gap_view: str | None = None,
     db: AsyncSession = Depends(get_db),
+    *,
+    gap_view: Literal["todo", "no_resource", "pushed_pending"] | None = None,
 ) -> list[dict]:
-    """获取任务关联的剧季记录，支持状态与真待补/已推送待入库同页过滤。"""
+    """返回作品季清单；提供 gap_view 时只返回缺集模块对应页签的作品季。"""
     task = await db.get(Task, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -309,7 +314,13 @@ async def get_task_seasons(
     from app.services.source_cleanup_state import pending_root_cleanup_ids
     pending_roots = await pending_root_cleanup_ids(db, records)
     records = [r for r in records if r.status != "cleaned_redundant" or r.id in pending_roots]
-    serialized = [await _serialize_season_record(db, r) for r in records]
+    from app.core.season_classifier import prefetch_gap_preferences
+    ledger = await prefetch_gap_fill_state(db, task_id, records)
+    preferences = await prefetch_gap_preferences(db, records)
+    serialized = [
+        await _serialize_season_record(db, r, ledger=ledger, preferences=preferences, task=task)
+        for r in records
+    ]
     for item in serialized:
         if item["id"] in pending_roots:
             item["status"] = "already_archived"
@@ -359,11 +370,12 @@ async def get_task_seasons(
                 if w.get("status") in allowed_st and w.get("main_category") != "airing"
             ]
 
-    if gap_view in ("todo", "pushed_pending"):
+    if gap_view is not None:
         work_records = [
             item
             for item in work_records
-            if (item.get("gap_fill_state") or {}).get("view_bucket") == gap_view
+            if item.get("main_category") == "download"
+            and (item.get("gap_fill_state") or {}).get("view_bucket") == gap_view
         ]
     return work_records
 
@@ -1385,14 +1397,6 @@ async def clean_directory_group_source_season(
     rec = await db.get(SeasonRecord, body.season_record_id)
     if not rec or rec.task_id != task_id or str(rec.tmdb_id or '') != str(group.tmdb_id or ''):
         raise HTTPException(status_code=404, detail="源季不属于当前目录组")
-    presence = await reconcile_source_presence(task_id, rec.id, db)
-    if presence.get('source_absent'):
-        return dict(presence, success=True)
-    if rec.status in ('already_archived', 'cleaned_redundant'):
-        from app.api.archive import _clean_source_redundant_impl, _ArchiveRequest
-        result = await _clean_source_redundant_impl(_ArchiveRequest(season_record_ids=[rec.id]), db)
-        return dict(ok=result.ok, success=result.ok, message=result.message)
-
     if group.status != "confirmed" or group.confirmation_mode != "use_archive_target" or not group.confirmed_target_path:
         raise HTTPException(status_code=400, detail="该目录组尚未确认唯一的有效归档目标目录，禁止删除源端")
 
@@ -1418,6 +1422,14 @@ async def clean_directory_group_source_season(
     }
     if normalize_dir_path(rec.show_path) not in source_paths:
         raise HTTPException(status_code=400, detail="该源季不属于当前目录组的源端路径")
+
+    presence = await reconcile_source_presence(task_id, rec.id, db)
+    if presence.get('source_absent'):
+        return dict(presence, success=True)
+    if rec.status in ('already_archived', 'cleaned_redundant'):
+        from app.api.archive import _clean_source_redundant_impl, _ArchiveRequest
+        result = await _clean_source_redundant_impl(_ArchiveRequest(season_record_ids=[rec.id]), db)
+        return dict(ok=result.ok, success=result.ok, message=result.message)
 
     settings = get_settings()
     norm_source_root = posixpath.normpath(settings.source_root.rstrip("/")) if settings.source_root else ""
@@ -1760,10 +1772,13 @@ def _persist_reconcile_job(job_state: dict[str, Any]) -> None:
         target = _reconcile_job_path(str(job_state.get("job_id") or ""))
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(job_state, ensure_ascii=False), encoding="utf-8")
+        snapshot = {**job_state, "snapshot_saved": True}
+        tmp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
         tmp.replace(target)
-    except Exception:
-        pass
+        job_state["snapshot_saved"] = True
+    except (OSError, ValueError, TypeError):
+        job_state["snapshot_saved"] = False
+        log.exception("核对入库快照写入失败，重启后可能无法恢复该回执，任务 %s", job_state.get("job_id"))
 
 
 def _load_persisted_reconcile_job(job_id: str) -> dict[str, Any] | None:

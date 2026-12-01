@@ -6,26 +6,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>MediaFlow - 智能媒体库整理与归档工作台</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
-  <script src="https://cdn.tailwindcss.com"></script>
-  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          colors: {
-            brand: {
-              50: '#eef2ff',
-              100: '#e0e7ff',
-              500: '#6366f1',
-              600: '#4f46e5',
-              700: '#4338ca',
-            }
-          }
-        }
-      }
-    }
-  </script>
+  <link rel="stylesheet" href="/static/assets/mediaflow.css?v=__MEDIAFLOW_VERSION__">
+  <link rel="stylesheet" href="/static/assets/icons.css?v=__MEDIAFLOW_VERSION__">
   <style>
     html {
       overflow-y: scroll;
@@ -713,50 +695,50 @@
           <!-- 初检结果分类 -->
           <div class="flex sm:grid sm:grid-cols-5 overflow-x-auto sm:overflow-x-visible pb-2 sm:pb-0 gap-2.5 sm:gap-3 mt-4 sm:mt-5 -mx-1 px-1 sm:mx-0 sm:px-0 no-scrollbar snap-x">
 
-            <div onclick="filterResultCategory('review')" id="cat-card-review" class="cursor-pointer rounded-xl p-3 sm:p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-amber-400 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
+            <button type="button" aria-pressed="false" onclick="filterResultCategory('review')" id="cat-card-review" class="text-left focus-visible:outline focus-visible:outline-indigo-500 cursor-pointer rounded-xl p-3 sm:p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-amber-400 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
               <div class="flex items-center justify-between text-xs font-medium text-amber-700 dark:text-amber-400 mb-1">
                 <span>待复核清理</span>
                 <i class="fa-solid fa-broom text-amber-500 text-xs"></i>
               </div>
-              <div class="text-xl sm:text-2xl font-bold text-amber-600 dark:text-amber-400" id="catCountReview">0 <span class="text-xs font-normal">季</span></div>
-              <p class="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">副本清理 / 目录归并 / 归档清源</p>
-            </div>
+              <div class="text-xl sm:text-2xl font-bold text-amber-600 dark:text-amber-400" id="catCountReview">—</div>
+              <p class="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-snug">预览副本清理、目录合并和归档后清源</p>
+            </button>
 
-            <div onclick="filterResultCategory('anomaly')" id="cat-card-anomaly" class="cursor-pointer rounded-xl p-3 sm:p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-rose-400 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
+            <button type="button" aria-pressed="false" onclick="filterResultCategory('anomaly')" id="cat-card-anomaly" class="text-left focus-visible:outline focus-visible:outline-indigo-500 cursor-pointer rounded-xl p-3 sm:p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-rose-400 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
               <div class="flex items-center justify-between text-xs font-medium text-rose-700 dark:text-rose-400 mb-1">
                 <span>异常剧集</span>
                 <i class="fa-solid fa-triangle-exclamation text-rose-500 text-xs"></i>
               </div>
-              <div class="text-xl sm:text-2xl font-bold text-rose-600 dark:text-rose-400" id="catCountAnomaly">0 <span class="text-xs font-normal">季异常</span></div>
-              <p class="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">身份/口径/资料冲突 ➔</p>
-            </div>
+              <div class="text-xl sm:text-2xl font-bold text-rose-600 dark:text-rose-400" id="catCountAnomaly">—</div>
+              <p class="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-snug">核对作品、季号或缺失的资料</p>
+            </button>
 
-            <div onclick="filterResultCategory('download')" id="cat-card-download" class="cursor-pointer rounded-xl p-3 sm:p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-blue-400 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
+            <button type="button" aria-pressed="false" onclick="filterResultCategory('download')" id="cat-card-download" class="text-left focus-visible:outline focus-visible:outline-indigo-500 cursor-pointer rounded-xl p-3 sm:p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-blue-400 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
               <div class="flex items-center justify-between text-xs font-medium text-blue-700 dark:text-blue-400 mb-1">
                 <span>缺集待补</span>
                 <i class="fa-solid fa-cloud-arrow-down text-blue-500 text-xs"></i>
               </div>
-              <div class="text-xl sm:text-2xl font-bold text-blue-600 dark:text-blue-400" id="catCountDownload">0 <span class="text-xs font-normal">季</span></div>
-              <p class="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">补缺/整理修复 ➔</p>
-            </div>
+              <div class="text-xl sm:text-2xl font-bold text-blue-600 dark:text-blue-400" id="catCountDownload">—</div>
+              <p class="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-snug">找缺集、核对在途下载</p>
+            </button>
 
-            <div onclick="filterResultCategory('archive')" id="cat-card-archive" class="cursor-pointer rounded-xl p-3 sm:p-3.5 border-2 border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
+            <button type="button" aria-pressed="true" onclick="filterResultCategory('archive')" id="cat-card-archive" class="text-left focus-visible:outline focus-visible:outline-indigo-500 cursor-pointer rounded-xl p-3 sm:p-3.5 border-2 border-indigo-500 bg-indigo-50/70 dark:bg-indigo-950/30 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
               <div class="flex items-center justify-between text-xs font-medium text-emerald-800 dark:text-emerald-300 mb-1">
                 <span>齐全可归档</span>
                 <i class="fa-solid fa-box-archive text-emerald-600 dark:text-emerald-400 text-xs"></i>
               </div>
-              <div class="text-xl sm:text-2xl font-bold text-emerald-700 dark:text-emerald-400" id="catCountArchive">1 <span class="text-xs font-normal">季已齐</span></div>
-              <p class="text-[10px] sm:text-[11px] text-emerald-600/80 dark:text-emerald-400/80 mt-1 truncate">可归档清单 ➔</p>
-            </div>
+              <div class="text-xl sm:text-2xl font-bold text-emerald-700 dark:text-emerald-400" id="catCountArchive">—</div>
+              <p class="text-[10px] sm:text-[11px] text-emerald-600/80 dark:text-emerald-400/80 mt-1 leading-snug">预览迁入位置和保留文件</p>
+            </button>
 
-            <div onclick="filterResultCategory('airing')" id="cat-card-airing" class="cursor-pointer rounded-xl p-3 sm:p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-indigo-400 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
+            <button type="button" aria-pressed="false" onclick="filterResultCategory('airing')" id="cat-card-airing" class="text-left focus-visible:outline focus-visible:outline-indigo-500 cursor-pointer rounded-xl p-3 sm:p-3.5 border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 hover:border-indigo-400 transition relative group flex-shrink-0 w-36 sm:w-auto snap-start shadow-sm">
               <div class="flex items-center justify-between text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 <span>连载留源</span>
                 <i class="fa-solid fa-clock text-slate-500 text-xs"></i>
               </div>
-              <div class="text-xl sm:text-2xl font-bold text-slate-800 dark:text-slate-200" id="catCountAiring">0 <span class="text-xs font-normal">季</span></div>
-              <p class="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mt-1 truncate">追更留源清单 ➔</p>
-            </div>
+              <div class="text-xl sm:text-2xl font-bold text-slate-800 dark:text-slate-200" id="catCountAiring">—</div>
+              <p class="text-[10px] sm:text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-snug">查看已播、已收和下一集排期</p>
+            </button>
 
           </div>
         </div>
@@ -1188,7 +1170,7 @@
 
       <div class="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
         <button onclick="closeModal('cleanPreviewModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">关闭</button>
-        <button id="cleanPreviewConfirmBtn" onclick="confirmCleanFromPreview()" class="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm">
+        <button id="cleanPreviewConfirmBtn" onclick="confirmCleanFromPreview()" class="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm">
           <i class="fa-solid fa-broom text-xs"></i>
           <span>按此计划执行清理</span>
         </button>
@@ -1513,7 +1495,7 @@
                 <i class="fa-solid fa-circle-check text-xs"></i>
               </span>
               <span class="min-w-0 flex-1">
-                <span class="block font-bold text-slate-800 dark:text-slate-100 text-xs leading-tight">确认源已移删</span>
+                <span class="block font-bold text-slate-800 dark:text-slate-100 text-xs leading-tight">核对源目录是否还在</span>
                 <span class="block text-[10px] text-slate-500 dark:text-slate-400 leading-tight mt-0.5">已在网盘手动删移后对账结案</span>
               </span>
               <i class="fa-solid fa-chevron-right text-[10px] text-slate-400 opacity-60 group-hover:opacity-100 group-hover:translate-x-0.5 transition-all shrink-0"></i>
@@ -1834,7 +1816,7 @@
         <div class="p-10 text-center text-slate-400 text-xs">
           <i class="fa-solid fa-magnifying-glass-chart text-3xl mb-3 text-indigo-300 dark:text-indigo-800 block"></i>
           <p class="font-semibold text-slate-600 dark:text-slate-300">选择梳理范围并点击「开始批量梳理」</p>
-          <p class="mt-1">系统将按您的「补缺站点设置」受控并发检索，自动把可补缺的与真正死种的分开呈现</p>
+          <p class="mt-1">系统将按您的「补缺站点设置」受控并发检索，自动把可补缺的与本轮所选站点未找到资源的条目分开呈现</p>
         </div>
       </div>
 
@@ -1874,28 +1856,6 @@
       <div class="flex justify-end gap-2 pt-2">
         <button onclick="closeModal('cleanRedundantModal')" class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs">取消</button>
         <button onclick="confirmCleanRedundantDone()" class="px-4 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold">确认清理源端</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- 弹窗：复核清理预检确认框 -->
-  <div id="reviewModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-    <div class="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full p-4 sm:p-6 space-y-4 border border-slate-200 dark:border-slate-800 shadow-2xl">
-      <div class="flex items-center justify-between">
-        <div class="flex items-center space-x-2">
-          <i class="fa-solid fa-broom text-amber-600 text-base"></i>
-          <h3 class="text-sm font-bold text-slate-900 dark:text-white" id="reviewModalTitle">冗余清理确认</h3>
-        </div>
-        <button onclick="closeModal('reviewModal')" class="text-slate-400 hover:text-slate-600"><i class="fa-solid fa-xmark"></i></button>
-      </div>
-      <div class="text-xs space-y-2 p-3.5 rounded-xl bg-amber-50/60 dark:bg-amber-950/20 text-slate-700 dark:text-slate-300 font-mono border border-amber-200/60 dark:border-amber-800/40">
-        <div class="font-bold text-amber-800 dark:text-amber-300">• 拟安全清理所选作品季的低画质/同集冗余副本视频及伴生单集刮削</div>
-        <div class="text-emerald-600 dark:text-emerald-400">✓ 严格保护: 外挂字幕 (.srt/.ass)、剧季公共海报/NFO、季前先导特辑 (E00/SP) 绝对不删</div>
-        <div class="text-slate-500">• 清理完成后强读实物核验，全季已齐无冗余的季将自动流转至「齐全可归档」</div>
-      </div>
-      <div class="flex justify-end gap-2 pt-2">
-        <button onclick="closeModal('reviewModal')" class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs">取消</button>
-        <button onclick="confirmReviewDone()" class="px-4 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-bold">确认清理</button>
       </div>
     </div>
   </div>
@@ -2357,7 +2317,7 @@
         const rawMsg = String((e && e.message) || '');
         const isAbort = Boolean((e && e.name === 'AbortError') || (opts.signal && opts.signal.aborted));
         if (!isAbort && (e instanceof TypeError || /failed to fetch|networkerror|load failed|fetch failed/i.test(rawMsg))) {
-          const netErr = new Error('无法连接本地 MediaFlow 服务（请确认 127.0.0.1:8080 服务正在运行，或稍后重试）');
+          const netErr = new Error(`无法连接当前 MediaFlow 服务（${location.origin}），请稍后重试`);
           netErr.isNetworkError = true;
           netErr.rawMessage = rawMsg;
           console.error(`API ${path} [Network]:`, e);
@@ -2733,7 +2693,7 @@
             tip = '结论：MoviePilot 豆瓣主通道正常，系统优先走主通道；如果某些剧搜不到，也会自动切到反代补位。';
           } else if (dbVal.startsWith('fallback:')) {
             const fbName = dbVal === 'fallback:cf_proxy' ? 'Cloudflare Workers 反代' : '本机 Cookie 直连';
-            tip = `结论：豆瓣查询正常可用！当前已自动由「${fbName}」接管兜底，日常初检完全不受影响。`;
+            tip = `结论：豆瓣查询本次查询成功，当前由「${fbName}」接管兜底，备用通道本次查询成功。`;
           } else {
             tip = '结论：主备通道均未连通，请检查上方红灯项或重新保存配置。';
           }
@@ -2960,7 +2920,7 @@
         chips.push(`<span class="px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">同目录多季 +${multiSeasonExtra} 季</span>`);
       }
       const mergeSeasonHint = mergeOnlySeasons > 0 ? `（含待归并目录组内 ${mergeOnlySeasons} 季）` : '';
-      chips.push(`<span class="font-semibold text-emerald-700 dark:text-emerald-400">→ 五模块合计 ${totalWork} 季待办${mergeSeasonHint}</span>`);
+      chips.push(`<span class="font-semibold text-emerald-700 dark:text-emerald-400">→ 五模块已分类 ${totalWork} 季${mergeSeasonHint}</span>`);
       if (skippedEmptyDirs > 0) {
         chips.push(`<span class="text-slate-400 dark:text-slate-500">· 另跳过无标识空目录 ${skippedEmptyDirs} 个</span>`);
       }
@@ -3025,6 +2985,7 @@
               pending_directory_groups: t.summary.pending_directory_groups || 0,
             } : { archive: 0, review: 0, review_clean: 0, review_merge_only: 0, download: 0, download_pushed: 0, airing: 0, archive_check: 0, already_archived: 0, pending_directory_groups: 0 },
             _seasonsLoaded: isSameStatus ? (old._seasonsLoaded || false) : false,
+            _groupsLoadError: Boolean(isSameStatus && old._groupsLoadError),
             _seasonsLoadError: isSameStatus ? (old._seasonsLoadError || false) : false,
             categories: isSameStatus && old.categories ? old.categories : { archive: [], review: [], download: [], download_pushed: [], airing: [], anomaly: [], archive_check: [] },
             directoryGroups: isSameStatus && old.directoryGroups ? old.directoryGroups : [],
@@ -3124,8 +3085,8 @@
                   <span class="text-xs px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 font-mono text-[10px]">${task.tag}</span>
                   <span class="text-slate-400 text-[10px]">${task.time}</span>
                 </div>
-                <h3 class="text-xs font-semibold text-slate-900 dark:text-white truncate">${task.title}</h3>
-                <p class="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate mt-0.5">${task.path}</p>
+                <h3 class="text-xs font-semibold text-slate-900 dark:text-white truncate">${escapeHtml(task.title)}</h3>
+                <p class="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate mt-0.5">${escapeHtml(task.path)}</p>
               </div>
               <div class="flex items-center space-x-1 flex-shrink-0">
                 <span class="w-2.5 h-2.5 rounded-full ${task.statusDot} mt-1"></span>
@@ -3280,8 +3241,8 @@
         : Math.max(0, (task.counts.archive_check || 0) - initDec - initCln);
       if (alreadyEl) {
         alreadyEl.innerHTML = `${task.counts.archive_check || 0} <span class="text-xs font-normal">季异常</span>`
-          + `<div class="text-[11px] font-normal text-slate-500 dark:text-slate-400 mt-0.5">需你决定 ${initDec} 季 · 待决 ${initPend} 季 · 可清源 ${initCln} 季`
-          + (initPendingDg > 0 ? ` · <span class="font-semibold text-amber-700 dark:text-amber-300">涉及 ${initPendingDg} 组待确认</span>` : '')
+          + `<div class="text-[11px] font-normal text-slate-500 dark:text-slate-400 mt-0.5">需你确认 ${initDec} 季 · 待核实 ${initPend} 季${initCln ? ` · 待清源 ${initCln} 季` : ''}`
+
           + (initHeld > 0 ? ` · 暂不处理 ${initHeld} 季` : '')
           + `</div>`;
       }
@@ -3294,7 +3255,10 @@
       if (hasPublishedResults && !task._seasonsLoaded) {
         const fetchSeq = ++_selectTaskSeq;
         try {
-          const seasons = await api(`/api/tasks/${taskId}/seasons`);
+          const [seasons, groupResponse] = await Promise.all([
+            api(`/api/tasks/${taskId}/seasons`),
+            api(`/api/tasks/${taskId}/directory-groups`).catch(() => null)
+          ]);
           if (fetchSeq !== _selectTaskSeq || currentTaskId !== taskId) return;
           task._seasonsLoadError = false;
           task.categories = { archive: [], review: [], download: [], download_pushed: [], airing: [], anomaly: [], held: [], archive_check: [] };
@@ -3490,14 +3454,8 @@
             });
           }
           task._seasonsLoaded = true;
-          try {
-            const dgRes = await api(`/api/tasks/${taskId}/directory-groups`);
-            if (fetchSeq === _selectTaskSeq && currentTaskId === taskId) {
-              task.directoryGroups = (dgRes && Array.isArray(dgRes.groups)) ? dgRes.groups : [];
-            }
-          } catch (_dgErr) {
-            task.directoryGroups = task.directoryGroups || [];
-          }
+          if (Array.isArray(groupResponse?.groups)) task.directoryGroups = groupResponse.groups;
+          task._groupsLoadError = !Array.isArray(groupResponse?.groups);
           const dlLoadedTodo = (task.categories.download || []).length;
           const dlLoadedPushed = (task.categories.download_pushed || []).length;
           const dlNoResource = getGapFillLists(task).no_resource.length;
@@ -3505,19 +3463,6 @@
           task.counts.download_pushed = dlLoadedPushed;
           task.counts.download_no_resource = dlNoResource;
           document.getElementById('catCountDownload').innerHTML = gapFillCountLabel(dlLoadedTodo, dlLoadedPushed, dlNoResource);
-          if (alreadyEl) {
-            const loadedAnom = task.categories.anomaly || [];
-            const loadedHeld = (task.categories.held || []).length;
-            const loadedDec = loadedAnom.filter(x => x.anomalySubCategory === 'decision').length;
-            const loadedCln = loadedAnom.filter(x => x.anomalySubCategory === 'cleanable').length;
-            const loadedPend = Math.max(0, loadedAnom.length - loadedDec - loadedCln);
-            const loadedDg = Array.isArray(task.directoryGroups) ? task.directoryGroups.filter(g => g.status === 'pending_confirm').length : initPendingDg;
-            alreadyEl.innerHTML = `${loadedAnom.length} <span class="text-xs font-normal">季异常</span>`
-              + `<div class="text-[11px] font-normal text-slate-500 dark:text-slate-400 mt-0.5">需你决定 ${loadedDec} 季 · 待决 ${loadedPend} 季 · 可清源 ${loadedCln} 季`
-              + (loadedDg > 0 ? ` · <span class="font-semibold text-amber-700 dark:text-amber-300">涉及 ${loadedDg} 组待确认</span>` : '')
-              + (loadedHeld > 0 ? ` · 暂不处理 ${loadedHeld} 季` : '')
-              + `</div>`;
-          }
         } catch (e) {
           if (fetchSeq === _selectTaskSeq && currentTaskId === taskId) {
             task._seasonsLoadError = true;
@@ -3539,26 +3484,17 @@
         document.getElementById('catCountReview').innerHTML = formatReviewCategoryCount(revCleanSeasons, pendingDgCount, revMergeOnlySeasons);
         if (typeof renderTaskDirectoryReconcileBar === 'function') renderTaskDirectoryReconcileBar(task);
         const anomList = (task.categories && Array.isArray(task.categories.anomaly)) ? task.categories.anomaly : [];
-        const anomCount = anomList.length || (task.counts.archive_check || 0);
-        const cleanableCount = anomList.filter(it => it.actionType === 'clean_redundant' || it.raw?.status === 'already_archived').length;
-        const pendingEvCount = anomList.filter(it => it.actionType === 'system_tracking' || it.raw?.status === 'period_review' || it.raw?.status === 'unknown').length;
-        const decisionCount = Math.max(0, anomCount - cleanableCount - pendingEvCount);
-
-        const anomEl = document.getElementById('catCountAnomaly');
-        if (anomEl) {
-          let extraHtml = '';
-          if (anomCount > 0) {
-            extraHtml += ` · <span class="text-xs font-normal text-amber-700 dark:text-amber-300">需决定${decisionCount}</span> · <span class="text-xs font-normal text-slate-500 dark:text-slate-400">待决${pendingEvCount}</span> · <span class="text-xs font-normal text-emerald-700 dark:text-emerald-300">清源${cleanableCount}</span>`;
-          }
-          if (pendingDgCount > 0) {
-            extraHtml += ``;
-          }
-          anomEl.innerHTML = `${anomCount} <span class="text-xs font-normal">季异常</span>${extraHtml}`;
+        const decisions = anomList.filter(it => it.anomalySubCategory === 'decision').length;
+        const cleanable = anomList.filter(it => it.anomalySubCategory === 'cleanable').length;
+        const pending = anomList.length - decisions - cleanable;
+        const held = task.categories.held?.length || 0;
+        if (alreadyEl) {
+          alreadyEl.innerHTML = `${anomList.length} <span class="text-xs font-normal">季异常</span>`
+            + `<div class="text-[11px] font-normal mt-1">需你确认 ${decisions} 季 · 待核实 ${pending} 季`
+            + (cleanable ? ` · 待清源 ${cleanable} 季` : '')
+            + (held ? ` · 暂不处理 ${held} 季` : '') + '</div>';
         }
       }
-      const anomCount = (task.categories && task.categories.anomaly) ? task.categories.anomaly.length : (task.counts.already_archived || 0);
-      const anomEl = document.getElementById('catCountAnomaly');
-      if (anomEl && !task._seasonsLoaded) anomEl.innerHTML = `${anomCount} <span class="text-xs font-normal">季异常</span>`;
 
       filterResultCategory(currentCategory);
     }
@@ -4186,7 +4122,8 @@
       ['archive', 'review', 'archive_check', 'anomaly', 'download', 'airing'].forEach(c => {
         const card = document.getElementById(`cat-card-${c}`);
         if (!card) return;
-        if (c === cat) {
+        card.ariaPressed = String(c === currentCategory);
+        if (c === currentCategory) {
           card.classList.add('border-2', 'border-indigo-500', 'bg-indigo-50/70', 'dark:bg-indigo-950/30');
           card.classList.remove('border-slate-200', 'dark:border-slate-800');
         } else {
@@ -4243,6 +4180,11 @@
       if (currentCategory !== 'review') {
         panel.classList.add('hidden');
         panel.innerHTML = '';
+        return;
+      }
+      if (task?._groupsLoadError) {
+        panel.classList.remove('hidden');
+        panel.innerHTML = '<p class="p-3 text-amber-700">目录组读取失败。<button type="button" class="underline" onclick="retryLoadSeasons(currentTaskId)">重新读取</button></p>';
         return;
       }
       const allGroups = (task && Array.isArray(task.directoryGroups)) ? task.directoryGroups : [];
@@ -4325,7 +4267,7 @@
           while (s < (minLen - p) && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
           const midA = a.slice(p, a.length - s);
           const midB = b.slice(p, b.length - s);
-          const markCls = 'px-1 py-0.2 rounded bg-amber-200/90 dark:bg-amber-500/40 text-amber-950 dark:text-amber-100 font-bold not-italic';
+          const markCls = 'px-1 py-0.5 rounded bg-amber-200/90 dark:bg-amber-500/40 text-amber-950 dark:text-amber-100 font-bold not-italic';
           const htmlA = `${escapeHtml(a.slice(0, p))}${midA ? `<mark class="${markCls}">${escapeHtml(midA)}</mark>` : ''}${escapeHtml(a.slice(a.length - s))}`;
           const htmlB = `${escapeHtml(b.slice(0, p))}${midB ? `<mark class="${markCls}">${escapeHtml(midB)}</mark>` : ''}${escapeHtml(b.slice(b.length - s))}`;
           return [htmlA, htmlB];
@@ -4510,12 +4452,12 @@
           const entKey = _normCmpKey(_extractShowBaseInfo(ent.raw_name || ent.norm_path || '').cleanTitle);
           const isTmdbNameMatch = Boolean(hasDistinctAliasNames && canonicalKey && entKey === canonicalKey);
           const tmdbMatchBadge = isTmdbNameMatch
-            ? ` <span class="inline-block px-1.5 py-0.2 rounded font-sans text-[10px] bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 align-middle">✓ TMDB 当前剧名</span>`
+            ? ` <span class="inline-block px-1.5 py-0.5 rounded font-sans text-[10px] bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 align-middle">✓ TMDB 当前剧名</span>`
             : '';
 
           return `
             <span class="block break-all leading-relaxed">
-              <span class="inline-block px-1.5 py-0.5 rounded font-sans font-semibold text-[10px] mr-1.5 align-middle ${tagCls}">${tagLabel}</span><span class="align-middle text-slate-700 dark:text-slate-200">${escapeHtml(ent.norm_path || '')}</span>${covSummary ? ` <span class="inline-block px-1.5 py-0.2 rounded border font-sans text-[10px] ml-1 align-middle ${covBadgeCls}">${escapeHtml(covSummary)}</span>` : ''}${tmdbMatchBadge}
+              <span class="inline-block px-1.5 py-0.5 rounded font-sans font-semibold text-[10px] mr-1.5 align-middle ${tagCls}">${tagLabel}</span><span class="align-middle text-slate-700 dark:text-slate-200">${escapeHtml(ent.norm_path || '')}</span>${covSummary ? ` <span class="inline-block px-1.5 py-0.5 rounded border font-sans text-[10px] ml-1 align-middle ${covBadgeCls}">${escapeHtml(covSummary)}</span>` : ''}${tmdbMatchBadge}
             </span>`;
         }).join('');
 
@@ -4780,23 +4722,22 @@
 
       const anomalyItems = (task && task.categories && Array.isArray(task.categories.anomaly)) ? task.categories.anomaly : [];
       const heldItems = (task && task.categories && Array.isArray(task.categories.held)) ? task.categories.held : [];
-      const anomalyDecisionItems = anomalyItems.filter(it =>
-        it.anomalySubCategory === 'decision'
-        || (!it.anomalySubCategory && (
-          Boolean(it.conflict && it.conflict.blocking)
-          || it.raw?.status === 'identity_review'
-          || Boolean(it.evidence && it.evidence.manual_confirmation && it.evidence.manual_confirmation.contradiction && it.evidence.manual_confirmation.contradiction.has_contradiction)
-          || (it.totalEpisodes && it.maxRec > it.totalEpisodes)
-          || it.anomalySubtype === 'episode_overflow'
-        ))
-      );
-      const anomalyCleanableItems = anomalyItems.filter(it =>
-        !anomalyDecisionItems.includes(it)
-        && (it.anomalySubCategory === 'cleanable' || it.actionType === 'clean_redundant' || (it.raw?.status === 'already_archived' && !it.raw?.airing_protected))
-      );
-      const anomalyPendingEvidenceItems = anomalyItems.filter(it =>
-        !anomalyDecisionItems.includes(it) && !anomalyCleanableItems.includes(it)
-      );
+      const anomalyDecisionItems = [];
+      const anomalyCleanableItems = [];
+      const anomalyPendingEvidenceItems = [];
+      for (const item of anomalyItems) {
+        const sub = item.anomalySubCategory;
+        if (sub === 'decision' || (!sub && (item.conflict?.blocking || item.raw?.status === 'identity_review'
+          || item.evidence?.manual_confirmation?.contradiction?.has_contradiction
+          || (item.totalEpisodes && item.maxRec > item.totalEpisodes) || item.anomalySubtype === 'episode_overflow'))) {
+          anomalyDecisionItems.push(item);
+        } else if (sub === 'cleanable' || (!sub && (item.actionType === 'clean_redundant'
+          || (item.raw?.status === 'already_archived' && !item.raw?.airing_protected)))) {
+          anomalyCleanableItems.push(item);
+        } else {
+          anomalyPendingEvidenceItems.push(item);
+        }
+      }
       const curAnomalyTab = (task && task._preferredAnomalyTab)
         ? task._preferredAnomalyTab
         : ((typeof activeAnomalyTab !== 'undefined') ? activeAnomalyTab : 'all');
@@ -4807,12 +4748,18 @@
         batchContainer.innerHTML = `
           <button id="batchActionButton" onclick="executeBatchArchive()" disabled class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold shadow-md shadow-emerald-600/20 transition flex items-center space-x-1.5">
             <i class="fa-solid fa-box-archive text-xs"></i>
-            <span id="batchActionBtnText">批量一键归档所选 (0)</span>
+            <span id="batchActionBtnText">预览所选归档 (0)</span>
           </button>`;
         const lastBatch = (typeof _lastArchiveBatchByTask !== 'undefined' && currentTaskId) ? _lastArchiveBatchByTask[currentTaskId] : null;
         let lastBatchHtml = '';
         if (lastBatch && Array.isArray(lastBatch.results) && lastBatch.results.length > 0) {
-          const okCnt = lastBatch.results.filter(r => r.outcome === 'archived' || r.outcome === 'archived_pending_cleanup').length;
+          const outcomeLabels = {archived: '完成', archived_pending_cleanup: '视频已归档待清源', partial_archived: '部分归档', archive_unverified: '待核验', blocked: '受阻', cancelled_not_started: '未开始'};
+          const outcomeCounts = new Map();
+          for (const row of lastBatch.results) {
+            const label = outcomeLabels[row.outcome] || '待核对结果';
+            outcomeCounts.set(label, (outcomeCounts.get(label) || 0) + 1);
+          }
+          const resultText = [...outcomeCounts].map(([label, count]) => `${count} 季${label}`).join('、');
           const pendingItems = lastBatch.results.filter(r => r.outcome === 'partial_archived' || r.outcome === 'archive_unverified' || r.outcome === 'archived_pending_cleanup');
           const pendingHtml = pendingItems.map(p => {
             const btnLabel = p.outcome === 'partial_archived' ? '核对剩余项' : (p.outcome === 'archive_unverified' ? '核对两端' : '复查收尾');
@@ -4823,7 +4770,7 @@
             </span>`;
           }).join(' ');
           lastBatchHtml = `<div class="mt-1.5 pt-1.5 border-t border-emerald-200/70 dark:border-emerald-800/50 flex items-center gap-2 flex-wrap text-[11px]">
-            <span class="font-semibold text-emerald-800 dark:text-emerald-300">上次归档结果：共 ${lastBatch.results.length} 季，已确认完成 ${okCnt} 季</span>
+            <span class="font-semibold text-emerald-800 dark:text-emerald-300">上次归档结果：共 ${lastBatch.results.length} 季，${resultText}</span>
             ${pendingHtml}
           </div>`;
         }
@@ -4831,8 +4778,8 @@
         banner.innerHTML = `
           <i class="fa-solid fa-circle-check text-emerald-600 text-sm mt-0.5"></i>
           <div class="flex-1 space-y-1">
-            <div class="font-bold text-emerald-900 dark:text-emerald-300">齐全可归档就绪清单：支持单季整移、同季增量合并与先导特辑(Season 0)分流</div>
-            <div class="text-slate-600 dark:text-slate-300">点击归档将先执行只读预检，明示整移/增量合并方式、目标落点及预期留源项；核验到位后自动清理空壳。</div>
+            <div class="font-bold text-emerald-900 dark:text-emerald-300">可预检归档：先查看目标目录和具体文件</div>
+            <div class="text-slate-600 dark:text-slate-300">预览会列出移动、保留及待清理的内容。确认后按清单执行。</div>
             ${lastBatchHtml}
           </div>`;
       } else if (currentCategory === 'review') {
@@ -4852,7 +4799,7 @@
           <button type="button" onclick="viewLastRecommendedExecution()" class="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 text-xs">查看最近执行结果</button>
           <button id="batchActionButton" onclick="executeBatchReview()" disabled class="px-3.5 py-2 rounded-lg bg-slate-700 hover:bg-slate-800 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold shadow-sm transition flex items-center space-x-1.5">
             <i class="fa-solid fa-broom text-xs"></i>
-            <span id="batchActionBtnText">清理所选冗余 (0)</span>
+            <span id="batchActionBtnText">预览所选季清理 (0)</span>
           </button>`;
         banner.className = "p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 flex items-start space-x-3 text-xs";
         banner.innerHTML = `
@@ -4897,7 +4844,7 @@
               身份/口径冲突 ${anomalyDecisionItems.length} 季 · 资料/内容待核实 ${anomalyPendingEvidenceItems.length} 季${heldItems.length > 0 ? ` · 已跳过本轮 ${heldItems.length} 季` : ''}
             </div>
             <div class="text-slate-600 dark:text-slate-300">
-              每张卡片均标明具体问题原因；点击「人工确认」补充正确作品 ID、豆瓣条目或季号后，将自动执行目录与文件修正并重新分流。
+              打开「手动复核」核对作品和季号。可先保存资料；需要改文件时，先查看改名前后清单。
             </div>
           </div>`;
       } else if (currentCategory === 'download') {
@@ -4973,7 +4920,7 @@
           <i class="fa-solid fa-cloud-arrow-down text-blue-500 text-sm mt-0.5"></i>
           <div class="flex-1 space-y-1">
             <div class="font-bold text-blue-900 dark:text-blue-300">缺集待补：自动识别动漫／非动漫规则并推送缺失正片单元</div>
-            <div class="text-slate-600 dark:text-slate-300">动态门槛做种数≥${minSeeders}；单季仅部分分集推送成功时，本季保留在待补中并自动扣减已推送集数；无合格资源结果移入独立页签；主动放弃补缺可单季预览删源，批量删源仅在无合格资源页签提供。</div>
+            <div class="text-slate-600 dark:text-slate-300">动态门槛做种数≥${minSeeders}；还有未搜索或搜索失败的缺集时，本季留在待搜索。若部分已在途、余集本轮均无合格资源，本季转入「等待入库／回执」。</div>
           </div>`;
       } else {
         if (selectAllLabel) selectAllLabel.textContent = "全选连载项";
@@ -5204,14 +5151,19 @@
           const pushedEps = (gapState.pushed_episodes || []).map(e => `E${String(e).padStart(2, '0')}`);
           const segs = [];
           if (gapState.partial_exhausted) {
-            if (pushedEps.length > 0) segs.push(`已推在途: ${pushedEps.slice(0, 6).join(',')}${pushedEps.length > 6 ? '...' : ''}`);
-            if (todoEps.length > 0) segs.push(`余集暂无源: ${todoEps.slice(0, 6).join(',')}${todoEps.length > 6 ? '...' : ''}（待在途入库核对后自动归入无合格资源）`);
+            if (pushedEps.length > 0) segs.push(`已提交： ${pushedEps.slice(0, 6).join(',')}${pushedEps.length > 6 ? '...' : ''}`);
+            if (todoEps.length > 0) segs.push(`所选站点未找到： ${todoEps.slice(0, 6).join(',')}${todoEps.length > 6 ? '...' : ''}（待在途入库核对后自动归入无合格资源）`);
           } else {
             if (todoEps.length > 0) segs.push(`待补: ${todoEps.slice(0, 6).join(',')}${todoEps.length > 6 ? '...' : ''}`);
             if (pushedEps.length > 0) segs.push(`已推: ${pushedEps.slice(0, 6).join(',')}${pushedEps.length > 6 ? '...' : ''}`);
           }
           if (gapState.unverified_count > 0) segs.push(`超时待确认 ${gapState.unverified_count} 项`);
-          else if (gapState.last_outcome && gapState.last_outcome !== 'accepted' && !gapState.partial_exhausted) segs.push(`回执: ${gapState.last_outcome}`);
+          else if (gapState.last_outcome && gapState.last_outcome !== 'accepted' && !gapState.partial_exhausted) {
+            const labels = {zero_hits: '站点未命中', low_seeders: '做种数不足', no_qualified_candidate: '未找到合格资源',
+              search_error: '搜索未完成', submit_error: '提交未完成', rejected: '提交被拒绝',
+              partial: '部分已提交', aborted_unstarted: '尚未提交', submitted_unverified: '提交结果待确认'};
+            segs.push(`上次结果：${labels[gapState.last_outcome] || '请查看本季详情'}`);
+          }
           if (lr && lr.summary_text) {
             segs.push(`上次检索: ${lr.summary_text}`);
           }
@@ -5321,10 +5273,6 @@
                     <i class="fa-solid fa-file-magnifying-glass text-xs"></i>
                     <span>清理预览</span>
                   </button>
-                  <button onclick="handleSingleAction('clean', '${item.id}')" class="px-3 py-1.5 rounded-lg ${actionBtnClass} text-xs font-semibold shadow-sm transition flex items-center gap-1.5">
-                    <i class="fa-solid ${actionIcon} text-xs"></i>
-                    <span>${escapeHtml(item.actionText || '清理重复版本')}</span>
-                  </button>
                 ` : (!(dirGrp && dirGrp.requires_confirm) && item.actionType !== 'clean_redundant' && rawStatus !== 'already_archived' ? `
                   <button onclick="handleSingleAction('${item.actionType}', '${item.id}')" class="px-3 py-1.5 rounded-lg ${actionBtnClass} text-xs font-semibold shadow-sm transition flex items-center gap-1.5">
                     <i class="fa-solid ${actionIcon} text-xs"></i>
@@ -5351,7 +5299,7 @@
                   </button>
                 `}
               `}
-              ${currentCategory !== 'anomaly' ? `<button type="button" onclick="reconcileSourceCard('${escapeJsAttr(item.id)}', this)" class="px-2.5 py-1.5 rounded-lg border text-xs" title="仅当您已在 CD2 手动删除或移走该源目录时点击：系统将强读源目录，若确认已不存在，则将本条目标记为「源已不在」并移出待办（不会删除任何网盘文件，也不影响 MP 下载）" ${['running','paused','stopping'].includes(task.status) ? 'disabled' : ''}>确认源已移删</button>` : ''}
+              ${currentCategory !== 'anomaly' ? `<button type="button" onclick="reconcileSourceCard('${escapeJsAttr(item.id)}', this)" class="px-2.5 py-1.5 rounded-lg border text-xs" title="仅当您已在 CD2 手动删除或移走该源目录时点击：系统将强读源目录，若确认已不存在，则将本条目标记为「源已不在」并移出待办（不会删除任何网盘文件，也不影响 MP 下载）" ${['running','paused','stopping'].includes(task.status) ? 'disabled' : ''} >核对源目录是否还在</button>` : ''}
               ${currentCategory === 'download' && activeGapTab !== 'pushed_pending' && !isAiringCard ? `
                 <button type="button" onclick="openDeleteSourceSeasonModal('${escapeJsAttr(item.id)}')" class="px-2.5 py-1.5 rounded-lg border border-rose-300 text-rose-600 dark:text-rose-400 text-xs font-semibold" title="主动放弃补缺；先预览本季全部文件，再确认删除" ${['running','paused','stopping'].includes(task.status) ? 'disabled' : ''}>删除源端（本季）</button>
               ` : ''}
@@ -5390,14 +5338,14 @@
       if (!batchBtn || !batchBtnText) return;
       if (count > 0) {
         batchBtn.removeAttribute('disabled');
-        if (currentCategory === 'archive') batchBtnText.textContent = `批量一键归档所选 (${count} 季)`;
-        else if (currentCategory === 'review') batchBtnText.textContent = `清理所选冗余 (${count} 季)`;
+        if (currentCategory === 'archive') batchBtnText.textContent = `预览所选归档 (${count} 季)`;
+        else if (currentCategory === 'review') batchBtnText.textContent = `预览所选季清理 (${count} 季)`;
         else if (currentCategory === 'already_archived') batchBtnText.textContent = `批量清理源端冗余 (${count} 季)`;
         else if (currentCategory === 'download') batchBtnText.textContent = `${currentGapView === 'no_resource' ? '批量重新搜索并推送' : '批量一键推送 MP 补缺'} (已选 ${count} 季)`;
       } else {
         batchBtn.setAttribute('disabled', 'true');
-        if (currentCategory === 'archive') batchBtnText.textContent = '批量一键归档所选 (0)';
-        else if (currentCategory === 'review') batchBtnText.textContent = '清理所选冗余 (0 季)';
+        if (currentCategory === 'archive') batchBtnText.textContent = '预览所选归档 (0)';
+        else if (currentCategory === 'review') batchBtnText.textContent = '预览所选季清理 (0 季)';
         else if (currentCategory === 'already_archived') batchBtnText.textContent = '批量清理源端冗余 (0)';
         else if (currentCategory === 'download') batchBtnText.textContent = '请勾选剧季后批量推送 (已选 0 季)';
       }
@@ -5407,147 +5355,124 @@
 
 
     // ── 10.1 复核清理试跑预览 ────────────────────────────────
-    let previewTargetSeasonId = null;
+    let cleanPreviewSequence = 0;
+    let confirmedCleanPlan = null;
 
-    let lastPreviewIsForce = false;
-    let previewTargetSeasonTitle = '';
+    function renderCleanSeasonPreview(p) {
+      const toKeepAll = Array.isArray(p.to_keep) ? p.to_keep : [];
+      const toDeleteAll = Array.isArray(p.to_delete) ? p.to_delete : [];
 
-    async function openCleanPreview(seasonId, title, forceClean = false) {
-      previewTargetSeasonId = seasonId;
-      if (!title) {
-        const item = findItemByRecordId(seasonId);
-        title = item ? `${item.show} - ${item.season}` : '';
-      }
-      previewTargetSeasonTitle = title || previewTargetSeasonTitle;
-      lastPreviewIsForce = forceClean;
-      document.getElementById('cleanPreviewTitle').textContent = `复核清理计划预览: ${previewTargetSeasonTitle}${forceClean ? ' (已启用强制局部清理)' : ''}`;
-      const bodyEl = document.getElementById('cleanPreviewBody');
-      bodyEl.innerHTML = `
-        <div class="p-8 text-center text-slate-400">
-          <i class="fa-solid fa-spinner fa-spin text-2xl mb-2 text-indigo-500"></i>
-          <p>正在分析版本模板与文件画质梯度...</p>
+      const isSpecialFile = f => Boolean(
+        f.episode === 0 ||
+        f.key === 'specials_e00' ||
+        f.key === 'extras' ||
+        (f.reason && (f.reason.includes('特辑') || f.reason.includes('特别篇') || f.reason.includes('先导') || f.reason.includes('花絮') || f.reason.includes('日记') || f.reason.includes('彩蛋')))
+      );
+
+      const regularKeep = toKeepAll.filter(f => !isSpecialFile(f));
+      const specialsKeep = toKeepAll.filter(isSpecialFile);
+
+      let html = `
+        <div class="p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 space-y-1">
+          <div class="font-bold text-indigo-900 dark:text-indigo-300 flex items-center gap-1.5">
+            <i class="fa-solid fa-circle-info"></i>
+            <span>决策结论</span>
+          </div>
+          <div class="text-slate-700 dark:text-slate-200">${escapeHtml(p.version_note || p.reason || '')}</div>
         </div>`;
-      openModal('cleanPreviewModal');
 
-      try {
-        const resp = await api('/api/archive/clean-preview', {
-          method: 'POST',
-          body: JSON.stringify({ season_record_ids: [seasonId], force_clean: forceClean })
-        });
-        if (!resp.ok || !resp.previews || resp.previews.length === 0) {
-          bodyEl.innerHTML = `<div class="p-4 text-red-500">获取清理计划失败: ${resp.message || '未知错误'}</div>`;
-          return;
-        }
-
-        const p = resp.previews[0];
-        const toKeepAll = Array.isArray(p.to_keep) ? p.to_keep : [];
-        const toDeleteAll = Array.isArray(p.to_delete) ? p.to_delete : [];
-
-        const isSpecialFile = f => Boolean(
-          f.episode === 0 ||
-          f.key === 'specials_e00' ||
-          f.key === 'extras' ||
-          (f.reason && (f.reason.includes('特辑') || f.reason.includes('特别篇') || f.reason.includes('先导') || f.reason.includes('花絮') || f.reason.includes('日记') || f.reason.includes('彩蛋')))
-        );
-
-        const regularKeep = toKeepAll.filter(f => !isSpecialFile(f));
-        const specialsKeep = toKeepAll.filter(isSpecialFile);
-
-        let html = `
-          <div class="p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 space-y-1">
-            <div class="font-bold text-indigo-900 dark:text-indigo-300 flex items-center gap-1.5">
-              <i class="fa-solid fa-circle-info"></i>
-              <span>决策结论</span>
-            </div>
-            <div class="text-slate-700 dark:text-slate-200">${escapeHtml(p.version_note || p.reason || '')}</div>
-          </div>`;
-
-        // 1. 正片最优保留文件
-        html += `
-          <div class="space-y-1.5">
-            <div class="font-bold text-emerald-700 dark:text-emerald-400 flex items-center justify-between">
-              <span>✓ 将保留的正片最优版本文件 (${regularKeep.length} 项)</span>
-            </div>
-            <div class="max-h-36 overflow-y-auto space-y-1 p-2 rounded-lg bg-emerald-50/30 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900/40 font-mono text-[11px]">`;
-        if (regularKeep.length > 0) {
-          html += regularKeep.map(f => `
-            <div class="flex items-center justify-between py-0.5 text-slate-700 dark:text-slate-300">
-              <span class="truncate flex-1" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
-              <span class="text-emerald-600 dark:text-emerald-400 font-semibold flex-shrink-0 ml-2">${escapeHtml(f.reason || '最佳画质')}</span>
-            </div>
-          `).join('');
-        } else {
-          html += `<div class="text-slate-400">无正片保留文件</div>`;
-        }
-        html += `</div></div>`;
-
-        // 2. 独立受保护资产（先导特辑、特别企划、花絮等）
-        if (specialsKeep.length > 0) {
-          html += `
-            <div class="space-y-1.5">
-              <div class="font-bold text-sky-700 dark:text-sky-400 flex items-center justify-between">
-                <span class="flex items-center gap-1.5"><i class="fa-solid fa-shield-halved text-sky-500"></i> 受保护先导特辑 / 特别篇资产 (${specialsKeep.length} 项)</span>
-                <span class="text-[10px] text-sky-600/80 dark:text-sky-300/80 font-normal">归档时智能分流至 Season 0</span>
-              </div>
-              <div class="max-h-28 overflow-y-auto space-y-1 p-2 rounded-lg bg-sky-50/40 dark:bg-sky-950/20 border border-sky-200 dark:border-sky-900/40 font-mono text-[11px]">
-                ${specialsKeep.map(f => `
-                  <div class="flex items-center justify-between py-0.5 text-slate-700 dark:text-slate-300">
-                    <span class="truncate flex-1 text-sky-900 dark:text-sky-200" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
-                    <span class="text-sky-600 dark:text-sky-400 font-medium flex-shrink-0 ml-2">${escapeHtml(f.reason || '特别篇/特辑')}</span>
-                  </div>
-                `).join('')}
-              </div>
-            </div>`;
-        }
-
-        // 3. 待删文件
-        html += `
-          <div class="space-y-1.5">
-            <div class="font-bold text-red-600 dark:text-red-400 flex items-center justify-between">
-              <span>✕ 计划安全清理的冗余/残卷/伴生文件 (${toDeleteAll.length} 项)</span>
-            </div>
-            <div class="max-h-40 overflow-y-auto space-y-1 p-2 rounded-lg bg-red-50/30 dark:bg-red-950/20 border border-red-200 dark:border-red-900/40 font-mono text-[11px]">`;
-        if (toDeleteAll.length > 0) {
-          html += toDeleteAll.map(f => `
-            <div class="flex items-center justify-between py-0.5 text-slate-700 dark:text-slate-300">
-              <span class="truncate flex-1 text-red-600 dark:text-red-400" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
-              <span class="text-slate-400 flex-shrink-0 ml-2 font-normal">${escapeHtml(f.reason || '淘汰残卷')}</span>
-            </div>
-          `).join('');
-        } else {
-          html += `<div class="p-2 text-center text-slate-500 dark:text-slate-400">✓ 全季正片已齐，且无多余冗余正片副本需清理。若含特别篇特辑，归档时将智能移入 Season 0。</div>`;
-        }
-        html += `</div></div>`;
-
-        bodyEl.innerHTML = html;
-
-        const confirmBtn = document.getElementById('cleanPreviewConfirmBtn');
-        if (confirmBtn) {
-          confirmBtn.style.display = (p.can_clean && toDeleteAll.length > 0) ? 'flex' : 'none';
-        }
-      } catch (err) {
-        bodyEl.innerHTML = `<div class="p-4 text-red-500">预览失败: ${err.message}</div>`;
+      // 1. 正片最优保留文件
+      html += `
+        <div class="space-y-1.5">
+          <div class="font-bold text-emerald-700 dark:text-emerald-400 flex items-center justify-between">
+            <span>✓ 将保留的正片最优版本文件 (${regularKeep.length} 项)</span>
+          </div>
+          <div class="max-h-36 overflow-y-auto space-y-1 p-2 rounded-lg bg-emerald-50/30 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-900/40 font-mono text-[11px]">`;
+      if (regularKeep.length > 0) {
+        html += regularKeep.map(f => `
+          <div class="flex items-center justify-between py-0.5 text-slate-700 dark:text-slate-300">
+            <span class="truncate flex-1" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+            <span class="text-emerald-600 dark:text-emerald-400 font-semibold flex-shrink-0 ml-2">${escapeHtml(f.reason || '最佳画质')}</span>
+          </div>
+        `).join('');
+      } else {
+        html += `<div class="text-slate-400">无正片保留文件</div>`;
       }
+      html += `</div></div>`;
+
+      // 2. 独立受保护资产（先导特辑、特别企划、花絮等）
+      if (specialsKeep.length > 0) {
+        html += `
+          <div class="space-y-1.5">
+            <div class="font-bold text-sky-700 dark:text-sky-400 flex items-center justify-between">
+              <span class="flex items-center gap-1.5"><i class="fa-solid fa-shield-halved text-sky-500"></i> 受保护先导特辑 / 特别篇资产 (${specialsKeep.length} 项)</span>
+              <span class="text-[10px] text-sky-600/80 dark:text-sky-300/80 font-normal">归档时智能分流至 Season 0</span>
+            </div>
+            <div class="max-h-28 overflow-y-auto space-y-1 p-2 rounded-lg bg-sky-50/40 dark:bg-sky-950/20 border border-sky-200 dark:border-sky-900/40 font-mono text-[11px]">
+              ${specialsKeep.map(f => `
+                <div class="flex items-center justify-between py-0.5 text-slate-700 dark:text-slate-300">
+                  <span class="truncate flex-1 text-sky-900 dark:text-sky-200" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+                  <span class="text-sky-600 dark:text-sky-400 font-medium flex-shrink-0 ml-2">${escapeHtml(f.reason || '特别篇/特辑')}</span>
+                </div>
+              `).join('')}
+            </div>
+          </div>`;
+      }
+
+      // 3. 待删文件
+      html += `
+        <div class="space-y-1.5">
+          <div class="font-bold text-red-600 dark:text-red-400 flex items-center justify-between">
+            <span>✕ 将删除的副本及伴生文件 (${toDeleteAll.length} 项)</span>
+          </div>
+          <div class="max-h-40 overflow-y-auto space-y-1 p-2 rounded-lg bg-red-50/30 dark:bg-red-950/20 border border-red-200 dark:border-red-900/40 font-mono text-[11px]">`;
+      if (toDeleteAll.length > 0) {
+        html += toDeleteAll.map(f => `
+          <div class="flex items-center justify-between py-0.5 text-slate-700 dark:text-slate-300">
+            <span class="truncate flex-1 text-red-600 dark:text-red-400" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+            <span class="text-slate-400 flex-shrink-0 ml-2 font-normal">${escapeHtml(f.reason || '淘汰残卷')}</span>
+          </div>
+        `).join('');
+      } else {
+        html += `<div class="p-2 text-center text-slate-500 dark:text-slate-400">✓ 当前清单没有可删除文件。</div>`;
+      }
+      html += `</div></div>`;
+      return html;
     }
 
-    async function confirmCleanFromPreview(forceClean = false) {
-      if (!previewTargetSeasonId) return;
-      if (forceClean && !confirm(`确认忽略缺失集，仅对已有的重复集优选最高画质并清理低质版本吗？\n此操作将安全删除冗余文件。`)) {
-        return;
-      }
-      closeModal('cleanPreviewModal');
+    async function openCleanPreview(seasonIds, title, forceClean = false) {
+      const ids = [...new Set(Array.isArray(seasonIds) ? seasonIds : [seasonIds])].filter(Boolean);
+      if (!ids.length) return;
+      const sequence = ++cleanPreviewSequence;
+      const taskId = currentTaskId;
+      confirmedCleanPlan = null;
+      const body = document.getElementById('cleanPreviewBody');
+      const confirmButton = document.getElementById('cleanPreviewConfirmBtn');
+      confirmButton.disabled = true;
+      document.getElementById('cleanPreviewTitle').textContent = title || `核对 ${ids.length} 季副本清理清单`;
+      body.textContent = '正在核对保留和删除的文件…';
+      openModal('cleanPreviewModal');
       try {
-        const result = await api('/api/archive/clean', {
-          method: 'POST',
-          body: JSON.stringify({ season_record_ids: [previewTargetSeasonId], force_clean: forceClean || lastPreviewIsForce })
+        const response = await api('/api/archive/clean-preview', {
+          method: 'POST', body: JSON.stringify({task_id: taskId, season_record_ids: ids, force_clean: forceClean})
         });
-        alert(result.message || '清理完成！');
-        const task = taskList.find(t => t.id === currentTaskId);
-        if (task) task._seasonsLoaded = false;
-        await loadTasks();
-        if (currentTaskId) selectTask(currentTaskId);
-      } catch (e) {
-        alert(`清理失败: ${e.message}`);
+        if (sequence !== cleanPreviewSequence || taskId !== currentTaskId) return;
+        if (!response.ok || !Array.isArray(response.previews)) throw new Error(response.message || '预览未完成');
+        const byId = new Map(response.previews.map(row => [row.season_record_id, row]));
+        const items = [];
+        body.innerHTML = ids.map(id => {
+          const row = byId.get(id);
+          if (!row) return `<p>${escapeHtml(findShowDisplayName(id))}：未取得清单，本次跳过。</p>`;
+          const name = `${row.show_name} S${String(row.season_number).padStart(2, '0')}`;
+          if (row.plan_id && row.can_clean && row.to_delete?.length) items.push({id, name, planId: row.plan_id});
+          const summary = `${escapeHtml(name)} · 保留 ${row.to_keep?.length || 0} 项 · 删除 ${row.to_delete?.length || 0} 项`;
+          return `<details class="rounded border p-2" ${ids.length === 1 ? 'open' : ''}><summary>${summary}</summary>${renderCleanSeasonPreview(row)}</details>`;
+        }).join('');
+        confirmedCleanPlan = {taskId, items, forceClean};
+        confirmButton.textContent = items.length ? `确认清理 ${items.length} 季` : '当前没有可执行项';
+        confirmButton.disabled = items.length === 0;
+      } catch (error) {
+        if (sequence === cleanPreviewSequence) body.textContent = `无法生成清单：${error.message}`;
       }
     }
 
@@ -5572,7 +5497,7 @@
         barGradientClass: 'from-purple-500 to-indigo-600',
         items,
         processItem: async (item, i, total, appendLog, abortSignal) => {
-          appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🗑️ 正在清理源端残留: <b>【${item.name}】</b>...</span>`);
+          appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🗑️ 正在清理源端残留: <b>【${escapeHtml(item.name)}】</b>...</span>`);
           try {
             const res = await api('/api/archive/clean-source-redundant', {
               method: 'POST',
@@ -5587,7 +5512,7 @@
               return { success: false };
             }
           } catch (err) {
-            appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 清理失败: 【${item.name}】${err.message}</span>`);
+            appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 清理失败: 【${escapeHtml(item.name)}】${err.message}</span>`);
             return { success: false };
           }
         },
@@ -5930,8 +5855,12 @@
     }
 
     function renderBatchDiscardPreview(data) {
-      return `<p class="font-bold">${escapeHtml(data.message)}</p><p class="text-rose-600">这是主动放弃补缺，不是归档后安全清源。将删除以下季目录（若该剧已无其他季或视频需保留，将一并删除剧集目录并刷新 CD2）；不影响其他季或归档库。</p>`
-        + (data.items || []).map(it => `<details class="border rounded p-2"><summary>${escapeHtml(it.title)}${it.will_delete_show_dir ? ' · [连删剧集目录]' : ''} · 视频 ${it.file_stats.video_count}、字幕 ${it.file_stats.sub_count}、附件 ${it.file_stats.other_count} · ${escapeHtml(it.file_stats.total_size_display)}</summary><div class="break-all font-mono mt-2">${escapeHtml(it.will_delete_show_dir ? (it.target_delete_path || it.show_path || it.season_path) : it.season_path)}</div><div class="max-h-48 overflow-auto mt-2">${(it.files || []).map(f => `<div class="break-all">${escapeHtml(f.path)} · ${f.size} B</div>`).join('')}</div></details>`).join('')
+      const roots = data.show_roots || [];
+      const files = list => (list || []).map(f => `<div class="break-all">${escapeHtml(f.path)} · ${Number(f.size) || 0} B</div>`).join('');
+      return `<p class="font-bold">${escapeHtml(data.message)}</p><p class="text-rose-600">确认后将放弃补缺，并删除下方列明的 ${data.items.length} 个季目录和 ${roots.length} 个剧集外层目录。</p>`
+        + (data.items || []).map(it => `<details class="border rounded p-2"><summary>${escapeHtml(it.title)} · 视频 ${it.file_stats.video_count}、字幕 ${it.file_stats.sub_count}、附件 ${it.file_stats.other_count} · ${escapeHtml(it.file_stats.total_size_display)}</summary><div class="break-all font-mono">${escapeHtml(it.season_path)}</div>${files(it.files)}</details>`).join('')
+        + (data.show_root_notes || []).map(note => `<p>${escapeHtml(note)}</p>`).join('')
+        + roots.map(root => `<details open class="border rounded p-2"><summary>同时删除剧集外层 · ${escapeHtml(root.show_path)} · ${root.files.length} 个附件（${root.total_size_bytes} B）</summary><div class="break-all">涉及季目录：${root.season_paths.map(escapeHtml).join('、')}</div>${files(root.files)}</details>`).join('')
         + (data.blocked?.length ? `<details class="border rounded p-2"><summary>未纳入 ${data.blocked.length} 季（不会执行）</summary>${data.blocked.map(it => `<p>${escapeHtml(it.title)}：${escapeHtml(it.error)}</p>`).join('')}</details>` : '');
     }
 
@@ -5939,6 +5868,7 @@
       const result = data.result || data;
       return `<p class="font-bold">${escapeHtml(result.message || (data.state === 'running' ? '批次仍在执行，请稍后查看回执' : '本轮尚无完整回执；请对账后重新预览剩余项'))}</p>`
         + (result.results || data.results || []).map(it => `<p class="${it.ok ? 'text-emerald-600' : 'text-rose-600'}">${escapeHtml(it.title)}：${escapeHtml(it.message)}</p>`).join('')
+        + (result.show_root_results || data.show_root_results || []).map(it => `<p class="break-all">剧集外层 ${escapeHtml(it.show_path)}：${escapeHtml(it.message)}</p>`).join('')
         + (Array.isArray(data.blocked) ? data.blocked.map(it => `<p>${escapeHtml(it.title)}：未纳入，${escapeHtml(it.error)}</p>`).join('') : '');
     }
 
@@ -5961,7 +5891,7 @@
         if (sequence !== batchDiscardSequence || taskId !== currentTaskId) return;
         batchDiscardPreview = {...data, taskId};
         body.innerHTML = renderBatchDiscardPreview(data);
-        document.getElementById('confirmBatchDiscardBtn').textContent = `确认删除以上 ${data.items.length} 季源目录`;
+        document.getElementById('confirmBatchDiscardBtn').textContent = `确认删除 ${data.items.length} 个季目录、${(data.show_roots || []).length} 个剧集外层`;
         updateBatchDiscardConsent();
       } catch (e) {
         if (sequence === batchDiscardSequence) body.textContent = `预览未完成：${e.message}。未执行删除。`;
@@ -6037,8 +5967,7 @@
       } else if (type === 'archive') {
         openArchivePreviewModal([recordId], name);
       } else if (type.startsWith('review') || type === 'clean') {
-        openModal('reviewModal');
-        document.getElementById('reviewModalTitle').textContent = `复核清理确认: ${name}`;
+        openCleanPreview(recordId, `副本清理预览 · ${name}`);
       } else if (type === 'clean_redundant') {
         openModal('cleanRedundantModal');
         document.getElementById('cleanRedundantTitle').textContent = `清理已归档源端确认: ${name}`;
@@ -6176,7 +6105,10 @@
         : [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
       openArchivePreviewModal(checked, null);
     }
-    function executeBatchReview() { currentActionRecordId = null; openModal('reviewModal'); }
+    function executeBatchReview() {
+      const ids = [...document.querySelectorAll('#episodeItemContainer input[name="itemCheck"]:checked:not(:disabled)')].map(cb => cb.value);
+      openCleanPreview(ids);
+    }
     function executeBatchDownload() {
       currentActionRecordId = null;
       const checked = [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
@@ -6187,6 +6119,8 @@
 
     function openModal(id) { document.getElementById(id).classList.remove('hidden'); }
     function closeModal(id, keepReviewQueue = false) {
+      if (id === 'archiveModal') ++archivePreviewSequence;
+      if (id === 'cleanPreviewModal') { ++cleanPreviewSequence; confirmedCleanPlan = null; }
       if (id === 'batchDiscardModal') {
         batchDiscardSequence += 1;
         batchDiscardPreview = null;
@@ -6343,7 +6277,7 @@
     async function reconcileSourceCard(recordId, btn) {
       if (!currentTaskId || btn?.disabled) return;
       if (typeof currentCategory !== 'undefined' && currentCategory === 'download' && typeof activeGapTab !== 'undefined' && activeGapTab === 'pushed_pending') {
-        if (!confirm('「确认源已移删」仅用于在 CD2 已手动删除或移走源目录后将本条移出待办（不会删除任何网盘文件，也不会取消 MP 下载）。\n\n若只是想检查下载是否已入库，请点击顶部的「核对入库」。\n\n确定要核对源目录并移出已消失条目吗？')) return;
+        if (!confirm('「核对源目录是否还在」仅用于在 CD2 已手动删除或移走源目录后将本条移出待办（不会删除任何网盘文件，也不会取消 MP 下载）。\n\n若只是想检查下载是否已入库，请点击顶部的「核对入库」。\n\n确定要核对源目录并移出已消失条目吗？')) return;
       }
       const taskId = currentTaskId;
       if (btn) btn.disabled = true;
@@ -7759,7 +7693,8 @@
         await loadTasks();
         if (currentTaskId === targetId) await selectTask(targetId);
         if (box) box.classList.add('hidden');
-        alert((snap && snap.message) || '补缺入库状态核对完成');
+        const receiptMessage = snap?.message || '补缺入库状态核对完成';
+        alert(receiptMessage + (snap?.snapshot_saved === false ? '\n作业回执未能保存，重启前请核对并记录本次结果。' : ''));
       } catch (e) {
         if (box) box.classList.add('hidden');
         alert(`核对入库失败: ${e.message}`);
@@ -8587,7 +8522,7 @@
           : hasEmbyOnlyUnlocated
             ? '请核实 CD2 归档库与 Emby 媒体库：若网盘文件已删除但 Emby 索引未刷新，请先在 Emby 扫描媒体库，再在「手动复核」点击「重新核对资料与文件」即可自动转入缺集待补。'
             : rawSt === 'archive_check'
-              ? '查看下方源端与归档目录文件明细；若已在网盘调整文件，可在「手动复核」点击「重新核对资料与文件」、「确认源已移删」或「删除源端」。'
+              ? '查看下方源端与归档目录文件明细；若已在网盘调整文件，可在「手动复核」点击「重新核对资料与文件」、「核对源目录是否还在」或「删除源端」。'
               : '在「手动复核」中使用「重新核对资料与文件」、填写已确认事实或「删除源端」；具体未核实原因见下方依据。'
       );
       const total = item.totalEpisodes || item.raw?.total_episodes || '未核实';
@@ -8615,9 +8550,9 @@
         : `在 CloudDrive2 网页端打开归档目标路径（若尚未执行归档则目录可能尚未创建）：${arcJumpPath}`;
       const mpPackHtml = (ev.mp_pack_evidence && ev.mp_pack_evidence.count)
         ? `<div class="text-xs text-indigo-700 dark:text-indigo-300"><b>站点资源核验：</b>MoviePilot 检索到「${escapeHtml(ev.mp_pack_evidence.site || 'PT站点')}」整季包 <b>全${escapeHtml(ev.mp_pack_evidence.count)}${escapeHtml(ev.mp_pack_evidence.unit || '集')}</b>${ev.mp_pack_evidence.sample ? `（参考：${escapeHtml(ev.mp_pack_evidence.sample)}）` : ''}</div>`
-        : '';
+        : ev.source_fusion?.mp_pack_conflict ? `<div class="text-xs text-amber-700">站点标注集数不一致：${escapeHtml(ev.source_fusion.mp_pack_conflict.message || '请核对本季资料')}</div>` : '';
       const extrasPlanList = Array.isArray(ev.emby_extras_plan) ? ev.emby_extras_plan : [];
-      const canNormalizeExtrasNow = extrasPlanList.length > 0 && !['archived', 'source_absent', 'cleaned_redundant'].includes(item.raw?.status || '');
+      const canNormalizeExtrasNow = !isAiring && !item.raw?.airing_protected && extrasPlanList.length > 0 && !['archived', 'source_absent', 'cleaned_redundant'].includes(item.raw?.status || '');
       const extrasSmartHtml = canNormalizeExtrasNow
         ? `<div class="text-xs p-2 rounded-lg border border-violet-200 dark:border-violet-800 bg-violet-50/70 dark:bg-violet-950/30 space-y-1">
             <div class="flex flex-wrap items-center justify-between gap-2">
@@ -9048,6 +8983,7 @@
       forceArchive: false,
     };
     const _lastArchiveBatchByTask = {};
+    let archivePreviewSequence = 0;
 
     async function openArchivePreviewModal(recordIds, singleTitle = null, forceArchive = false) {
       const ids = Array.isArray(recordIds) ? recordIds.filter(Boolean) : [];
@@ -9056,10 +8992,11 @@
         return;
       }
       const isForce = Boolean(forceArchive);
+      const sequence = ++archivePreviewSequence;
       _archiveModalContext = {
         taskId: currentTaskId,
         requestedIds: ids,
-        executableIds: [...ids],
+        executableIds: [],
         planId: '',
         singleTitle: singleTitle || null,
         forceArchive: isForce,
@@ -9094,6 +9031,7 @@
           method: 'POST',
           body: JSON.stringify({ season_record_ids: ids, task_id: currentTaskId, force_archive: isForce }),
         });
+        if (sequence !== archivePreviewSequence || _archiveModalContext.taskId !== currentTaskId) return;
         _archiveModalContext.planId = preview.plan_id || '';
         _archiveModalContext.executableIds = Array.isArray(preview.executable_ids) ? preview.executable_ids : [];
         const items = Array.isArray(preview.items) ? preview.items : [];
@@ -9216,6 +9154,7 @@
           bodyEl.innerHTML = forceBanner + headerNote + (itemsHtml || '<div>未找到可预检的季度记录</div>');
         }
       } catch (err) {
+        if (sequence !== archivePreviewSequence || _archiveModalContext.taskId !== currentTaskId) return;
         if (confirmBtn) {
           confirmBtn.disabled = false;
           confirmBtn.textContent = isForce ? `确认强制归档 ${ids.length} 季` : `确认归档 ${ids.length} 季`;
@@ -9300,14 +9239,11 @@
       const originTaskId = (_archiveModalContext && _archiveModalContext.taskId) || currentTaskId;
       const planId = (_archiveModalContext && _archiveModalContext.planId) || '';
       const forceArchive = Boolean(_archiveModalContext && _archiveModalContext.forceArchive);
-      const targetActionId = currentActionRecordId;
       currentActionRecordId = null;
 
-      let ids = (_archiveModalContext && Array.isArray(_archiveModalContext.executableIds) && _archiveModalContext.executableIds.length > 0)
-        ? [..._archiveModalContext.executableIds]
-        : (targetActionId ? [targetActionId] : [...document.querySelectorAll('#episodeItemContainer input[name="itemCheck"]:checked')].map(cb => cb.value));
+      const ids = [...(_archiveModalContext?.executableIds || [])];
       _archiveModalContext = { taskId: null, requestedIds: [], executableIds: [], planId: '', singleTitle: null, forceArchive: false };
-      if (ids.length === 0) { alert('未选择任何可执行的剧季'); return; }
+      if (!planId || !ids.length || originTaskId !== currentTaskId) { alert('归档清单已变化，请重新预检'); return; }
 
       const batchId = 'batch_' + Date.now();
       const items = ids.map(id => ({ id, name: findShowDisplayName(id) }));
@@ -9325,13 +9261,13 @@
         batchKind: 'archive',
         items,
         processItem: async (item, i, total, appendLog, abortSignal) => {
-          appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 📦 正在${forceArchive ? '强制' : ''}归档: <b>【${item.name}】</b>...</span>`);
+          appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 📦 正在${forceArchive ? '强制' : ''}归档: <b>【${escapeHtml(item.name)}】</b>...</span>`);
           try {
             const res = await api('/api/archive/execute', {
               method: 'POST',
               body: JSON.stringify({
                 season_record_ids: [item.id],
-                plan_id: planId || null,
+                plan_id: planId,
                 batch_id: batchId,
                 force_archive: forceArchive,
               }),
@@ -9345,20 +9281,20 @@
               successArchivedIds.add(item.id);
               const retCnt = (r && Array.isArray(r.retained_items)) ? r.retained_items.length : 0;
               const retNote = retCnt > 0 ? `（含预期留源 ${retCnt} 项）` : '';
-              appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 已归档: 【${item.name}】${escapeHtml((r && r.message) || res.message || '')}${retNote}</span>`);
+              appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 已归档: 【${escapeHtml(item.name)}】${escapeHtml((r && r.message) || res.message || '')}${retNote}</span>`);
               return { success: true };
             } else if (outcome === 'archived_pending_cleanup') {
               successArchivedIds.add(item.id);
-              appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ✓ 媒体已归档（源端收尾待处理）: 【${item.name}】${escapeHtml((r && r.message) || res.message || '')}</span>`);
+              appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ✓ 媒体已归档（源端收尾待处理）: 【${escapeHtml(item.name)}】${escapeHtml((r && r.message) || res.message || '')}</span>`);
               return { success: true };
             } else if (outcome === 'partial_archived') {
-              appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ⚠️ 部分归档: 【${item.name}】${escapeHtml((r && r.message) || res.message || '')}（可在模块顶部点击“核对剩余项”）</span>`);
+              appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ⚠️ 部分归档: 【${escapeHtml(item.name)}】${escapeHtml((r && r.message) || res.message || '')}（可在模块顶部点击“核对剩余项”）</span>`);
               return { success: false, submitted_unverified: true };
             } else if (outcome === 'archive_unverified') {
-              appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ⚠️ 结果待核实: 【${item.name}】${escapeHtml((r && r.message) || res.message || '')}（可在模块顶部点击“核对两端”）</span>`);
+              appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ⚠️ 结果待核实: 【${escapeHtml(item.name)}】${escapeHtml((r && r.message) || res.message || '')}（可在模块顶部点击“核对两端”）</span>`);
               return { success: false, submitted_unverified: true };
             } else {
-              appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 归档受阻: 【${item.name}】${escapeHtml((r && r.message) || res.message || '未满足归档条件')}</span>`);
+              appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 归档受阻: 【${escapeHtml(item.name)}】${escapeHtml((r && r.message) || res.message || '未满足归档条件')}</span>`);
               return { success: false };
             }
           } catch (err) {
@@ -9371,10 +9307,10 @@
                 outcome: 'cancelled_not_started',
                 message: '未开始已取消',
               });
-              appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ⏹ 归档已中止: 【${item.name}】未开始已取消</span>`);
+              appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ⏹ 归档已中止: 【${escapeHtml(item.name)}】未开始已取消</span>`);
               return { success: false, aborted: true };
             }
-            appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 归档失败: 【${item.name}】${escapeHtml(err.message || String(err))}</span>`);
+            appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 归档失败: 【${escapeHtml(item.name)}】${escapeHtml(err.message || String(err))}</span>`);
             return { success: false };
           }
         },
@@ -9408,46 +9344,46 @@
       });
     }
 
-    async function confirmReviewDone() {
-      closeModal('reviewModal');
-      const ids = currentActionRecordId ? [currentActionRecordId] : [...document.querySelectorAll('input[name="itemCheck"]:checked')].map(cb => cb.value);
-      if (ids.length === 0) { alert('未选择任何剧季'); return; }
-
-      const items = ids.map(id => ({ id, name: findShowDisplayName(id) }));
+    async function confirmCleanFromPreview() {
+      const plan = confirmedCleanPlan;
+      if (!plan?.items.length || plan.taskId !== currentTaskId) return;
+      closeModal('cleanPreviewModal');
+      const items = plan.items;
 
       await runBatchPipeline({
-        title: `批量一键清理冗余视频 (${items.length} 项)`,
-        subtitle: '正在按版本规则淘汰冗余文件，外挂字幕与海报100%保留...',
+        title: `按预览清理副本 (${items.length} 项)`,
+        subtitle: '正在核对清单，再逐季清理已确认的文件。',
         iconClass: 'fa-broom',
         iconWrapClass: 'bg-amber-100 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400',
         barGradientClass: 'from-amber-500 to-orange-600',
         concurrency: 2,
+        taskId: plan.taskId,
         items,
         processItem: async (item, i, total, appendLog, abortSignal) => {
-          appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🧹 正在清理冗余: <b>【${item.name}】</b>...</span>`);
+          appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🧹 正在清理冗余: <b>【${escapeHtml(item.name)}】</b>...</span>`);
           try {
             const res = await api('/api/archive/clean', {
               method: 'POST',
-              body: JSON.stringify({ season_record_ids: [item.id] }),
+              body: JSON.stringify({ task_id: plan.taskId, season_record_ids: [item.id], plan_id: item.planId, force_clean: plan.forceClean }),
               signal: abortSignal
             });
             if (res.ok) {
-              appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 清理成功: 【${item.name}】${res.message || '冗余版本已淘汰，外挂字幕与海报已保护'}</span>`);
+              appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 清理成功: 【${escapeHtml(item.name)}】${escapeHtml(res.message || '已处理清单中的文件')}</span>`);
               return { success: true };
             } else {
-              appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 暂缓清理: 【${item.name}】${res.message || '未满足清理安全条件'}</span>`);
+              appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 暂缓清理: 【${escapeHtml(item.name)}】${escapeHtml(res.message || '请更新清单')}</span>`);
               return { success: false };
             }
           } catch (err) {
-            appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 清理失败: 【${item.name}】${err.message}</span>`);
+            appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 清理失败: 【${escapeHtml(item.name)}】${escapeHtml(err.message)}</span>`);
             return { success: false };
           }
         },
         onFinish: async () => {
-          const task = taskList.find(t => t.id === currentTaskId);
+          const task = taskList.find(t => t.id === plan.taskId);
           if (task) task._seasonsLoaded = false;
           await loadTasks();
-          if (currentTaskId) selectTask(currentTaskId);
+          if (currentTaskId === plan.taskId) await selectTask(plan.taskId);
         }
       });
     }
@@ -9917,7 +9853,7 @@
     }
 
     function _isNoResourceStatus(st) {
-      return st === 'no_resource' || st === 'skipped' || st === 'error';
+      return st === 'no_resource';
     }
 
     function rebuildSubBucketIndex() {
@@ -10124,7 +10060,7 @@
           <button type="button" role="tab" data-filter-key="all" onclick="switchSubFilter('all')" id="btn-tv-all" class="sub-filter-tab text-slate-600 dark:text-slate-400">全部 (${s.total || 0})</button>
           <button type="button" role="tab" data-filter-key="safe" onclick="switchSubFilter('safe')" id="btn-tv-safe" title="本季全部集数已在 CD2 实存齐备且播完，可一键批量取消订阅" class="sub-filter-tab text-emerald-600 dark:text-emerald-400">🟢 全季完结 (${s.high || 0})</button>
           <button type="button" role="tab" data-filter-key="partial_stalled" onclick="switchSubFilter('partial_stalled')" id="btn-tv-partial_stalled" title="曾经下载过部分集数但后续断更：提供「批量补缺下载」与「批量取消订阅+删源」" class="sub-filter-tab text-amber-600 dark:text-amber-400">🟡 部分已下·断更 (${s.partial_stalled || 0})</button>
-          <button type="button" role="tab" data-filter-key="never_downloaded" onclick="switchSubFilter('never_downloaded')" id="btn-tv-never_downloaded" title="自订阅起至今实存 0 集，长期无资源入库，提供「批量取消订阅+删源」" class="sub-filter-tab text-slate-600 dark:text-slate-400">⚫ 零进度死种 (${s.never_downloaded || 0})</button>
+          <button type="button" role="tab" data-filter-key="never_downloaded" onclick="switchSubFilter('never_downloaded')" id="btn-tv-never_downloaded" title="自订阅起至今实存 0 集，长期无资源入库，提供「批量取消订阅+删源」" class="sub-filter-tab text-slate-600 dark:text-slate-400">⚫ 尚未入库 (${s.never_downloaded || 0})</button>
           <button type="button" role="tab" data-filter-key="short_tv" onclick="switchSubFilter('short_tv')" id="btn-tv-short_tv" title="多维识别的疑似短剧（已排除国漫与多季综艺），提供「批量取消订阅+删源」" class="sub-filter-tab text-purple-600 dark:text-purple-400">🟣 疑似短剧 (${s.short_tv_stalled || 0})</button>
           <button type="button" role="tab" data-filter-key="low_quality" onclick="switchSubFilter('low_quality')" id="btn-tv-low_quality" title="无封面图片、繁体字标题、小语种/纯外文或占位词条，提供「批量取消订阅+删源」" class="sub-filter-tab text-rose-600 dark:text-rose-400">⚠️ 异常特征 (${s.low_quality || 0})</button>
           <button type="button" role="tab" data-filter-key="protected" onclick="switchSubFilter('protected')" id="btn-tv-protected" class="sub-filter-tab text-blue-600 dark:text-blue-400">🔵 活跃连载 (${s.protected || 0})</button>
@@ -10210,7 +10146,7 @@
         const dlCount = sm ? sm.dl.length : categoryList.filter(s => s.resource_status === 'downloadable').length;
         const noResCount = sm ? sm.noRes.length : categoryList.filter(s => _isNoResourceStatus(s.resource_status)).length;
         const queuedCount = sm ? sm.queuedCount : categoryList.filter(s => s.resource_status === 'already_queued').length;
-        const uncheckedCount = sm ? sm.uncheckedCount : categoryList.filter(s => !s.resource_status || s.resource_status === 'unchecked').length;
+        const uncheckedCount = sm ? sm.uncheckedCount : categoryList.filter(s => !['downloadable', 'already_queued', 'no_resource'].includes(s.resource_status)).length;
         const modeKey = currentMediaTab === 'tv' ? 'partial_stalled' : 'old_zombie';
         const labelTitle = currentMediaTab === 'tv' ? '🟡 部分已下·断更' : '🟠 往年老片死种';
 
@@ -10242,12 +10178,12 @@
         return;
       }
 
-      // 3. ⚫ 零进度死种 (TV) -> 功能按钮：“批量取消订阅+删源”
+      // 3. ⚫ 尚未入库 (TV) -> 功能按钮：“批量取消订阅+删源”
       if (currentMediaTab === 'tv' && f === 'never_downloaded') {
         el.className = "px-4 py-3 rounded-xl text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-100 dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-200";
         el.innerHTML = `
           <div>
-            <span class="font-bold">⚫ 零进度死种（共 ${count} 部）：</span>
+            <span class="font-bold">⚫ 尚未入库（共 ${count} 部）：</span>
             <span>自订阅起至今 CD2 实盘 0 集入库，长期无匹配资源。</span>
           </div>
           <div class="flex items-center gap-2 flex-shrink-0">
@@ -10473,7 +10409,9 @@
         (s.clean_rule === 'stalled' || (s.media_type === 'movie' && (s.clean_rule === 'zombie' || s.clean_rule === 'douban_stale'))) &&
         _isNoResourceStatus(s.resource_status)
       ) {
-        resourceBoxHtml = `<div class="sub-res-none">⚪ 站点搜寻结论：${escapeHtml(s.resource_reason || '全网补缺站点暂无合格资源（建议取消订阅）')}</div>`;
+        resourceBoxHtml = `<div class="sub-res-none">⚪ 站点搜寻结论：${escapeHtml(s.resource_reason || '本轮所选站点未找到合格资源')}</div>`;
+      } else if (['error', 'skipped'].includes(s.resource_status)) {
+        resourceBoxHtml = `<div class="sub-res-none">本次站点查询未完成：${escapeHtml(s.resource_reason || '可稍后重新查询')}</div>`;
       }
 
       const cd2PathsHtml = _renderSubCd2PathsHtml(s.cd2_paths);
@@ -10758,7 +10696,7 @@
           sub: '默认勾选「站点暂无合格资源」的断更剧集；确认执行后将取消订阅并彻底删除 CD2 受控源目录对应季文件夹（无其它季时一并删剧集空目录并刷新 CD2；绝不删归档库）',
         },
         never_downloaded: {
-          title: '⚫ 零进度死种 · 批量取消订阅+删源',
+          title: '⚫ 尚未入库 · 批量取消订阅+删源',
           sub: '以下剧集自订阅起至今 CD2 实盘 0 集入库；确认执行后将取消订阅并清理源端残留目录（源端无文件时自动安全仅退订）',
         },
         short_tv: {
@@ -10814,15 +10752,10 @@
         to_clean: normalized,
       };
 
-      // 对「部分已下·断更」和「往年老片死种」，优先默认勾选“非可补缺”的条目；若全部都是可补缺则默认全选
-      if (mode === 'partial_stalled' || mode === 'old_zombie') {
-        const noResIds = normalized
-          .filter(x => x.resource_status !== 'downloadable' && x.resource_status !== 'already_queued')
-          .map(x => x.id);
-        modalSelectedIds = new Set(noResIds.length > 0 ? noResIds : normalized.map(x => x.id));
-      } else {
-        modalSelectedIds = new Set(normalized.map(x => x.id));
-      }
+      const defaultSelection = mode === 'partial_stalled' || mode === 'old_zombie'
+        ? normalized.filter(item => item.resource_status === 'no_resource')
+        : normalized;
+      modalSelectedIds = new Set(defaultSelection.map(item => item.id));
 
       const countEl = document.getElementById('modalMatchedCount');
       if (countEl) countEl.textContent = normalized.length;
@@ -10871,7 +10804,7 @@
         }));
 
       const noResourceItems = catItems
-        .filter(s => s.resource_status === 'no_resource' || s.resource_status === 'skipped' || s.resource_status === 'error')
+        .filter(s => s.resource_status === 'no_resource')
         .map(s => ({
           id: s.id,
           sub_id: s.id,
@@ -10886,7 +10819,7 @@
           missing_episodes: s.resource_missing_episodes || [],
           selected_torrents: [],
           plan_summary: '',
-          reason: s.resource_reason || '全网补缺站点暂无合格资源',
+          reason: s.resource_reason || '本轮所选站点未找到合格资源',
         }));
 
       currentSubAuditData = {
@@ -10937,7 +10870,7 @@
 
           <div onclick="selectCleanMode('never_downloaded')" id="cleanModeNeverCard" class="cursor-pointer p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-amber-400 transition">
             <div class="flex items-center justify-between font-bold text-slate-800 dark:text-slate-200">
-              <span>⚫ 零进度死种</span>
+              <span>⚫ 尚未入库</span>
               <i class="fa-solid fa-skull text-slate-500"></i>
             </div>
             <p class="text-[10px] text-slate-500 dark:text-slate-400 mt-1">订阅至今实存 0 集无源</p>
@@ -11736,7 +11669,7 @@
         if (currentMediaTab === 'tv') {
           selEl.innerHTML = `
             <option value="partial_stalled">🟡 部分已下·断更停滞（优先补缺）</option>
-            <option value="never_downloaded">⚫ 零进度死种（从未下到资源）</option>
+            <option value="never_downloaded">⚫ 尚未入库（从未下到资源）</option>
             <option value="all_stalled">全部停滞剧集（部分已下 + 零进度）</option>
           `;
           selEl.value = defaultBucket || 'partial_stalled';
@@ -12634,7 +12567,7 @@
 
           <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800 space-y-1">
             <div class="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-              <span class="w-2 h-2 rounded-full bg-amber-500"></span> 3. 真实存储核查与证据链
+              <span class="w-2 h-2 rounded-full bg-amber-500"></span> 3. 目标文件核验
             </div>
             <div class="text-[11px] text-slate-600 dark:text-slate-400">• 源存储核查 (${escapeHtml(item.src_storage || 'local')}): ${sp.storage_healthy === false ? '<span class="text-red-500">存储异常: ' + escapeHtml(sp.storage_error || '') + '</span>' : (sp.source_exists ? '<span class="text-emerald-600">真实存在 (' + formatRepairBytes(sp.source_file_size || item.file_size) + ')</span>' : '<span class="text-slate-500">确认不存在</span>')}</div>
             <div class="text-[11px] text-slate-600 dark:text-slate-400">• 目标实物核查: ${sp.target_exists ? '<span class="text-teal-600">已存在 (' + formatRepairBytes(sp.target_file_size) + ') — ' + escapeHtml(sp.target_check_reason || '') + '</span>' : '目标尚未存在'}</div>

@@ -45,10 +45,7 @@ class TestV2584ArchiveAlignmentAndForce(unittest.IsolatedAsyncioTestCase):
         import httpx
         from app.database import Base, engine, init_db
         from app.main import app
-        from app.api.archive import _ARCHIVE_PREVIEW_PLANS, _COMPLETED_PLAN_SEASONS
 
-        _ARCHIVE_PREVIEW_PLANS.clear()
-        _COMPLETED_PLAN_SEASONS.clear()
 
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)
@@ -361,7 +358,7 @@ class TestV2584ArchiveAlignmentAndForce(unittest.IsolatedAsyncioTestCase):
             )
 
         async with async_session() as db:
-            logs = list((await db.execute(select(OperationLog).where(OperationLog.task_id == "t_force"))).scalars().all())
+            logs = list((await db.execute(select(OperationLog).where(OperationLog.task_id == "t_force", OperationLog.action.in_(("archive", "archive_incremental_merge"))))).scalars().all())
             self.assertEqual(len(logs), 2)
             for lg in logs:
                 detail = json.loads(lg.detail_json or "{}")

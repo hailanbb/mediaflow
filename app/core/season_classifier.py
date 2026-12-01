@@ -617,6 +617,10 @@ def consolidate_seasons_to_work_records(
             gap_state = {**gap_state, "view_bucket": "pushed_pending", "review_pending": True,
                          "actionable_missing_episodes": [], "todo_count": 0}
             base_dict["gap_fill_state"] = gap_state
+        if best_cat == "download" and gap_state.get("view_bucket") in (None, "none"):
+            # 历史状态可能仅凭已核实的物理缺口归入补缺，统一归到可搜索页。
+            gap_state = {**gap_state, "view_bucket": "todo"}
+            base_dict["gap_fill_state"] = gap_state
         if best_cat == "download" and gap_state.get("view_bucket") == "no_resource":
             if any((get_record_field(it[0], "gap_fill_state") or {}).get("view_bucket") != "no_resource"
                    for it in active_items):
@@ -757,6 +761,10 @@ def consolidate_seasons_to_work_records(
             counts["review_clean"] += 1
         if is_pushed_pending:
             counts["download_pushed"] += 1
+        if best_cat == "download" and gap_state.get("view_bucket") in (None, "none"):
+            # 历史状态可能仅凭已核实的物理缺口归入补缺，统一归到可搜索页。
+            gap_state = {**gap_state, "view_bucket": "todo"}
+            base_dict["gap_fill_state"] = gap_state
         if best_cat == "download" and gap_state.get("view_bucket") == "no_resource":
             counts["download_no_resource"] += 1
         if best_cat == "anomaly":
@@ -1183,24 +1191,7 @@ def detect_category_from_path(
     return None, ""
 
 
-async def resolve_record_gap_category(
-    db: Any,
-    rec: Any,
-    instance_key: str | None = None,
-) -> dict[str, Any]:
-    """逐季作品补缺规则自动判定 (v2.5.45 规范 · 取消强制「类型待确认」 · G20):
-
-    优先级（先按初检目录建立默认规则，再应用作品级证据）：
-    1. 用户既有有效设置 (GapFillWorkPreference)，跨初检复用；
-    2. 已核实同作品的元数据 / 可信 NFO 动画类型（如综艺目录中误放动画作品，自动改用动漫规则）；
-    3. 最近明确分类目录（从 Season N / 剧集目录向上查找最近有效分类目录，如 动漫/国漫/日漫 → 动漫规则，综艺/真人秀 → 非动漫规则）；
-    4. 剧集目录名、文件名及已有标签中的明确类型标记（不因标题语言、国家或压制组本身武断判动漫）；
-    5. 目录与文件均无类型线索时记录明确诊断来源，绝不生成强制「⚠️ 类型待确认」阻塞选择项。
-    """
-    from sqlalchemy import select
-    from app.models.gap_fill_site_rule import GapFillWorkPreference
-    from app.models.task import Task
-
+def _gap_preference_work_keys(rec: Any) -> list[str]:
     show_name = str(get_record_field(rec, "show_name", "") or "")
     tmdb_id_val = get_record_field(rec, "tmdb_id")
     tmdb_id_str = str(tmdb_id_val).strip() if tmdb_id_val is not None else ""
@@ -1213,30 +1204,79 @@ async def resolve_record_gap_category(
     clean_name = re.sub(r"[\(\[（].*?[\)\]）]", " ", clean_name)
     clean_name = re.sub(r"\s+\d{4}$", "", clean_name).strip() or show_name
 
-    # 1. 用户既有有效人工设置（最高优先级，支持随时自愿修改并跨初检复用）
-    if db is not None:
-        try:
-            pref = None
-            if tmdb_id_str:
-                stmt = select(GapFillWorkPreference).where(
-                    GapFillWorkPreference.tmdb_id == tmdb_id_str
-                )
-                pref = (await db.execute(stmt)).scalars().first()
-            if not pref and clean_name:
-                stmt2 = select(GapFillWorkPreference).where(
-                    GapFillWorkPreference.show_name == clean_name
-                )
-                pref = (await db.execute(stmt2)).scalars().first()
-            if pref and pref.category in ("anime", "non_anime"):
-                cat_label = "动漫" if pref.category == "anime" else "非动漫"
-                return {
-                    "category": pref.category,
-                    "source": "manual",
-                    "reason": f"用户已保存作品规则({cat_label})",
-                    "auto_resolved": True,
-                }
-        except Exception:
-            pass
+    keys = [f"tmdb_{tmdb_id_str}"] if tmdb_id_str else []
+    for name in dict.fromkeys((clean_name, show_name)):
+        if name:
+            keys.append(f"name_{name}")
+            if not tmdb_id_str:
+                # 老记录可能暂缺 ID，已保存的有 ID 偏好仅在同名作品唯一时继承。
+                keys.append(f"legacy_name_{name}")
+    return keys
+
+
+async def prefetch_gap_preferences(db: Any, records: Sequence[Any], instance_key: str | None = None) -> dict[str, str]:
+    """仅查询当前 MoviePilot 实例和这批作品的人工偏好；主键与保存入口一致。"""
+    from sqlalchemy import or_, select
+    from app.models.gap_fill_site_rule import GapFillWorkPreference
+    from app.services.download_service import get_mp_instance_key
+
+    inst = instance_key or get_mp_instance_key()
+    prefix = inst + ":"
+    keys = sorted({key for rec in records for key in _gap_preference_work_keys(rec)})
+    preferences: dict[str, str] = {}
+    name_matches: dict[str, dict[str, str]] = {}
+    for start in range(0, len(keys), 400):
+        batch = keys[start:start + 400]
+        exact_ids = [prefix + k for k in batch if not k.startswith("legacy_name_")]
+        legacy_names = [k.removeprefix("legacy_name_") for k in batch if k.startswith("legacy_name_")]
+        matches = GapFillWorkPreference.id.in_(exact_ids)
+        if legacy_names:
+            matches = or_(matches, GapFillWorkPreference.show_name.in_(legacy_names))
+        rows = (await db.execute(select(GapFillWorkPreference).where(
+            GapFillWorkPreference.instance_key == inst, matches
+        ))).scalars().all()
+        for row in rows:
+            preferences[row.id[len(prefix):]] = row.category
+            if row.tmdb_id:
+                name_matches.setdefault(row.show_name, {})[row.tmdb_id] = row.category
+    for name, by_id in name_matches.items():
+        if len(by_id) == 1:
+            preferences[f"legacy_name_{name}"] = next(iter(by_id.values()))
+    return preferences
+
+
+async def resolve_record_gap_category(
+    db: Any,
+    rec: Any,
+    instance_key: str | None = None,
+    *,
+    preferences: dict[str, str] | None = None,
+    task: Any = None,
+) -> dict[str, Any]:
+    """逐季作品补缺规则自动判定 (v2.5.45 规范 · 取消强制「类型待确认」 · G20):
+
+    优先级（先按初检目录建立默认规则，再应用作品级证据）：
+    1. 用户既有有效设置 (GapFillWorkPreference)，跨初检复用；
+    2. 已核实同作品的元数据 / 可信 NFO 动画类型（如综艺目录中误放动画作品，自动改用动漫规则）；
+    3. 最近明确分类目录（从 Season N / 剧集目录向上查找最近有效分类目录，如 动漫/国漫/日漫 → 动漫规则，综艺/真人秀 → 非动漫规则）；
+    4. 剧集目录名、文件名及已有标签中的明确类型标记（不因标题语言、国家或压制组本身武断判动漫）；
+    5. 目录与文件均无类型线索时记录明确诊断来源，绝不生成强制「⚠️ 类型待确认」阻塞选择项。
+    """
+    from app.models.task import Task
+
+    show_name = str(get_record_field(rec, "show_name", "") or "")
+    if preferences is None and db is not None:
+        preferences = await prefetch_gap_preferences(db, [rec], instance_key)
+    for key in _gap_preference_work_keys(rec):
+        category = (preferences or {}).get(key)
+        if category in ("anime", "non_anime"):
+            cat_label = "动漫" if category == "anime" else "非动漫"
+            return {
+                "category": category,
+                "source": "manual",
+                "reason": f"用户已保存作品规则({cat_label})",
+                "auto_resolved": True,
+            }
 
     # 2. 从路径层级建立目录默认规则（向上查找最近明确分类目录，兼顾 Season N / 剧集目录 / 混合目录）
     season_path = str(get_record_field(rec, "season_path", "") or "")
@@ -1245,14 +1285,11 @@ async def resolve_record_gap_category(
     task_source_path = ""
     task_media_type = ""
     task_id = get_record_field(rec, "task_id")
-    if task_id and db is not None:
-        try:
-            task = await db.get(Task, task_id)
-            if task:
-                task_media_type = str(getattr(task, "media_type", "") or "").lower()
-                task_source_path = str(getattr(task, "source_path", "") or "")
-        except Exception:
-            pass
+    if task is None and task_id and db is not None:
+        task = await db.get(Task, task_id)
+    if task:
+        task_media_type = str(getattr(task, "media_type", "") or "").lower()
+        task_source_path = str(getattr(task, "source_path", "") or "")
 
     dir_cat: str | None = None
     dir_label = ""

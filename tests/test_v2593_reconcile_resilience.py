@@ -128,6 +128,7 @@ assert(pollMatch, '未找到 pollReconcileGapFillStatus 函数定义');
 
 let fetchImpl = async () => { throw new TypeError('Failed to fetch'); };
 const ctx = {
+  location: { origin: 'https://mediaflow.example.test' },
   fetch: (...args) => fetchImpl(...args),
   console: { error: () => {} },
   encodeURIComponent,
@@ -150,7 +151,7 @@ vm.runInContext(apiMatch[0] + '\n' + pollMatch[0], ctx);
   }
   assert(caught, '应抛出错误');
   assert.strictEqual(caught.isNetworkError, true);
-  assert(caught.message.includes('127.0.0.1:8080'), '应提示检查本地 8080 服务: ' + caught.message);
+  assert(caught.message.includes('mediaflow.example.test'), '应提示检查当前服务地址: ' + caught.message);
   assert(!caught.message.includes('Failed to fetch'), '不应直接暴露英文 Failed to fetch');
 
   // 2. 轮询期间连续遇到瞬态断连与 503 时可自动恢复直至 completed

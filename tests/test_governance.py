@@ -36,9 +36,7 @@ class GovernanceTests(ManualActionsTest):
 
     async def test_preserve_versions_moves_only_the_season(self):
         from app.models.season import SeasonRecord
-        disk = AsyncMock()
-        disk.list_files.return_value = []
-        disk.move_file.return_value = {"success": True}
+        from test_archiver import _FakeCD2
         async with async_session() as db:
             season = await db.get(SeasonRecord, "ready")
             season.status = "period_ready"
@@ -46,13 +44,22 @@ class GovernanceTests(ManualActionsTest):
             verdict = SimpleNamespace(season_path=season.season_path, status=season.status,
                                       archive_target_path=season.archive_target_path)
             await db.commit()
+        filepath = verdict.season_path + "/Show.S01E01.mkv"
+        disk = _FakeCD2({
+            "/qa/src/Other": [{"name": "Season 1", "path": verdict.season_path, "isDirectory": True}],
+            verdict.season_path: [{"name": "Show.S01E01.mkv", "path": filepath, "size": 100, "isDirectory": False}],
+            "/qa/dst/Show": [],
+        })
         with patch("app.api.archive.CloudDrive2Client", return_value=disk), patch(
                 "app.clients.moviepilot.MoviePilotClient", return_value=AsyncMock()), patch(
                 "app.core.inspector.run_inspection", new=AsyncMock(return_value=SimpleNamespace(seasons=[verdict]))):
-            reply = await self.http.post("/api/archive/execute", json={"season_record_ids": ["ready"]})
+            req = {"season_record_ids": ["ready"]}
+            preview = (await self.http.post("/api/archive/preview", json=req)).json()
+            self.assertTrue(preview["ok"], preview)
+            reply = await self.http.post("/api/archive/execute", json={**req, "plan_id": preview["plan_id"]})
         self.assertTrue(reply.json()["ok"], reply.json())
-        disk.move_file.assert_awaited_once_with(verdict.season_path, "/qa/dst/Show", skip_existing=True)
-        disk.delete_file.assert_not_awaited()
+        self.assertEqual(disk.move_calls, [(verdict.season_path, "/qa/dst/Show", True)])
+        self.assertEqual(disk.delete_calls, [])
 
     async def test_archive_incremental_merge_read_failure_protects_source(self):
         """P0: 增量合并末次读取源季失败时，显式区分读取失败，保留源季绝不误删，状态记为待核实。"""
@@ -67,22 +74,19 @@ class GovernanceTests(ManualActionsTest):
             {"name": "Show.S01E01.mkv", "path": "/qa/dst/Show/Season 1/Show.S01E01.mkv", "isDirectory": False, "size": 100},
             {"name": "Show.S01E02.mkv", "path": "/qa/dst/Show/Season 1/Show.S01E02.mkv", "isDirectory": False, "size": 100}
         ]
-        call_count = 0
+        disk.move_file.return_value = {"success": True}
         async def fake_list_files(path, force_refresh=False):
-            nonlocal call_count
-            call_count += 1
             if path == "/qa/src/Show/Season 1":
-                if call_count >= 4:
+                if disk.move_file.await_count:
                     raise RuntimeError("网盘网络中断：读取源季失败")
                 return src_files
-            elif path == "/qa/dst/Show":
+            if path == target_parent:
                 return [existing_season_dir]
-            elif path == "/qa/dst/Show/Season 1":
-                return dest_files
+            if path == existing_season_dir["path"]:
+                moved = [{**src_files[0], "path": path + "/" + src_files[0]["name"]}] if disk.move_file.await_count else []
+                return dest_files + moved
             return []
-
         disk.list_files.side_effect = fake_list_files
-        disk.move_file.return_value = {"success": True}
         disk.delete_file = AsyncMock()
 
         async with async_session() as db:
@@ -94,7 +98,12 @@ class GovernanceTests(ManualActionsTest):
             await db.commit()
 
         with patch("app.api.archive.CloudDrive2Client", return_value=disk):
-            reply = await self.http.post("/api/archive/execute", json={"season_record_ids": ["ready"]})
+            req = {"season_record_ids": ["ready"]}
+            preview = (await self.http.post("/api/archive/preview", json=req)).json()
+            self.assertTrue(preview["ok"], preview)
+            reply = await self.http.post("/api/archive/execute", json={**req, "plan_id": preview["plan_id"]})
+            self.assertEqual(reply.json()["results"][0]["outcome"], "archive_unverified")
+            disk.move_file.assert_awaited_once()
 
         disk.delete_file.assert_not_awaited()
         async with async_session() as db:
@@ -132,14 +141,20 @@ class GovernanceTests(ManualActionsTest):
             await db.commit()
 
         with patch("app.api.archive.CloudDrive2Client", return_value=disk):
-            reply = await self.http.post("/api/archive/execute", json={"season_record_ids": ["ready"]})
+            req = {"season_record_ids": ["ready"]}
+            preview = (await self.http.post("/api/archive/preview", json=req)).json()
+            self.assertFalse(preview["ok"])
+            self.assertIn("目标目录", preview["items"][0]["block_reason"])
+            self.assertEqual(len(preview["items"][0]["candidate_paths"]), 2)
+            reply = await self.http.post("/api/archive/execute", json={**req, "plan_id": preview["plan_id"]})
+            self.assertFalse(reply.json()["ok"])
 
+        disk.mkdir.assert_not_awaited()
         disk.move_file.assert_not_awaited()
         disk.delete_file.assert_not_awaited()
         async with async_session() as db:
             updated = await db.get(SeasonRecord, "ready")
-            self.assertEqual(updated.status, "review_needed")
-            self.assertIn("多个候选季目录", updated.status_detail)
+            self.assertEqual(updated.status, "archive_ready")
 
     async def test_period_download_rejects_ambiguous_numbering(self):
         from app.models.season import SeasonRecord
@@ -164,7 +179,8 @@ class GovernanceTests(ManualActionsTest):
                     "app.core.inspector.run_inspection", new=AsyncMock(return_value=SimpleNamespace(seasons=[fresh]))):
                 await execute_gap_fill_download(["gap"], db)
         mp.submit_download.assert_awaited_once_with(right["media_info"], right["torrent_info"])
-        mp.clear_transfer_history_for_episodes.assert_not_awaited()
+        mp.clear_transfer_history_for_episodes.assert_awaited_once()
+        self.assertEqual(int(mp.clear_transfer_history_for_episodes.await_args.kwargs["tmdb_id"]), 42)
 
     def test_queue_episode_field_excludes_season_and_title_numbers(self):
         from app.services.download_service import parse_active_episodes
@@ -207,7 +223,8 @@ class GovernanceTests(ManualActionsTest):
                 result = await execute_gap_fill_download(["gap"], db)
                 self.assertTrue(result["ok"], result)
                 self.assertEqual({s["title"] for s in result["submitted"]}, {c["torrent_info"]["title"] for c in good})
-                mp.clear_transfer_history_for_episodes.assert_not_awaited()
+                mp.clear_transfer_history_for_episodes.assert_awaited_once()
+                self.assertEqual(mp.clear_transfer_history_for_episodes.await_args.kwargs["season"], 3)
                 mp.get_active_downloads.return_value = [{"tmdb_id":42,"season":3,"episode":"E02-E03","title":"Show"},
                                                        {"tmdb_id":42,"season":3,"title":"Show.S03E09.Part2"}]
                 mp.search_resources.reset_mock()
@@ -254,6 +271,24 @@ class GovernanceTests(ManualActionsTest):
         disk.delete_file.return_value = {"success": True}
         return mp, disk
 
+    def tracking_disk(self, disk):
+        season = "/qa/src/Show/Season 2"
+        files = {f["path"]: f for f in (self.file(), self.file("season.nfo"))}
+        dirs = {season}
+        async def listing(path, force_refresh=False):
+            if path == season: return list(files.values())
+            if path == "/qa/src/Show":
+                return [{"name": "Season 2", "path": season, "isDirectory": True}] if season in dirs else []
+            return []
+        async def remove(path):
+            files.pop(path, None)
+            dirs.discard(path)
+            return {"success": True}
+        disk.list_files.side_effect = listing
+        disk.get_file_info.side_effect = lambda path: files.get(path)
+        disk.delete_file.side_effect = remove
+        return files, remove
+
     async def test_split_coverage_and_cleanup_veto(self):
         eps = [{"name": f"第{n}期{p}", "episode_number": (n-1)*2+i}
                for n in range(1, 13) for i, p in enumerate(("上", "下"), 1)]
@@ -266,17 +301,18 @@ class GovernanceTests(ManualActionsTest):
 
     async def test_preview_scope_and_execution_idempotence(self):
         mp, disk = self.clients()
+        self.tracking_disk(disk)
         # Test fixture uses a string TMDB ID to identify the intended season.
         from app.models.season import SeasonRecord
         async with async_session() as db:
             (await db.get(SeasonRecord, "gap")).tmdb_id = "1"
             await db.commit()
             plan = await preview(db, mp, disk, 7, True)
-            self.assertEqual(len(plan["files"]), 1)
+            self.assertEqual({f["path"] for f in plan["files"]}, {self.file()["path"], self.file("season.nfo")["path"]})
             result = await execute(db, mp, disk, plan["operation_id"])
             self.assertTrue(result["ok"])
             self.assertTrue((await execute(db, mp, disk, plan["operation_id"]))["ok"])
-        disk.delete_file.assert_awaited_once_with(self.file()["path"])
+        self.assertEqual([call.args[0] for call in disk.delete_file.await_args_list], [self.file()["path"], self.file("season.nfo")["path"], "/qa/src/Show/Season 2"])
         mp.delete_subscription.assert_awaited_once_with(7)
 
     async def test_failed_unsubscribe_never_deletes(self):
@@ -292,18 +328,30 @@ class GovernanceTests(ManualActionsTest):
 
     async def test_partial_delete_can_resume_after_response_loss(self):
         mp, disk = self.clients()
+        files, remove = self.tracking_disk(disk)
         from app.models.season import SeasonRecord
         async with async_session() as db:
             (await db.get(SeasonRecord, "gap")).tmdb_id = "1"
             await db.commit()
             plan = await preview(db, mp, disk, 7, True)
-            disk.delete_file.side_effect = TimeoutError()
+            async def lose_response(path):
+                await remove(path)
+                raise TimeoutError()
+            disk.delete_file.side_effect = lose_response
             self.assertFalse((await execute(db, mp, disk, plan["operation_id"]))["ok"])
             mp.list_subscriptions.return_value = []
-            disk.list_files.return_value = [self.file("season.nfo")]
-            disk.get_file_info.side_effect = [None]
+            self.assertEqual(set(files), {self.file("season.nfo")["path"]})
+            disk.delete_file.side_effect = remove
             self.assertTrue((await execute(db, mp, disk, plan["operation_id"]))["ok"])
             mp.delete_subscription.assert_awaited_once()
+
+    async def test_new_subtitle_prevents_season_directory_removal(self):
+        from app.services.subscription_service import _finish_source_directories
+        _, disk = self.clients()
+        disk.list_files.return_value = [self.file("new.srt")]
+        with self.assertRaisesRegex(HTTPException, "季内仍有文件"):
+            await _finish_source_directories(disk, "/qa/src/Show/Season 2", "/qa/src")
+        disk.delete_file.assert_not_awaited()
 
     async def test_directory_changes_prevent_retirement(self):
         mp, disk = self.clients()

@@ -631,6 +631,7 @@ async def batch_delete_subscriptions(
         update_batch_action_progress,
     )
     from app.services.subscription_service import (
+        check_queues,
         cleanup_subscription_source_season,
         is_movie_sub,
         subscription,
@@ -695,6 +696,8 @@ async def batch_delete_subscriptions(
                 current_sub = sub_obj_map.get(int(sid)) if sub_obj_map else await subscription(mp, sid)
                 if not current_sub or (not getattr(body, "force", False) and diagnose_subscription(current_sub).is_protected):
                     raise ValueError("订阅已不存在或处于保护状态，请重新核查")
+                if cleanup_source and not is_movie_sub(current_sub):
+                    await check_queues(mp, current_sub)
                 await mp.delete_subscription(sid)
                 mp_deleted = True
 

@@ -4238,6 +4238,13 @@ async def _resolve_show_metadata(
     # 5. 当 TMDB/豆瓣缺失播期或总集数（如 evidence_pending 或无集数）时，自动探测 MoviePilot 站点整季包信息（如「全10期」「Complete」）
     if mp_client and not ev.get("fetch_failed") and callable(getattr(mp_client, "search_resources", None)):
         probe_tid = resolved_id or tmdb_id_num
+        work_info = ev.get("work_info") or {}
+        trusted_aliases = ()
+        if probe_tid and str(work_info.get("tmdb_id") or "") == str(probe_tid):
+            trusted_aliases = tuple(dict.fromkeys(str(t).strip() for t in (
+                work_info.get("name"), work_info.get("original_name"), work_info.get("en_name"),
+                *(work_info.get("aliases") or []),
+            ) if isinstance(t, str) and t.strip()))
         for sn in needed_seasons:
             s_info = seasons_data.get(sn) or {}
             if s_info.get("finished") or s_info.get("episodes_tba") or s_info.get("candidate_id"):
@@ -4248,20 +4255,38 @@ async def _resolve_show_metadata(
                 b_status == "evidence_pending"
                 or (not s_info.get("total") and b_status not in ("airing", "upcoming"))
             )
-            if not needs_pack_probe:
+            if not needs_pack_probe or b_ev.get("upcoming_episodes") or b_ev.get("today_scheduled_episodes"):
                 continue
+            conflict: dict[str, Any] = {}
             pack_ev = await _probe_mp_season_pack_evidence(
                 mp_client=mp_client,
                 show_name=show_name,
                 clean_title=clean_name or show_name,
                 tmdb_id=probe_tid,
                 season_num=sn,
-                season_year=str(s_info.get("season_year") or (show_year or "")),
+                season_year=str(s_info.get("season_year") or (show_year if sn == 1 else "") or ""),
                 existing_total=s_info.get("total"),
                 partial_listing=bool(s_info.get("partial_listing")),
                 log=log,
+                trusted_aliases=trusted_aliases,
+                conflict=conflict,
             )
+            if pack_ev:
+                last_aired = max((int(n) for n in b_ev.get("aired_episodes") or [] if str(n).isdigit()), default=0)
+                if last_aired > pack_ev["count"]:
+                    conflict = {
+                        "candidates": [pack_ev], "last_aired": last_aired,
+                        "message": f"整季包标注全 {pack_ev['count']} 集／期，但播出资料已记录第 {last_aired} 集／期，待核实本季播期。",
+                    }
+                    pack_ev = None
             if not pack_ev:
+                if conflict:
+                    seasons_data[sn] = {
+                        **s_info,
+                        "source_fusion": {**(s_info.get("source_fusion") or {}), "mp_pack_conflict": conflict},
+                        "broadcast_evidence": {**b_ev, "status": "evidence_pending", "schedule_verified": False,
+                                               "missing_evidence_reason": conflict["message"]},
+                    }
                 continue
             updated = dict(s_info)
             pack_cnt = int(pack_ev["count"])
@@ -4286,7 +4311,7 @@ async def _resolve_show_metadata(
     return resolved_id, seasons_data
 
 
-_MP_PACK_PROBE_CACHE: dict[tuple[str, int], tuple[dict[str, Any] | None, float]] = {}
+_MP_PACK_PROBE_CACHE: dict[tuple, tuple[dict[str, Any] | None, dict, float]] = {}
 _MP_PACK_CACHE_TTL = 1800.0
 
 
@@ -4298,11 +4323,16 @@ def _parse_mp_season_pack_torrents(
     season_year: str = "",
     existing_total: int | None = None,
     partial_listing: bool = False,
+    *,
+    trusted_aliases: tuple[str, ...] = (),
+    conflict: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """从 MoviePilot 站点资源列表中提取经严格校验的本季完结整季包集数/期数共识。"""
     if not isinstance(torrents, list) or not torrents:
         return None
-    norm_clean = _series_title(clean_title)
+    from app.services.download_service import candidate_title_matches_aliases, extract_candidate_year, verify_candidate_media_identity
+
+    expected_titles = [clean_title, *trusted_aliases]
     buckets: dict[tuple[int, str], dict[str, Any]] = {}
 
     for raw in torrents:
@@ -4315,17 +4345,37 @@ def _parse_mp_season_pack_torrents(
         if not title:
             continue
 
-        cand_tid = mi.get("tmdb_id") or ti.get("tmdbid")
-        if tmdb_id and cand_tid and str(cand_tid).isdigit() and int(cand_tid) > 0 and int(cand_tid) != int(tmdb_id):
+        meta = raw.get("meta_info") if isinstance(raw.get("meta_info"), dict) else {}
+        candidate_ids = {str(value).strip() for value in (mi.get("tmdb_id"), ti.get("tmdbid"), ti.get("tmdb_id"))
+                         if value not in (None, "", 0, "0")}
+        if len(candidate_ids) > 1 or (tmdb_id and candidate_ids and str(tmdb_id) not in candidate_ids):
             continue
-
+        bound_id = bool(tmdb_id and str(tmdb_id) in candidate_ids)
+        # 即使是按 TMDB ID 发起的查询，也逐条验证未绑定结果；关键词回退不继承查询身份。
+        if not bound_id:
+            candidate_title = re.split(r"第\s*[一二三四五六七八九十两\d]+\s*[季部辑]|全\s*\d+\s*[期集话]", title, maxsplit=1)[0].strip()
+            if not candidate_title_matches_aliases({**ti, "title": candidate_title}, {}, expected_titles):
+                continue
+            if not _years_compatible(extract_candidate_year(ti, meta), season_year, allow_adjacent=season_num > 1):
+                continue
+        meta_seasons = meta.get("season_list") or []
+        if not isinstance(meta_seasons, (tuple, list)):
+            meta_seasons = [meta_seasons]
+        if any(not str(n).isdigit() for n in meta_seasons):
+            continue
+        candidate = {"torrent_info": ti, "media_info": {"tmdb_id": next(iter(candidate_ids), "")},
+                     "meta_info": {**meta, "season_list": meta_seasons}}
+        season_ok, _, _ = verify_candidate_media_identity(
+            candidate, search_tmdb_id=tmdb_id or 0, source_tmdb_id=tmdb_id or 0,
+            search_season=season_num, source_season=season_num,
+        )
+        if not season_ok:
+            continue
         combined = f"{title} {desc}".strip()
-        if not tmdb_id and norm_clean and norm_clean not in _series_title(combined):
-            continue
 
         # 排除多季合集包与连载未完结描述
         if re.search(
-            r"\bS\d{1,2}\s*[-~～]\s*S\d{1,2}\b|\bS\d{1,2}\s*[-~～]\s*\d{1,2}\b(?![Ee])|全\s*\d+\s*[-~～]\s*\d+\s*季|\d+\s*[-~～]\s*\d+\s*季合集|更新至|连载中|未完结",
+            r"\bS\d{1,2}\s*[-~～]\s*S\d{1,2}\b|\bS\d{1,2}\s*[-~～]\s*\d{1,2}\b(?![Ee])|全\s*\d+\s*[-~～]\s*\d+\s*季|\d+\s*[-~～]\s*\d+\s*季合集|更新至|连载中|未完结|\b(?:ongoing|incomplete|not\s+complete)\b",
             combined,
             re.IGNORECASE,
         ):
@@ -4346,75 +4396,50 @@ def _parse_mp_season_pack_torrents(
             continue
 
         # 核对季号一致性
-        s_nums = [int(x) for x in re.findall(r"(?<![A-Za-z0-9])[Ss](\d{1,2})(?=[._\sEe-]|$)", title)]
-        if s_nums and any(x != int(season_num) for x in s_nums):
+        season_tokens = re.findall(
+            r"(?<![A-Za-z0-9])S(\d{1,2})(?=[._\sEe-]|$)|\bSeason\s*(\d{1,2})\b|"
+            r"(第\s*[一二两三四五六七八九十\d]+\s*[季部辑])",
+            combined, re.I,
+        )
+        seasons = {int(short or english) if short or english else _parse_season_from_text(chinese)
+                   for short, english, chinese in season_tokens}
+        for n in (*meta_seasons, meta.get("begin_season"), meta.get("end_season")):
+            if n is not None and str(n).isdigit():
+                seasons.add(int(n))
+        if seasons and seasons != {season_num}:
             continue
-        cn_sn = _parse_season_from_text(combined)
-        if cn_sn is not None and int(cn_sn) != int(season_num):
-            continue
-        if season_num > 1 and not s_nums and cn_sn != season_num:
-            continue
-        if (
-            season_num == 1
-            and not s_nums
-            and cn_sn is None
-            and season_year
-            and len(str(season_year)) == 4
-            and str(season_year).isdigit()
-        ):
-            y_m = re.search(r"\b(19\d{2}|20\d{2})\b", title)
-            if y_m and abs(int(y_m.group(1)) - int(season_year)) > 1:
+        if not seasons:
+            if season_num > 1 or not bound_id:
                 continue
+            if not _years_compatible(extract_candidate_year(ti, meta), season_year, allow_adjacent=True):
+                continue
+        site_name = str(ti.get("site_name") or ti.get("site") or "").strip()
 
-        seeders_raw = ti.get("seeders")
-        seeders = int(seeders_raw) if str(seeders_raw or "").isdigit() else 0
-        site_name = str(ti.get("site_name") or ti.get("site") or "PT站点").strip()
-
-        cnt: int | None = None
-        unit = "集"
-        explicit_count = False
-        m_full = re.search(r"全\s*(\d{1,3})\s*(期|集|话)", combined) or re.search(
-            r"共\s*(\d{1,3})\s*(期|集|话)\s*(?:全|完结)", combined
+        explicit_counts = re.findall(
+            r"全\s*(\d{1,3})\s*(期|集|话)|共\s*(\d{1,3})\s*(期|集|话)\s*(?:全|完结)", combined
         )
-        if m_full:
-            val = int(m_full.group(1))
-            if 2 <= val <= 200:
-                cnt = val
-                unit = m_full.group(2)
-                explicit_count = True
-                weight = 10 + min(seeders, 20)
-        else:
-            has_complete = bool(re.search(r"\bComplete\b|全集|完结", combined, re.IGNORECASE))
-            if has_complete:
-                m_rng = re.search(r"[Ee]0*1\s*[-~～]\s*[Ee]?(\d{1,3})\b", title)
-                if m_rng:
-                    val = int(m_rng.group(1))
-                    if 2 <= val <= 200:
-                        cnt = val
-                        unit = "集"
-                        explicit_count = True
-                        weight = 8 + min(seeders, 20)
-                elif (s_nums or cn_sn == season_num) and existing_total and 2 <= int(existing_total) <= 200 and not partial_listing:
-                    cnt = int(existing_total)
-                    unit = "集"
-                    explicit_count = False
-                    weight = 3 + min(seeders, 10)
+        counts = {(int(a or c), b or d) for a, b, c, d in explicit_counts}
+        complete = bool(re.search(r"\bComplete\b|全集|完结", combined, re.IGNORECASE))
+        if complete:
+            ep_range = re.search(r"[Ee]0*1\s*[-~～]\s*[Ee]?(\d{1,3})\b", title)
+            if ep_range:
+                counts.add((int(ep_range.group(1)), "集"))
+        explicit = bool(counts)
+        if not explicit and complete and seasons and existing_total and not partial_listing:
+            counts.add((int(existing_total), "集"))
 
-        if cnt is None:
-            continue
-
-        b = buckets.setdefault(
-            (cnt, unit),
-            {"weight": 0, "hits": 0, "explicit_hits": 0, "sites": [], "sample": ""},
-        )
-        b["weight"] += weight
-        b["hits"] += 1
-        if explicit_count:
-            b["explicit_hits"] += 1
-        if site_name and site_name not in b["sites"]:
-            b["sites"].append(site_name)
-        if not b["sample"]:
-            b["sample"] = desc if (desc and re.search(r"全\s*\d+\s*[期集话]", desc)) else title
+        for n, unit in sorted(counts):
+            if not 2 <= n <= 200:
+                continue
+            bucket = buckets.setdefault(
+                (n, unit), {"hits": 0, "explicit_hits": 0, "sites": [], "sample": ""}
+            )
+            bucket["hits"] += 1
+            bucket["explicit_hits"] += int(explicit)
+            if site_name and site_name not in bucket["sites"]:
+                bucket["sites"].append(site_name)
+            if not bucket["sample"]:
+                bucket["sample"] = desc if desc and re.search(r"全\s*\d+\s*[期集话]", desc) else title
 
     if not buckets:
         return None
@@ -4422,12 +4447,23 @@ def _parse_mp_season_pack_torrents(
     qualified = [
         (k, v)
         for k, v in buckets.items()
-        if v["explicit_hits"] >= 1 or v["hits"] >= 2
+        if v["explicit_hits"] >= 1 or len(v["sites"]) >= 2
     ]
     if not qualified:
         return None
 
-    qualified.sort(key=lambda kv: (kv[1]["explicit_hits"] > 0, kv[1]["weight"], kv[1]["hits"]), reverse=True)
+    if len({key[0] for key, _ in qualified}) > 1:
+        if conflict is not None:
+            variants = [{"count": n, "unit": unit, "sites": meta["sites"][:3]} for (n, unit), meta in sorted(qualified)]
+            conflict.update({
+                "candidates": variants,
+                "message": "整季包集数不一致：" + "、".join(
+                    f"{v['count']}{v['unit']}（{' / '.join(v['sites']) or '站点未标注'}）" for v in variants
+                ) + "，待核实本季播期。",
+            })
+        return None
+
+    qualified.sort(key=lambda kv: (kv[1]["explicit_hits"], len(kv[1]["sites"]), kv[1]["hits"]), reverse=True)
     (best_cnt, best_unit), best_meta = qualified[0]
     return {
         "count": best_cnt,
@@ -4449,16 +4485,22 @@ async def _probe_mp_season_pack_evidence(
     existing_total: int | None = None,
     partial_listing: bool = False,
     log=None,
+    *,
+    trusted_aliases: tuple[str, ...] = (),
+    conflict: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """当 TMDB/豆瓣缺失完结或集数依据时，通过 MoviePilot 搜索 PT 站点整季包核实完结期数/集数。"""
     import time as _time
 
     use_cache = type(mp_client).__name__ == "MoviePilotClient"
-    cache_key = (f"{tmdb_id or clean_title}", int(season_num))
+    cache_key = (getattr(mp_client, "origin", "") if use_cache else "", tmdb_id, clean_title, int(season_num),
+                 season_year, existing_total, partial_listing, trusted_aliases)
     now_ts = _time.time()
     if use_cache and cache_key in _MP_PACK_PROBE_CACHE:
-        cached_val, exp_ts = _MP_PACK_PROBE_CACHE[cache_key]
+        cached_val, cached_conflict, exp_ts = _MP_PACK_PROBE_CACHE[cache_key]
         if exp_ts > now_ts:
+            if conflict is not None:
+                conflict.update(cached_conflict)
             return dict(cached_val) if cached_val else None
 
     torrents: list[dict] = []
@@ -4483,6 +4525,7 @@ async def _probe_mp_season_pack_evidence(
             log.debug("MoviePilot 整季包探针检索跳过 (%s S%02d): %s", show_name, season_num, exc)
         return None
 
+    pack_conflict: dict[str, Any] = {}
     parsed = _parse_mp_season_pack_torrents(
         torrents=torrents,
         clean_title=clean_title,
@@ -4491,9 +4534,15 @@ async def _probe_mp_season_pack_evidence(
         season_year=season_year,
         existing_total=existing_total,
         partial_listing=partial_listing,
+        trusted_aliases=trusted_aliases,
+        conflict=pack_conflict,
     )
+    if conflict is not None:
+        conflict.update(pack_conflict)
     if use_cache:
-        _MP_PACK_PROBE_CACHE[cache_key] = (parsed, now_ts + _MP_PACK_CACHE_TTL)
+        if len(_MP_PACK_PROBE_CACHE) >= 512:
+            _MP_PACK_PROBE_CACHE.pop(next(iter(_MP_PACK_PROBE_CACHE)))
+        _MP_PACK_PROBE_CACHE[cache_key] = (parsed, pack_conflict, now_ts + _MP_PACK_CACHE_TTL)
     if parsed and log:
         log.info(
             "MoviePilot 站点整季包核验命中 %s S%02d: 全 %d %s (站点: %s, 匹配种子: %d)",

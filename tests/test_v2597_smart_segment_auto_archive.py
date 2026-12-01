@@ -46,10 +46,7 @@ class SmartSegmentAutoArchiveTests(unittest.IsolatedAsyncioTestCase):
         import httpx
         from app.database import Base, engine, init_db
         from app.main import app
-        from app.api.archive import _ARCHIVE_PREVIEW_PLANS, _COMPLETED_PLAN_SEASONS
 
-        _ARCHIVE_PREVIEW_PLANS.clear()
-        _COMPLETED_PLAN_SEASONS.clear()
 
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)

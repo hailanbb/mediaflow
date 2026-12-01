@@ -79,7 +79,7 @@ class TestV2545FiveModuleRefactor(unittest.IsolatedAsyncioTestCase):
     # ------------------------------------------------------------------
     def test_g01_g21_priority_and_display_order(self):
         # G21: 展示顺序与模块命名
-        self.assertEqual(MODULE_DISPLAY_ORDER, ("review", "anomaly", "download", "airing", "archive"))
+        self.assertEqual(MODULE_DISPLAY_ORDER, ("review", "anomaly", "download", "archive", "airing"))
         self.assertEqual(CATEGORY_LABELS["download"], "缺集待补")
         self.assertNotIn("真缺集", CATEGORY_LABELS["download"])
         # G01: 优先级 review(1) > anomaly(2) > airing(3) > download(4) > archive(5)
@@ -863,6 +863,7 @@ class TestV2545FiveModuleRefactor(unittest.IsolatedAsyncioTestCase):
             _ArchiveRequest,
             build_recommended_batch_plan,
             clean_duplicates,
+            clean_duplicates_preview,
             get_recommended_batch_plan_status,
             start_recommended_batch_plan_job,
         )
@@ -924,7 +925,11 @@ class TestV2545FiveModuleRefactor(unittest.IsolatedAsyncioTestCase):
                      patch("app.api.archive.MoviePilotClient") as mock_mp:
                     mock_mp.return_value.get_active_downloads = AsyncMock(return_value=[])
                     mock_mp.return_value.close = AsyncMock(return_value=None)
-                    res = await clean_duplicates(_ArchiveRequest(season_record_ids=["rec-collapse"]), db=db)
+                    request = _ArchiveRequest(season_record_ids=["rec-collapse"])
+                    preview = await clean_duplicates_preview(request, db=db)
+                    self.assertTrue(preview.previews[0].can_clean)
+                    request.plan_id = preview.previews[0].plan_id
+                    res = await clean_duplicates(request, db=db)
                 self.assertTrue(res.ok, f"删除同名后(1)自动收缩不应导致核验失败: {res.message}")
                 rec_after = await db.get(SeasonRecord, "rec-collapse")
                 self.assertEqual(rec_after.status, "archive_ready")

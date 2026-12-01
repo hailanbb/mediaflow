@@ -10,10 +10,11 @@ import posixpath
 import re
 from datetime import datetime
 from typing import Any
+from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import case, func, literal_column, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.clouddrive2 import CloudDrive2Client
@@ -31,7 +32,9 @@ from app.core.source_cleanup_assets import (
     verify_preserved_folder,
 )
 from app.services.source_presence import source_entry, record_source_absent
-from app.core import batch_journal
+from app.core import batch_journal, media_plans
+from app.core.season_classifier import get_record_work_context
+from app.core.directory_merge import _directory_inventory_snapshot
 from app.core.review_engine import _strip_cd2_dup_suffix, compare_plan_fingerprints, generate_review_clean_plan
 from app.database import get_db
 from app.models.operation import OperationLog
@@ -88,14 +91,8 @@ class CalibrateEpisodesRequest(BaseModel):
 
 
 # 剧目级归档互斥锁字典与防护锁
-_SHOW_ARCHIVE_LOCKS: dict[str, asyncio.Lock] = {}
+_SHOW_ARCHIVE_LOCKS: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _SHOW_ARCHIVE_LOCKS_GUARD = asyncio.Lock()
-
-# 预检计划快照与批次结果缓存
-_ARCHIVE_PREVIEW_PLANS: dict[str, dict] = {}
-_COMPLETED_PLAN_SEASONS: dict[tuple[str, str], dict] = {}
-_LAST_ARCHIVE_BATCH_BY_TASK: dict[str, dict] = {}
-
 
 def _is_known_show_public_asset(filename: str) -> bool:
     """判定剧集根目录下的文件是否为已知的公共刮削资产（如 tvshow.nfo, poster.jpg, backdrop.jpg 等）。"""
@@ -119,12 +116,20 @@ async def _acquire_show_locks(paths: list[str]) -> list[asyncio.Lock]:
     locks: list[asyncio.Lock] = []
     async with _SHOW_ARCHIVE_LOCKS_GUARD:
         for p in sorted_paths:
-            if p not in _SHOW_ARCHIVE_LOCKS:
-                _SHOW_ARCHIVE_LOCKS[p] = asyncio.Lock()
-            locks.append(_SHOW_ARCHIVE_LOCKS[p])
-    for lock in locks:
-        await lock.acquire()
-    return locks
+            lock = _SHOW_ARCHIVE_LOCKS.get(p)
+            if lock is None:
+                lock = asyncio.Lock()
+                _SHOW_ARCHIVE_LOCKS[p] = lock
+            locks.append(lock)
+    acquired = []
+    try:
+        for lock in locks:
+            await lock.acquire()
+            acquired.append(lock)
+    except BaseException:
+        _release_show_locks(acquired)
+        raise
+    return acquired
 
 
 def _release_show_locks(locks: list[asyncio.Lock]) -> None:
@@ -141,6 +146,8 @@ async def _inspect_and_cleanup_source_show_dir(
     before_move=None,
     previous_receipt: dict | None = None,
     defer_parent_refresh: bool = False,
+    allow_root_cleanup: bool = True,
+    expected_root_files: list | None = None,
 ) -> dict:
     """检查并尝试回收源剧根目录，区分已知公共资产与未知附件，返回结构化收尾结论。"""
     if not show_path or len(show_path.strip("/").split("/")) < 2:
@@ -236,6 +243,12 @@ async def _inspect_and_cleanup_source_show_dir(
         f for f in non_dir_files
         if not (_is_known_show_public_asset(f.get("name", "")) or is_ignorable_junk_or_scrape_temp(f.get("name", "")))
     ]
+
+    if expected_root_files is not None and (
+        _directory_inventory_snapshot(non_dir_files) != expected_root_files or not allow_root_cleanup
+    ) and not unknown_attachments:
+        return dict(cleaned=False, status="cleanup_failed", reason="剧集外层不在本次确认范围或附件已变化，请重新预览收尾",
+                    retained_items=[f["name"] for f in source_items], migrated_assets=[])
 
     migrated_assets: list[str] = []
     if (subdirs or disposable_or_known) and target_parent and not unknown_attachments:
@@ -538,99 +551,91 @@ async def _migrate_or_normalize_emby_extras(
         return {"moved_extras": [], "remaining_contents": list(contents)}
 
     extras_dir = f"{target_season_path.rstrip('/')}/extras"
+    existing = await _read_optional_archive_dir(cd2, extras_dir)
+    taken = {row["name"].casefold() for row in existing}
+    moves = []
+    moved_extras = []
+    src_dirs = []
+
+    def plan_move(entry, parent, desired):
+        old_name = entry["name"]
+        if old_name.casefold() in taken:
+            raise ValueError(f"花絮目标已有同名文件 {old_name}，请核对两端")
+        final = desired
+        stem, ext = posixpath.splitext(desired)
+        counter = 2
+        while final.casefold() in taken:
+            final = f"{stem} ({counter}){ext}"
+            counter += 1
+        taken.add(final.casefold())
+        taken.add(old_name.casefold())
+        moves.append((entry, parent, final))
+        return final
+
+    for ep in extra_plans:
+        final = plan_move(ep["video_entry"], source_season_path, ep["new_name"])
+        moved_extras.append({"old_name": ep["old_name"], "new_name": final, "target_dir": extras_dir})
+        base = posixpath.splitext(ep["new_name"])[0]
+        for comp in ep["companions"]:
+            companion_name = comp["new_name"]
+            if companion_name.startswith(base):
+                companion_name = posixpath.splitext(final)[0] + companion_name[len(base):]
+            plan_move(comp["entry"], source_season_path, companion_name)
+
+    for directory in existing_src_extras_dirs:
+        parent = posixpath.join(source_season_path, directory["name"])
+        for row in checked_listing(await cd2.list_files(parent, force_refresh=True), parent):
+            if row["isDirectory"]:
+                raise ValueError(f"花絮目录含未纳入的子目录：{row['name']}")
+            plan_move(row, parent, row["name"])
+        src_dirs.append(parent)
+
+    # 每个目录按阶段读取一次，验证中间文件身份后才改名，附件与视频全部到位后才清旧 NFO。
     await cd2.mkdir(extras_dir)
-    try:
-        existing_in_extras = await cd2.list_files(extras_dir, force_refresh=True)
-    except Exception:
-        existing_in_extras = []
-    taken_names = {
-        str(x.get("name") or "").lower()
-        for x in existing_in_extras
-        if not x.get("isDirectory") and x.get("name")
-    }
+    for entry, parent, final in moves:
+        result = await cd2.move_file(posixpath.join(parent, entry["name"]), extras_dir, skip_existing=True)
+        if result.get("success") is False:
+            raise RuntimeError(f"花絮文件移动未确认：{entry['name']}")
 
-    def _dedup_extra_name(desired: str) -> str:
-        if desired.lower() not in taken_names:
-            taken_names.add(desired.lower())
-            return desired
-        stem, ext = os.path.splitext(desired)
-        idx = 2
-        while f"{stem} ({idx}){ext}".lower() in taken_names:
-            idx += 1
-        final_n = f"{stem} ({idx}){ext}"
-        taken_names.add(final_n.lower())
-        return final_n
+    async def verify_files(renamed):
+        targets = {row["name"]: row for row in await cd2.list_files(extras_dir, force_refresh=True)}
+        for entry, parent, final in moves:
+            name = final if renamed else entry["name"]
+            row = targets.get(name)
+            if (not row or row.get("isDirectory") or int(row.get("size") or 0) != int(entry.get("size") or 0)
+                    or (entry.get("id") and str(entry["id"]) != str(row.get("id") or ""))):
+                raise RuntimeError(f"花絮目标文件未通过核验：{name}")
 
-    moved_extras: list[dict[str, str]] = []
-    all_video_ok = True
-
-    for ep_plan in extra_plans:
-        v_ent = ep_plan["video_entry"]
-        old_vname = ep_plan["old_name"]
-        src_vpath = (
-            f"{target_season_path.rstrip('/')}/{old_vname}"
-            if normalize_dir_path(source_season_path) == normalize_dir_path(target_season_path)
-            else (v_ent.get("path") or f"{source_season_path.rstrip('/')}/{old_vname}")
-        )
-        final_vname = _dedup_extra_name(ep_plan["new_name"])
-        mv_res = await cd2.move_file(src_vpath, extras_dir, skip_existing=True)
-        if not mv_res.get("success", True):
-            all_video_ok = False
-            log.warning("移动彩蛋花絮至 extras 失败: %s -> %s", src_vpath, mv_res.get("errorMessage"))
-            continue
-        moved_in_extras_path = f"{extras_dir}/{old_vname}"
-        if final_vname != old_vname:
-            await cd2.rename_file(moved_in_extras_path, final_vname)
-        moved_extras.append({"old_name": old_vname, "new_name": final_vname, "target_dir": extras_dir})
-
-        for comp in ep_plan["companions"]:
-            c_ent = comp["entry"]
-            old_cname = comp["old_name"]
-            src_cpath = (
-                f"{target_season_path.rstrip('/')}/{old_cname}"
-                if normalize_dir_path(source_season_path) == normalize_dir_path(target_season_path)
-                else (c_ent.get("path") or f"{source_season_path.rstrip('/')}/{old_cname}")
-            )
-            stem_v, _ = os.path.splitext(final_vname)
-            _, ext_c = os.path.splitext(comp["new_name"])
-            is_thumb = old_cname.lower().endswith("-thumb" + ext_c.lower())
-            final_cname = _dedup_extra_name(f"{stem_v}-thumb{ext_c}" if is_thumb else f"{stem_v}{ext_c}")
-            try:
-                cmv = await cd2.move_file(src_cpath, extras_dir, skip_existing=True)
-                if cmv.get("success", True) and final_cname != old_cname:
-                    await cd2.rename_file(f"{extras_dir}/{old_cname}", final_cname)
-            except Exception as c_err:
-                log.warning("迁移花絮伴生文件 %s 异常: %s", old_cname, c_err)
-
-    # 跨库增量合并时，若源季已有 extras/ 子目录，一并迁入目标季 extras/
-    for src_ext_d in existing_src_extras_dirs:
-        src_ext_path = src_ext_d.get("path") or f"{source_season_path.rstrip('/')}/{src_ext_d.get('name')}"
-        try:
-            sub_items = await cd2.list_files(src_ext_path, force_refresh=True)
-            for si in sub_items:
-                if si.get("isDirectory"):
-                    continue
-                si_path = si.get("path") or f"{src_ext_path}/{si.get('name')}"
-                await cd2.move_file(si_path, extras_dir, skip_existing=True)
-            rem_sub = await cd2.list_files(src_ext_path, force_refresh=True)
-            if not rem_sub:
-                await cd2.delete_file(src_ext_path)
-        except Exception as sub_err:
-            log.warning("合并源季已有花絮目录 %s 异常: %s", src_ext_path, sub_err)
-
-    # 核实目标 extras 目录已就位后，清理源季旧越界集号 NFO（防止错误 <episode> 干扰刮削）
-    if all_video_ok and stale_nfos:
-        for nfo_ent in stale_nfos:
-            nfo_name = nfo_ent.get("name", "")
-            nfo_path = (
-                f"{target_season_path.rstrip('/')}/{nfo_name}"
-                if normalize_dir_path(source_season_path) == normalize_dir_path(target_season_path)
-                else (nfo_ent.get("path") or f"{source_season_path.rstrip('/')}/{nfo_name}")
-            )
-            try:
-                await cd2.delete_file(nfo_path)
-            except Exception:
-                pass
+    await verify_files(False)
+    for parent in {p for _, p, _ in moves}:
+        remaining = {f["name"] for f in await cd2.list_files(parent, force_refresh=True)}
+        if any(e["name"] in remaining for e, p, _ in moves if p == parent):
+            raise RuntimeError(f"花絮源文件仍在目录中，请核对：{parent}")
+    for entry, _, final in moves:
+        if final != entry["name"]:
+            renamed = await cd2.rename_file(posixpath.join(extras_dir, entry["name"]), final)
+            if renamed.get("success") is False:
+                raise RuntimeError(f"花絮文件改名未确认：{entry['name']}")
+    if any(entry["name"] != final for entry, _, final in moves):
+        await verify_files(True)
+    for parent in src_dirs:
+        if await cd2.list_files(parent, force_refresh=True):
+            raise RuntimeError(f"花絮源目录仍有文件，请核对：{parent}")
+        await cd2.delete_file(parent)
+    if stale_nfos:
+        remaining_nfos = {f["name"]: f for f in await cd2.list_files(source_season_path, force_refresh=True)}
+        for entry in stale_nfos:
+            current = remaining_nfos.get(entry["name"])
+            if current is None:
+                continue
+            if any(current.get(k) != entry.get(k) for k in ("size", "id", "modified")):
+                raise RuntimeError(f"花絮附属 NFO 已变化，请核对：{entry['name']}")
+            result = await cd2.delete_file(posixpath.join(source_season_path, entry["name"]))
+            if result.get("success") is False:
+                raise RuntimeError(f"旧 NFO 清理未确认：{entry['name']}")
+        names_after = {f["name"] for f in await cd2.list_files(source_season_path, force_refresh=True)}
+        if any(nfo["name"] in names_after for nfo in stale_nfos):
+            raise RuntimeError("花絮已迁入，旧 NFO 清理仍待核验")
 
     rem_after = [
         d for d in plan_info["remaining_contents"]
@@ -1078,8 +1083,6 @@ async def _expand_complementary_records(
             complementary_map[rec.id] = [s for s in siblings if s.id != rec.id]
             for s in siblings:
                 if s.id not in seen_ids:
-                    if s.status not in ("archive_ready", "period_ready"):
-                        s.status = "archive_ready"
                     expanded.append(s)
                     seen_ids.add(s.id)
 
@@ -1122,6 +1125,62 @@ def _extract_adjacent_bonus_episodes(rec: SeasonRecord) -> list[int]:
     return sorted(set(eps))
 
 
+async def _batch_work_contexts(db, records):
+    """每个预览批次统一加载作品季和目录组。执行写入前仍在锁内实时核验。"""
+    from collections import defaultdict
+    from app.core.season_classifier import TERMINAL_STATUSES, consolidate_seasons_to_work_records
+    from app.models.directory_group import DirectoryGroup
+
+    task_ids = {rec.task_id for rec in records}
+    rows = (await db.scalars(select(SeasonRecord).where(
+        SeasonRecord.task_id.in_(task_ids), SeasonRecord.status.not_in(tuple(TERMINAL_STATUSES))
+    ))).all()
+    groups = (await db.execute(select(DirectoryGroup.task_id, DirectoryGroup.id).where(
+        DirectoryGroup.task_id.in_(task_ids), DirectoryGroup.status == "pending_confirm"
+    ))).all()
+    pending = defaultdict(set)
+    for task_id, group_id in groups:
+        pending[task_id].add(group_id)
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row.task_id].append(row)
+    result = {}
+    for task_id, task_rows in grouped.items():
+        works, _ = consolidate_seasons_to_work_records(task_rows, pending[task_id])
+        for work in works:
+            for rid in work.get("participating_record_ids") or [work["id"]]:
+                result[rid] = work
+    return result
+
+
+async def _source_tree_snapshot(cd2, path, top_level):
+    """完整记录将随季移动的子目录；普通无子目录剧季不新增远程请求。"""
+    snapshot = []
+    pending = [(path, top_level)]
+    while pending:
+        parent, items = pending.pop()
+        checked = checked_listing(items, parent)
+        snapshot.extend(_directory_inventory_snapshot(checked))
+        for item in checked:
+            if item["isDirectory"]:
+                child = item["path"]
+                pending.append((child, await cd2.list_files(child, force_refresh=True)))
+    return sorted(snapshot, key=lambda entry: entry["path"])
+
+
+async def _read_optional_archive_dir(cd2, path):
+    """目标尚未创建时允许空清单，读取失败必须中止。"""
+    try:
+        items = await cd2.list_files(path, force_refresh=True)
+    except Exception as exc:
+        if isinstance(exc, FileNotFoundError) or getattr(exc, "status", None) == 5:
+            return []
+        raise
+    if not isinstance(items, list):
+        raise ValueError("归档目录清单不完整")
+    return items
+
+
 async def _inspect_archive_alias_dir_alignment(
     db: AsyncSession,
     cd2: CloudDrive2Client,
@@ -1157,13 +1216,15 @@ async def _inspect_archive_alias_dir_alignment(
         cat_items = cat_cache[arc_cat_dir]
     else:
         try:
-            listed = await cd2.list_files(arc_cat_dir, force_refresh=True)
+            listed = await _read_optional_archive_dir(cd2, arc_cat_dir)
             cat_items = listed if isinstance(listed, list) else None
         except Exception:
             cat_items = None
         if cat_cache is not None:
             cat_cache[arc_cat_dir] = cat_items
 
+    if cat_items is None:
+        return {"status": "blocked_read", "block_reason": "归档分类目录读取失败，请重新预检"}
     if not cat_items:
         return {"status": "none"}
 
@@ -1325,7 +1386,6 @@ async def preview_archive(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """只读归档预检 — 生成搬移计划快照，明示整移/增量合并/保留版本模式、特别篇去向、预期留源与阻断原因。"""
-    from uuid import uuid4
     from app.core.season_classifier import build_work_key
 
     if not body.season_record_ids:
@@ -1363,6 +1423,7 @@ async def preview_archive(
     missing_ids = [rid for rid in body.season_record_ids if rid not in by_id]
     ordered_records = [by_id[rid] for rid in body.season_record_ids if rid in by_id]
 
+    task_id = body.task_id or (ordered_records[0].task_id if ordered_records else "")
     expanded_records, complementary_map = await _expand_complementary_records(db, ordered_records)
 
     norm_source_root = posixpath.normpath(settings.source_root.rstrip("/")) if settings.source_root else ""
@@ -1370,19 +1431,20 @@ async def preview_archive(
 
     is_force = bool(body.force_archive)
     cd2 = CloudDrive2Client()
-    plan_id = f"plan_{uuid4().hex[:16]}"
     items: list[dict] = []
     executable_ids: list[str] = []
     blocked_ids: list[str] = []
 
+    contexts = await _batch_work_contexts(db, expanded_records)
     arc_cat_cache: dict[str, list[dict] | None] = {}
     auto_healed_task_ids: set[str] = set()
     try:
-        from app.core.season_classifier import TERMINAL_STATUSES, get_record_work_main_category
+        from app.core.season_classifier import TERMINAL_STATUSES
 
         for rec in expanded_records:
             work_key = build_work_key(rec)
-            work_cat = await get_record_work_main_category(db, rec)
+            context = contexts.get(rec.id, {})
+            work_cat = context.get("main_category", "")
             source_season_path = rec.season_path or ""
             norm_src_season = posixpath.normpath(source_season_path) if source_season_path else ""
             norm_src_show = posixpath.normpath(rec.show_path or posixpath.dirname(norm_src_season)) if norm_src_season else ""
@@ -1446,6 +1508,14 @@ async def preview_archive(
             }
 
             # 0. 终态门禁（不可强制）
+            if context.get("airing_protected") or work_cat == "airing" or rec.status == "airing":
+                item_plan["block_reason"] = "本季正在连载或待播，保留源文件"
+                item_plan["next_step"] = "stay_in_airing"
+                item_plan["summary_lines"] = [item_plan["block_reason"]]
+                blocked_ids.append(rec.id)
+                items.append(item_plan)
+                continue
+
             if rec.status in TERMINAL_STATUSES:
                 item_plan["block_reason"] = f"当前状态为 {rec.status}，无需再次归档"
                 item_plan["next_step"] = "done"
@@ -1455,7 +1525,11 @@ async def preview_archive(
                 continue
 
             # 1. 目标路径与物理边界硬红线（任何模式下均不可绕过）
-            if not archive_target:
+            if rec.task_id != task_id:
+                item_plan["block_reason"] = "该季不属于所选任务"
+            elif not norm_source_root:
+                item_plan["block_reason"] = "未配置受控源目录"
+            elif not archive_target:
                 item_plan["block_reason"] = "无法自动计算归档目标路径"
             elif norm_source_root and not norm_src_season.startswith(norm_source_root + "/"):
                 item_plan["block_reason"] = "源路径不在受控源根目录下"
@@ -1487,17 +1561,6 @@ async def preview_archive(
                     items.append(item_plan)
                     continue
                 force_bypass_notes.append("身份/归属冲突告警")
-
-            if work_cat == "airing" or rec.status == "airing":
-                if not is_force:
-                    item_plan["block_reason"] = "当前作品季处于「连载留源」状态，连载期暂不开放归档"
-                    item_plan["next_step"] = "stay_in_airing"
-                    item_plan["can_force_archive"] = True
-                    item_plan["summary_lines"] = [f"✗ {item_plan['block_reason']}"]
-                    blocked_ids.append(rec.id)
-                    items.append(item_plan)
-                    continue
-                force_bypass_notes.append("连载留源保护")
 
             is_normal_archive_eligible = (
                 rec.status in ("archive_ready", "period_ready")
@@ -1534,6 +1597,7 @@ async def preview_archive(
             # 4. 读取源季目录（硬红线）
             try:
                 contents = await cd2.list_files(source_season_path, force_refresh=True)
+                source_snapshot = await _source_tree_snapshot(cd2, source_season_path, contents)
             except Exception as list_src_err:
                 item_plan["block_reason"] = f"读取源季目录失败 ({list_src_err})"
                 item_plan["state"] = "needs_recheck"
@@ -1545,7 +1609,7 @@ async def preview_archive(
 
             src_non_dir_files = [f for f in contents if not f.get("isDirectory") and f.get("name")]
             src_video_files = [f for f in src_non_dir_files if is_video_file(f.get("name", ""))]
-            if not src_non_dir_files or (is_force and not src_video_files):
+            if not src_video_files:
                 item_plan["block_reason"] = "源季目录未检测到可迁入的视频文件，安全停止"
                 item_plan["summary_lines"] = [f"✗ {item_plan['block_reason']}"]
                 blocked_ids.append(rec.id)
@@ -1562,7 +1626,7 @@ async def preview_archive(
                 if not is_flat_show
                 else {"status": "none"}
             )
-            if alias_align_info["status"] in ("blocked_multi", "blocked_unconfirmed"):
+            if alias_align_info["status"].startswith("blocked_"):
                 item_plan["block_reason"] = alias_align_info["block_reason"]
                 item_plan["next_step"] = _resolve_blocked_next_step(work_cat, is_dir_group=True)
                 item_plan["can_force_archive"] = (alias_align_info["status"] == "blocked_unconfirmed")
@@ -1580,24 +1644,20 @@ async def preview_archive(
                     "new_name": alias_align_info["target_name"],
                 }
                 item_plan["archive_alias_rename"] = archive_alias_rename
-                try:
-                    raw_alias_files = await cd2.list_files(alias_align_info["alias_path"], force_refresh=True)
-                    # 将旧异名目录下的子项路径映射为重命名对齐后的目标路径以供后续同季合并/冲突预检
-                    target_parent_files = [
-                        {
-                            **f,
-                            "path": f"{norm_target_parent}/{f.get('name')}" if f.get("name") else f.get("path", ""),
-                            "_physical_dir_before_rename": alias_align_info["alias_path"],
-                        }
-                        for f in (raw_alias_files or [])
-                    ]
-                except Exception:
-                    target_parent_files = []
-            else:
-                try:
-                    target_parent_files = await cd2.list_files(norm_target_parent, force_refresh=True)
-                except Exception:
-                    target_parent_files = []
+            physical_parent = (archive_alias_rename or {}).get("old_path", norm_target_parent)
+            try:
+                target_parent_files = await _read_optional_archive_dir(cd2, physical_parent)
+            except Exception as exc:
+                item_plan.update(block_reason=f"归档目录读取失败，请重试：{exc}", next_step="retry_preview")
+                blocked_ids.append(rec.id)
+                items.append(item_plan)
+                continue
+            if archive_alias_rename:
+                target_parent_files = [
+                    {**f, "path": posixpath.join(norm_target_parent, f["name"]),
+                     "_physical_dir_before_rename": physical_parent}
+                    for f in target_parent_files
+                ]
 
             spec_info = _identify_specials_in_season(contents, norm_target_parent, target_parent_files)
             emby_extras_preview = _identify_emby_extras_in_season(
@@ -1632,6 +1692,7 @@ async def preview_archive(
                     continue
                 force_bypass_notes.append(f"跨季命名标记({', '.join(cross_items[:2])})")
 
+            s0_existing = []
             # 特别篇目标候选与同名冲突检查 (A05，物理硬红线不可强制覆盖)
             if special_files_to_move:
                 if len(candidate_s0_dirs) > 1:
@@ -1644,9 +1705,13 @@ async def preview_archive(
                     continue
                 if len(candidate_s0_dirs) == 1:
                     try:
-                        s0_existing = await cd2.list_files(target_s0_path, force_refresh=True)
-                    except Exception:
-                        s0_existing = []
+                        physical_s0 = posixpath.join(physical_parent, posixpath.basename(target_s0_path))
+                        s0_existing = await cd2.list_files(physical_s0, force_refresh=True)
+                    except Exception as exc:
+                        item_plan.update(block_reason=f"目标特别篇目录读取失败：{exc}", next_step="retry_preview")
+                        blocked_ids.append(rec.id)
+                        items.append(item_plan)
+                        continue
                     s0_video_names = {
                         f.get("name", "").lower()
                         for f in s0_existing
@@ -1857,10 +1922,13 @@ async def preview_archive(
                         "is_video": is_video_file(sp_name),
                     })
 
+            root_files = []
+            root_verified = False
             # 检查源剧根目录预期留源与公共资产 (A01, A12)
             if not is_flat_show and norm_src_show:
                 try:
-                    show_items = await cd2.list_files(norm_src_show, force_refresh=True)
+                    show_items = checked_listing(await cd2.list_files(norm_src_show, force_refresh=True), norm_src_show)
+                    root_verified = True
                 except Exception:
                     show_items = []
                 other_subdirs = [
@@ -1870,7 +1938,9 @@ async def preview_archive(
                     and d.get("name", "").lower() != season_dir_name.lower()
                 ]
                 root_files = [f for f in show_items if not f.get("isDirectory") and f.get("name")]
-                if preserve_versions and not is_force:
+                if not root_verified:
+                    item_plan["show_root_note"] = "源剧根读取未完成，本次保留剧集外层"
+                elif preserve_versions and not is_force:
                     item_plan["will_cleanup_show_root"] = False
                     item_plan["show_root_note"] = "保留版本分支跳过源剧根回收，剧根资产留源"
                 elif other_subdirs:
@@ -1980,6 +2050,14 @@ async def preview_archive(
             item_plan["next_step"] = "confirm_archive"
             item_plan["summary_lines"] = summary_lines
             item_plan["snapshot"] = {
+                "root_files": _directory_inventory_snapshot(root_files),
+                "specials_inventory": _directory_inventory_snapshot(s0_existing),
+                "specials_dir": _directory_inventory_snapshot(candidate_s0_dirs),
+                "alias_inventory": _directory_inventory_snapshot(target_parent_files) if archive_alias_rename else None,
+                "source_inventory": source_snapshot,
+                "target_inventory": _directory_inventory_snapshot(dest_season_files),
+                "configured_target": norm_archive_target,
+                "season_dir_id": str((existing_season or {}).get("id") or ""),
                 "source_file_names": sorted(f.get("name", "") for f in contents if not f.get("isDirectory") and f.get("name")),
                 "target_season_exists": bool(existing_season),
                 "target_file_names": sorted(f.get("name", "") for f in dest_season_files if not f.get("isDirectory") and f.get("name")),
@@ -1996,13 +2074,15 @@ async def preview_archive(
             await _refresh_task_summary(healed_tid, db)
         await db.commit()
 
-    _ARCHIVE_PREVIEW_PLANS[plan_id] = {
-        "plan_id": plan_id,
-        "task_id": body.task_id or (expanded_records[0].task_id if expanded_records else ""),
-        "force_archive": is_force,
-        "created_at": datetime.utcnow().isoformat(),
-        "items_by_id": {it["season_record_id"]: it for it in items},
-    }
+    plan_id = ""
+    if executable_ids:
+        payload = {
+            "task_id": task_id, "force_archive": is_force,
+            "items_by_id": {it["season_record_id"]: it for it in items if it["executable"]},
+        }
+        plan_id = media_plans.new_plan_id()
+        await media_plans.save_plans(db, "archive_preview", [(plan_id, task_id, payload)])
+        await db.commit()
 
     return {
         "ok": len(executable_ids) > 0,
@@ -2038,8 +2118,12 @@ async def execute_archive(
 
     batch_id = body.batch_id or f"batch_{uuid4().hex[:12]}"
     plan_id = body.plan_id or ""
-    saved_plan = _ARCHIVE_PREVIEW_PLANS.get(plan_id) if plan_id else None
-    is_force = bool(body.force_archive or (saved_plan and saved_plan.get("force_archive")))
+    saved_plan = await media_plans.load_plan(db, plan_id, "archive_preview")
+    if not saved_plan or not set(body.season_record_ids) <= saved_plan["items_by_id"].keys():
+        return ArchiveExecuteResponse(ok=False, message="归档预检无效、已过期或未包含所选季，请更新预览")
+    is_force = saved_plan["force_archive"]
+    if "force_archive" in body.model_fields_set and body.force_archive != is_force:
+        return ArchiveExecuteResponse(ok=False, message="归档模式已变化，请更新预览")
 
     stmt = select(SeasonRecord).where(SeasonRecord.id.in_(body.season_record_ids))
     result = await db.execute(stmt)
@@ -2057,7 +2141,7 @@ async def execute_archive(
             missing_ids=missing_ids,
         )
 
-    records, _ = await _expand_complementary_records(db, ordered_records)
+    records = ordered_records
 
     norm_source_root = posixpath.normpath(settings.source_root.rstrip("/")) if settings.source_root else ""
     norm_archive_root = posixpath.normpath(settings.archive_root.rstrip("/")) if settings.archive_root else ""
@@ -2106,12 +2190,36 @@ async def execute_archive(
             "force_archive": is_force,
         }
 
+    def save_receipt(receipt):
+        db.add(OperationLog(task_id=receipt["task_id"], season_record_id=receipt["season_record_id"],
+            action="archive_receipt", status=receipt["outcome"][:16],
+            detail_json=json.dumps({**receipt, "batch_id": batch_id, "plan_id": plan_id}, ensure_ascii=False)))
+
+    recorded_receipts = set()
     # 按 (norm_src_show, norm_target_parent) 分组，落实同剧串行、跨剧受控并发
     show_groups: dict[tuple[str, str], list[SeasonRecord]] = {}
+    previous_logs = (await db.scalars(
+        select(OperationLog).where(
+            OperationLog.action == "archive_receipt",
+            OperationLog.task_id == saved_plan["task_id"],
+            func.json_extract(OperationLog.detail_json, "$.plan_id") == plan_id,
+        ).order_by(OperationLog.created_at, literal_column("rowid"))
+    )).all()
+    completed = {}
+    for row in previous_logs:
+        detail = json.loads(row.detail_json)
+        if detail.get("outcome") in ("archived", "archived_pending_cleanup"):
+            completed[row.season_record_id] = detail
+
+    target_receipts = {r["target_path"]: r for r in completed.values() if r.get("target_snapshot") is not None}
+    from collections import Counter
+    target_counts = Counter(i["target_path"] for i in saved_plan["items_by_id"].values())
+    shared_targets = {path for path, count in target_counts.items() if count > 1}
+    contexts = await _batch_work_contexts(db, records)
     for rec in records:
         # 幂等防重：若同一确认计划重复提交或该季已完成归档 (A11)
-        if plan_id and (plan_id, rec.id) in _COMPLETED_PLAN_SEASONS:
-            prev_receipt = dict(_COMPLETED_PLAN_SEASONS[(plan_id, rec.id)])
+        if rec.id in completed:
+            prev_receipt = dict(completed[rec.id])
             prev_receipt["already_done"] = True
             season_results.append(prev_receipt)
             success_count += 1
@@ -2128,8 +2236,9 @@ async def execute_archive(
             success_count += 1
             continue
 
-        from app.core.season_classifier import TERMINAL_STATUSES, get_record_work_main_category
-        work_cat = await get_record_work_main_category(db, rec)
+        from app.core.season_classifier import TERMINAL_STATUSES
+        work_context = contexts.get(rec.id, {})
+        work_cat = work_context.get("main_category", "")
         blocked_step = _resolve_blocked_next_step(work_cat)
 
         if rec.status in TERMINAL_STATUSES:
@@ -2172,6 +2281,14 @@ async def execute_archive(
         elif norm_src_show == norm_target_parent:
             path_err = f"{rec.show_name}: 源剧集与目标剧集目录相同，安全拦截"
 
+        item = saved_plan["items_by_id"][rec.id]
+        if not norm_source_root or (
+            rec.task_id != saved_plan["task_id"] or rec.task_id != item["task_id"]
+            or norm_src_season != item["source_path"] or norm_src_show != item["show_path"]
+            or norm_archive_target != item["snapshot"]["configured_target"]
+            or build_work_key(rec) != item["work_key"]
+        ):
+            path_err = "任务、作品季或目录已变化，请更新预览"
         if path_err:
             errors.append(path_err)
             season_results.append(_make_receipt(rec, "blocked", path_err, next_step=blocked_step))
@@ -2186,7 +2303,7 @@ async def execute_archive(
             season_results.append(_make_receipt(rec, "blocked", err_msg, next_step=blocked_step))
             continue
 
-        if (work_cat == "airing" or rec.status == "airing") and not is_force:
+        if work_cat == "airing" or rec.status == "airing" or work_context.get("airing_protected"):
             err_msg = f"{rec.show_name} S{rec.season_number:02d}: 当前作品季处于「连载留源」状态，安全拦截归档"
             errors.append(err_msg)
             season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="stay_in_airing"))
@@ -2196,7 +2313,7 @@ async def execute_archive(
             rec.status in ("archive_ready", "period_ready")
             or work_cat == "archive"
         )
-        if not is_normal_archive_eligible and not is_force:
+        if not is_normal_archive_eligible and not is_force and item["target_path"] not in shared_targets:
             err_msg = f"{rec.show_name} S{rec.season_number:02d}: 当前状态为 {rec.status}，跳过"
             errors.append(err_msg)
             season_results.append(_make_receipt(rec, "blocked", err_msg, next_step=blocked_step))
@@ -2231,7 +2348,7 @@ async def execute_archive(
 
             # 认领规范化的源剧根路径和实际目标剧根路径锁
             locks = await _acquire_show_locks([norm_src_show, norm_target_parent])
-            target_parent_files_cache: list[dict] | None = None
+            receipt_start = len(season_results)
             has_successful_regular_archive = False
             is_flat_show = False
             show_archived_receipts: list[dict] = []
@@ -2239,6 +2356,13 @@ async def execute_archive(
             try:
                 for rec in show_seasons:
                     # 锁内二次检查状态（防并发重复执行）
+                    await db.refresh(rec)
+                    current_context = await get_record_work_context(db, rec)
+                    if rec.status == "airing" or current_context.get("airing_protected"):
+                        msg = "本季正在连载或待播，保留源文件"
+                        errors.append(msg)
+                        season_results.append(_make_receipt(rec, "blocked", msg, next_step="stay_in_airing"))
+                        continue
                     if rec.status == "archived":
                         receipt = _make_receipt(
                             rec,
@@ -2251,6 +2375,20 @@ async def execute_archive(
                         success_count += 1
                         continue
 
+                    item = saved_plan["items_by_id"][rec.id]
+                    current_target = rec.archive_target_path or norm_archive_root + (rec.season_path or "")[len(norm_source_root):]
+                    if (rec.task_id != item["task_id"] or rec.season_path != item["source_path"]
+                            or posixpath.normpath(rec.show_path or posixpath.dirname(rec.season_path)) != norm_src_show
+                            or posixpath.normpath(current_target) != item["snapshot"]["configured_target"]
+                            or build_work_key(rec) != item["work_key"]
+                            or rec.status in TERMINAL_STATUSES
+                            or (not is_force and current_context.get("main_category") != "archive"
+                                and rec.status not in ("archive_ready", "period_ready")
+                                and item["target_path"] not in target_receipts)):
+                        msg = "确认后作品季、路径或归档条件发生变化，请更新预览"
+                        errors.append(msg)
+                        season_results.append(_make_receipt(rec, "blocked", msg, next_step="retry_preview"))
+                        continue
                     source_season_path = rec.season_path
                     norm_src_season = posixpath.normpath(source_season_path)
                     is_flat_show = (norm_src_show == norm_src_season)
@@ -2273,7 +2411,7 @@ async def execute_archive(
 
                     src_non_dir_files = [f for f in contents if not f.get("isDirectory") and f.get("name")]
                     src_video_files = [f for f in src_non_dir_files if is_video_file(f.get("name", ""))]
-                    if not src_non_dir_files or (is_force and not src_video_files):
+                    if not src_video_files:
                         err_msg = f"{rec.show_name} S{rec.season_number:02d}: 源季目录未检测到可迁入的视频文件，安全停止"
                         errors.append(err_msg)
                         season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="retry_preview"))
@@ -2362,50 +2500,26 @@ async def execute_archive(
                             continue
 
                     try:
-                        # 确保目标父目录存在并初始化/复用快照（若归档库存在已确认对齐的唯一同 [tmdbid] 旧异名目录，先原子重命名防分裂）
-                        if target_parent_files_cache is None:
-                            if not is_flat_show:
-                                exec_alias_info = await _inspect_archive_alias_dir_alignment(
-                                    db, cd2, rec, target_parent, is_force=is_force
-                                )
-                                if exec_alias_info["status"] in ("blocked_multi", "blocked_unconfirmed"):
-                                    err_msg = f"{rec.show_name} S{rec.season_number:02d}: {exec_alias_info['block_reason']}"
-                                    errors.append(err_msg)
-                                    season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="goto_review"))
-                                    continue
-                                if exec_alias_info["status"] == "rename_align":
-                                    from app.core.directory_merge import rename_dir_robust
-                                    try:
-                                        _, new_arc_sid = await rename_dir_robust(
-                                            cd2, exec_alias_info["alias_path"], exec_alias_info["target_name"]
-                                        )
-                                        await _sync_db_after_archive_alias_rename(
-                                            db,
-                                            rec.task_id,
-                                            exec_alias_info["tmdb_id"],
-                                            exec_alias_info["alias_path"],
-                                            target_parent,
-                                            new_arc_sid,
-                                        )
-                                    except Exception as rn_err:
-                                        err_msg = (
-                                            f"{rec.show_name} S{rec.season_number:02d}: "
-                                            f"重命名归档库异名目录「{exec_alias_info['alias_name']}」失败 ({rn_err})，已停止归档以防目录分裂"
-                                        )
-                                        log.error(err_msg)
-                                        errors.append(err_msg)
-                                        season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="retry_preview"))
-                                        continue
-                            await cd2.mkdir(target_parent)
-                            try:
-                                target_parent_files_cache = await cd2.list_files(target_parent, force_refresh=True)
-                            except Exception as list_err:
-                                err_msg = f"{rec.show_name} S{rec.season_number:02d}: 读取目标目录失败 ({list_err})，安全拦截归档"
-                                log.error(err_msg)
-                                errors.append(err_msg)
-                                season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="retry_preview"))
-                                continue
+                        plan_snap = item["snapshot"]
+                        if await _source_tree_snapshot(cd2, source_season_path, contents) != plan_snap["source_inventory"]:
+                            raise ValueError("预检后源季目录文件已变化，请重新预检")
+                        exec_alias_info = await _inspect_archive_alias_dir_alignment(
+                            db, cd2, rec, target_parent, is_force=is_force
+                        ) if not is_flat_show else {"status": "none"}
+                        if exec_alias_info["status"].startswith("blocked_"):
+                            raise ValueError(exec_alias_info["block_reason"])
+                        physical_parent = exec_alias_info.get("alias_path", target_parent)
+                        expected_alias = (item.get("archive_alias_rename") or {}).get("old_path")
+                        if expected_alias != exec_alias_info.get("alias_path"):
+                            raise ValueError("预检后归档目录名称或位置已变化，请重新预检")
+                        physical_listing = await _read_optional_archive_dir(cd2, physical_parent)
+                        target_parent_files_cache = [
+                            {**f, "path": posixpath.join(target_parent, f["name"])}
+                            for f in physical_listing
+                        ]
 
+                        if plan_snap["alias_inventory"] is not None and _directory_inventory_snapshot(target_parent_files_cache) != plan_snap["alias_inventory"]:
+                            raise ValueError("待对齐的归档剧根内容已变化，请重新预检")
                         # 1. 只读识别先导特辑、越界彩蛋花絮与常规内容（严禁在冲突检查前写入！）
                         spec_info = _identify_specials_in_season(
                             contents, target_parent, target_parent_files_cache or []
@@ -2459,22 +2573,16 @@ async def execute_archive(
                             season_results.append(_make_receipt(rec, "blocked", err_msg, mode="preserve_versions", next_step="recheck"))
                             continue
 
-                        # 4. 若绑定了预检计划，校验实物快照是否发生外部漂移 (A04, A11)
-                        if saved_plan and rec.id in saved_plan.get("items_by_id", {}):
-                            plan_snap = saved_plan["items_by_id"][rec.id].get("snapshot") or {}
-                            curr_src_names = sorted(
-                                f.get("name", "") for f in contents if not f.get("isDirectory") and f.get("name")
-                            )
-                            if plan_snap.get("source_file_names") and curr_src_names != plan_snap.get("source_file_names"):
-                                err_msg = f"{rec.show_name} S{rec.season_number:02d}: 预检后源季目录文件已变化，请重新预检"
-                                errors.append(err_msg)
-                                season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="retry_preview"))
-                                continue
-                            if plan_snap.get("target_season_exists") is False and existing_season is not None:
-                                err_msg = f"{rec.show_name} S{rec.season_number:02d}: 预检后目标库新出现同季目录，请重新预检"
-                                errors.append(err_msg)
-                                season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="retry_preview"))
-                                continue
+                        prior = target_receipts.get(item["target_path"]) if item["target_path"] in shared_targets else None
+                        if not prior and (
+                            bool(existing_season) != plan_snap["target_season_exists"]
+                            or str((existing_season or {}).get("id") or "") != plan_snap["season_dir_id"]
+                            or (existing_season and existing_season["path"] != item["target_path"])
+                        ):
+                            raise ValueError("预检后目标季目录已变化，请重新预检")
+
+                        if prior and existing_season is None:
+                            raise ValueError("同计划先前迁入的目标季已消失，请重新预检")
 
                         # 5. 若存在已有目标季，先读取目标季并完成跨库增量与冲突规划（在移动 E00 之前！A05, A07, v2.5.90）
                         dest_season_files: list[dict] = []
@@ -2483,23 +2591,17 @@ async def execute_archive(
                         if existing_season:
                             existing_season_path = existing_season.get("path") or f"{target_parent}/{existing_season.get('name')}"
                             try:
-                                dest_season_files = await cd2.list_files(existing_season_path, force_refresh=True)
+                                physical_season = posixpath.join(physical_parent, existing_season["name"])
+                                dest_season_files = await cd2.list_files(physical_season, force_refresh=True)
                             except Exception as dest_read_err:
                                 err_msg = f"{rec.show_name} S{rec.season_number:02d}: 读取目标同季目录失败 ({dest_read_err})"
                                 errors.append(err_msg)
                                 season_results.append(_make_receipt(rec, "blocked", err_msg, mode="incremental_merge", next_step="retry_preview"))
                                 continue
 
-                            if saved_plan and rec.id in saved_plan.get("items_by_id", {}):
-                                plan_snap = saved_plan["items_by_id"][rec.id].get("snapshot") or {}
-                                curr_tgt_names = sorted(
-                                    f.get("name", "") for f in dest_season_files if not f.get("isDirectory") and f.get("name")
-                                )
-                                if plan_snap.get("target_season_exists") is True and plan_snap.get("target_file_names") != curr_tgt_names:
-                                    err_msg = f"{rec.show_name} S{rec.season_number:02d}: 预检后目标季目录文件已变化，请重新预检"
-                                    errors.append(err_msg)
-                                    season_results.append(_make_receipt(rec, "blocked", err_msg, mode="incremental_merge", target_path=existing_season_path, next_step="retry_preview"))
-                                    continue
+                            expected_inventory = prior["target_snapshot"] if prior else plan_snap["target_inventory"]
+                            if existing_season_path != item["target_path"] or _directory_inventory_snapshot(dest_season_files) != expected_inventory:
+                                raise ValueError("预检后目标季目录文件已变化，请重新预检")
 
                             inc_merge_plan = _plan_cross_library_incremental_merge(
                                 regular_contents,
@@ -2509,6 +2611,9 @@ async def execute_archive(
                                 target_season_path=existing_season_path,
                                 is_force=is_force,
                             )
+                            approved_deletions = {x["path"] for x in item["redundant_files_to_clean"]}
+                            if any(x["path"] not in approved_deletions for x in inc_merge_plan["redundant_files_to_clean"]):
+                                raise ValueError("同季增量合并将增加未确认的清理对象，请更新预览")
                             duplicate_videos = inc_merge_plan["hard_dup_videos"]
                             same_ep_conflicts = inc_merge_plan["ep_conflicts"]
                             if duplicate_videos:
@@ -2532,6 +2637,8 @@ async def execute_archive(
                                 season_results.append(_make_receipt(rec, "blocked", err_msg, mode="incremental_merge", target_path=existing_season_path, next_step="goto_anomaly"))
                                 continue
 
+                        if _directory_inventory_snapshot(candidate_s0_dirs) != plan_snap["specials_dir"]:
+                            raise ValueError("预检后特别篇目录已变化，请重新预检")
                         # 6. 若含先导特辑，先完成特别篇目录歧义与同名冲突检查 (A05)
                         if special_files_to_move:
                             if len(candidate_s0_dirs) > 1:
@@ -2545,9 +2652,12 @@ async def execute_archive(
                                 continue
                             if len(candidate_s0_dirs) == 1:
                                 try:
-                                    s0_existing = await cd2.list_files(target_s0_path, force_refresh=True)
-                                except Exception:
-                                    s0_existing = []
+                                    physical_s0 = posixpath.join(physical_parent, posixpath.basename(target_s0_path))
+                                    s0_existing = await cd2.list_files(physical_s0, force_refresh=True)
+                                except Exception as exc:
+                                    raise ValueError("目标特别篇目录未完成核验，请重新预检") from exc
+                                if _directory_inventory_snapshot(s0_existing) != plan_snap["specials_inventory"]:
+                                    raise ValueError("预检后特别篇目录内容已变化，请重新预检")
                                 s0_vnames = {
                                     f.get("name", "").lower()
                                     for f in s0_existing
@@ -2567,17 +2677,27 @@ async def execute_archive(
                                     season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="goto_anomaly"))
                                     continue
 
-                        # 7. 所有前置门禁 100% 通过后，开始执行写入：
+                        legacy_hb_dirs = [d for d in contents if d.get("isDirectory") and d.get("name") == "合并保留"]
+                        legacy_inventories = {d["path"]: await read_auxiliary_tree(cd2, d["path"]) for d in legacy_hb_dirs}
+                        # 完成所有目录与冲突检查后才允许改变目标库。
+                        if exec_alias_info["status"] == "rename_align":
+                            from app.core.directory_merge import rename_dir_robust
+                            _, new_arc_sid = await rename_dir_robust(cd2, physical_parent, exec_alias_info["target_name"])
+                            await _sync_db_after_archive_alias_rename(
+                                db, rec.task_id, exec_alias_info["tmdb_id"], physical_parent, target_parent, new_arc_sid
+                            )
+                            dest_season_files = [{**f, "path": posixpath.join(existing_season_path, f["name"])}
+                                                 for f in dest_season_files]
+                        else:
+                            await cd2.mkdir(target_parent)
+
                         # 7.0 若源季内含旧版遗留的纯刮削「合并保留」目录，先原地安全核验清理，防止随整季迁入污染归档库
-                        legacy_hb_dirs = [
-                            d for d in contents if d.get("isDirectory") and d.get("name") == "合并保留"
-                        ]
                         if legacy_hb_dirs:
                             hb_block_err = ""
                             for hb_d in legacy_hb_dirs:
                                 hb_p = hb_d.get("path") or f"{source_season_path}/合并保留"
                                 try:
-                                    hb_inv = await read_auxiliary_tree(cd2, hb_p)
+                                    hb_inv = legacy_inventories[hb_p]
                                     await clean_legacy_auxiliary_folder(cd2, hb_p, hb_inv)
                                 except Exception as hb_exc:
                                     hb_block_err = f"{rec.show_name} S{rec.season_number:02d}: 源季内遗留「合并保留」目录核验未通过 ({hb_exc})，安全暂停归档"
@@ -2907,10 +3027,12 @@ async def execute_archive(
                                     cleanup_result={"season_dir_cleaned": season_cleanup_ok},
                                     next_step="check_retained" if outcome_code == "archived_pending_cleanup" else "done",
                                 )
+                                if existing_season_path in shared_targets:
+                                    final_files = await cd2.list_files(existing_season_path, force_refresh=True)
+                                    receipt["target_snapshot"] = _directory_inventory_snapshot(final_files)
+                                    target_receipts[existing_season_path] = receipt
                                 season_results.append(receipt)
                                 show_archived_receipts.append(receipt)
-                                if plan_id:
-                                    _COMPLETED_PLAN_SEASONS[(plan_id, rec.id)] = receipt
                                 continue
 
                             except Exception as merge_err:
@@ -3041,37 +3163,36 @@ async def execute_archive(
                                 )
                                 continue
 
-                            if target_season_files or hasattr(cd2, "entries"):
-                                tgt_names_lower = {
-                                    f.get("name", "").lower() for f in target_season_files if not f.get("isDirectory")
-                                }
-                                missing_in_tgt = [
-                                    fn for fn in planned_regular_names if fn.lower() not in tgt_names_lower
-                                ]
-                                if missing_in_tgt:
-                                    err_msg = (
-                                        f"{rec.show_name} S{rec.season_number:02d}: 目标季缺少计划文件 ({', '.join(missing_in_tgt[:3])})，待核对两端"
+                            tgt_names_lower = {
+                                f.get("name", "").lower() for f in target_season_files if not f.get("isDirectory")
+                            }
+                            missing_in_tgt = [
+                                fn for fn in planned_regular_names if fn.lower() not in tgt_names_lower
+                            ]
+                            if missing_in_tgt:
+                                err_msg = (
+                                    f"{rec.show_name} S{rec.season_number:02d}: 目标季缺少计划文件 ({', '.join(missing_in_tgt[:3])})，待核对两端"
+                                )
+                                errors.append(err_msg)
+                                rec.status = "review_needed"
+                                rec.status_detail = err_msg
+                                op_log.status = "partial_archived"
+                                affected_tasks.add(rec.task_id)
+                                season_results.append(
+                                    _make_receipt(
+                                        rec,
+                                        "partial_archived",
+                                        err_msg,
+                                        mode=mode_str,
+                                        target_path=actual_target_season,
+                                        moved_files=[fn for fn in planned_regular_names if fn.lower() in tgt_names_lower],
+                                        moved_specials=moved_specials,
+                                        specials_target_path=target_s0_path if moved_specials else "",
+                                        unverified_items=missing_in_tgt,
+                                        next_step="recheck_remaining",
                                     )
-                                    errors.append(err_msg)
-                                    rec.status = "review_needed"
-                                    rec.status_detail = err_msg
-                                    op_log.status = "partial_archived"
-                                    affected_tasks.add(rec.task_id)
-                                    season_results.append(
-                                        _make_receipt(
-                                            rec,
-                                            "partial_archived",
-                                            err_msg,
-                                            mode=mode_str,
-                                            target_path=actual_target_season,
-                                            moved_files=[fn for fn in planned_regular_names if fn.lower() in tgt_names_lower],
-                                            moved_specials=moved_specials,
-                                            specials_target_path=target_s0_path if moved_specials else "",
-                                            unverified_items=missing_in_tgt,
-                                            next_step="recheck_remaining",
-                                        )
-                                    )
-                                    continue
+                                )
+                                continue
 
                         moved_emby_extras_8b: list[dict[str, str]] = []
                         if exec_emby_extras.get("extra_plans"):
@@ -3087,7 +3208,14 @@ async def execute_archive(
                                 )
                                 moved_emby_extras_8b = ext_res_8b.get("moved_extras") or []
                             except Exception as ext_8b_err:
-                                log.warning("%s S%02d 归档后整理 Emby 花絮子目录异常: %s", rec.show_name, rec.season_number, ext_8b_err)
+                                msg = f"视频已迁入，花絮或伴生文件仍待核验：{ext_8b_err}"
+                                errors.append(msg)
+                                rec.status, rec.status_detail = "review_needed", msg
+                                op_log.status = "archive_unverified"
+                                affected_tasks.add(rec.task_id)
+                                season_results.append(_make_receipt(rec, "archive_unverified", msg, mode=mode_str,
+                                    target_path=actual_target_season, next_step="verify_both_sides"))
+                                continue
 
                         success_count += 1
                         rec.status = "archived"
@@ -3122,14 +3250,6 @@ async def execute_archive(
                             "outcome": "archived",
                         }, ensure_ascii=False)
 
-                        # 更新目标父目录快照（支持同剧多源互补目录第二目录自动走增量合并！）
-                        if target_parent_files_cache is not None:
-                            target_parent_files_cache.append({
-                                "name": season_dir_name,
-                                "path": actual_target_season,
-                                "isDirectory": True,
-                            })
-
                         receipt = _make_receipt(
                             rec,
                             "archived",
@@ -3141,10 +3261,12 @@ async def execute_archive(
                             specials_target_path=target_s0_path if moved_specials else "",
                             next_step="done",
                         )
+                        if actual_target_season in shared_targets:
+                            final_files = await cd2.list_files(actual_target_season, force_refresh=True)
+                            receipt["target_snapshot"] = _directory_inventory_snapshot(final_files)
+                            target_receipts[actual_target_season] = receipt
                         season_results.append(receipt)
                         show_archived_receipts.append(receipt)
-                        if plan_id:
-                            _COMPLETED_PLAN_SEASONS[(plan_id, rec.id)] = receipt
 
                     except Exception as e:
                         err_msg = f"{rec.show_name} S{rec.season_number:02d}: {str(e)[:200]}"
@@ -3154,8 +3276,11 @@ async def execute_archive(
 
                 # 同一部剧处理完毕后：合并执行一次源剧集根空壳清理并记录收尾结果 (A01, A12)
                 if has_successful_regular_archive and not is_flat_show and norm_src_show:
+                    approved = [saved_plan["items_by_id"][r["season_record_id"]] for r in show_archived_receipts]
                     cleanup_info = await _inspect_and_cleanup_source_show_dir(
-                        cd2, norm_src_show, norm_target_parent
+                        cd2, norm_src_show, norm_target_parent,
+                        allow_root_cleanup=any(item["will_cleanup_show_root"] for item in approved),
+                        expected_root_files=approved[-1]["snapshot"]["root_files"],
                     )
                     if not cleanup_info.get("cleaned"):
                         log.info("源剧集根目录安全保留: %s (%s)", norm_src_show, cleanup_info.get("reason"))
@@ -3194,8 +3319,16 @@ async def execute_archive(
                                     f"本季已归档至 {rec_obj.archive_target_path}，剧集外层待处理：{cleanup_info.get('reason', '')}"
                                 )
 
+                for receipt in season_results[receipt_start:]:
+                    save_receipt(receipt)
+                    recorded_receipts.add(receipt["season_record_id"])
+                await db.commit()
             finally:
                 _release_show_locks(locks)
+
+        for receipt in season_results:
+            if receipt["season_record_id"] not in recorded_receipts:
+                save_receipt(receipt)
 
         # 刷新关联任务的 summary
         for tid in affected_tasks:
@@ -3214,24 +3347,6 @@ async def execute_archive(
         "archive_unverified": sum(1 for r in season_results if r["outcome"] == "archive_unverified"),
         "blocked": sum(1 for r in season_results if r["outcome"] == "blocked"),
     }
-
-    for r in season_results:
-        tid = r.get("task_id")
-        if tid:
-            prev_batch = _LAST_ARCHIVE_BATCH_BY_TASK.get(tid)
-            if prev_batch and prev_batch.get("batch_id") == batch_id:
-                existing_map = {x["season_record_id"]: x for x in prev_batch.get("results", [])}
-                existing_map[r["season_record_id"]] = r
-                prev_batch["results"] = list(existing_map.values())
-                prev_batch["updated_at"] = datetime.utcnow().isoformat()
-            else:
-                _LAST_ARCHIVE_BATCH_BY_TASK[tid] = {
-                    "batch_id": batch_id,
-                    "plan_id": plan_id,
-                    "task_id": tid,
-                    "updated_at": datetime.utcnow().isoformat(),
-                    "results": [x for x in season_results if x.get("task_id") == tid],
-                }
 
     msg = f"归档完成：{success_count}/{len(records)} 季成功移动"
     if errors:
@@ -3254,51 +3369,43 @@ async def get_last_archive_batch(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """获取指定任务最近一次归档批次的结构化结果（支持刷新或断线后恢复查看 A09, A10）。"""
-    cached = _LAST_ARCHIVE_BATCH_BY_TASK.get(task_id)
-    if cached:
-        return {"ok": True, "has_batch": True, **cached}
-
-    stmt = (
-        select(OperationLog)
-        .where(
-            OperationLog.task_id == task_id,
-            OperationLog.action.in_(("archive", "archive_incremental_merge")),
-        )
-        .order_by(OperationLog.id.desc())
-        .limit(50)
-    )
-    logs = list((await db.execute(stmt)).scalars().all())
-    if not logs:
+    actions = ("archive_receipt", "archive", "archive_incremental_merge")
+    stmt = select(OperationLog).where(OperationLog.task_id == task_id, OperationLog.action.in_(actions))
+    latest = (await db.scalars(stmt.order_by(OperationLog.created_at.desc(), literal_column("rowid DESC")).limit(1))).first()
+    if latest is None:
         return {"ok": True, "has_batch": False, "task_id": task_id, "results": []}
-
-    latest_detail = {}
     try:
-        latest_detail = json.loads(logs[0].detail_json or "{}")
-    except Exception:
-        latest_detail = {}
-    target_batch_id = latest_detail.get("batch_id", "")
+        target_batch_id = json.loads(latest.detail_json or "{}").get("batch_id") or ""
+    except (ValueError, AttributeError):
+        target_batch_id = ""
+    if target_batch_id:
+        valid_detail = case((func.json_valid(OperationLog.detail_json) == 1, OperationLog.detail_json), else_="{}")
+        stmt = stmt.where(func.json_extract(valid_detail, "$.batch_id") == target_batch_id)
+        logs = (await db.scalars(stmt.order_by(OperationLog.created_at, literal_column("rowid")))).all()
+    else:
+        logs = [latest]
 
-    results = []
+    by_record = {}
     for lg in logs:
         try:
-            d = json.loads(lg.detail_json or "{}")
-        except Exception:
+            detail = json.loads(lg.detail_json or "{}")
+        except ValueError:
             continue
-        if target_batch_id and d.get("batch_id") != target_batch_id:
+        if not isinstance(detail, dict):
             continue
-        results.append({
-            "season_record_id": lg.season_record_id,
-            "task_id": lg.task_id,
-            "show_name": d.get("show", ""),
-            "season_number": d.get("season", 1),
-            "outcome": d.get("outcome") or ("archived" if lg.status == "completed" else lg.status),
-            "mode": d.get("mode", "full_season_move"),
-            "source_path": d.get("source", ""),
-            "target_path": d.get("target", ""),
-            "moved_files": d.get("merged_files") or d.get("moved_files") or [],
-            "planned_files": d.get("planned_files") or [],
-            "retained_items": d.get("retained_items") or [],
-        })
+        key = lg.season_record_id or lg.id
+        if lg.action == "archive_receipt":
+            by_record[key] = detail
+            continue
+        by_record[key] = {
+            "season_record_id": lg.season_record_id, "task_id": lg.task_id,
+            "show_name": detail.get("show", ""), "season_number": detail.get("season", 1),
+            "outcome": detail.get("outcome") or ("archived" if lg.status == "completed" else lg.status),
+            "mode": detail.get("mode", "full_season_move"), "source_path": detail.get("source", ""),
+            "target_path": detail.get("target", ""), "moved_files": detail.get("merged_files") or detail.get("moved_files") or [],
+            "planned_files": detail.get("planned_files") or [], "retained_items": detail.get("retained_items") or [],
+        }
+    results = list(by_record.values())
 
     return {
         "ok": True,
@@ -3493,7 +3600,55 @@ async def clean_duplicates(
     4. 清理完毕自动重新识别集号，若无重复且集全，自动流转至 archive_ready（齐全可归档）；
     5. 级联刷新任务统计 summary_json。
     """
-    return await _clean_duplicates_impl(body, db)
+    confirmed = await media_plans.load_plan(db, body.plan_id, "clean_preview")
+    if not confirmed or body.season_record_ids != [confirmed["season_record_id"]] or body.force_clean != confirmed["force_clean"]:
+        return StatusResponse(ok=False, message="清理计划已变化或过期，请更新预览")
+    lock = _RECOMMENDED_TASK_LOCKS.setdefault(confirmed["task_id"], asyncio.Lock())
+    if lock.locked():
+        return StatusResponse(ok=False, message="该任务正在处理，请稍后更新预览")
+    async with lock:
+        path_locks = await _acquire_show_locks([confirmed["show_path"]])
+        try:
+            return await _clean_duplicates_impl(body, db, confirmed=confirmed)
+        finally:
+            _release_show_locks(path_locks)
+
+
+async def _active_cleanup_paths() -> set[str] | None:
+    settings = get_settings()
+    if not settings.mp_url or not settings.mp_token:
+        return None
+    client = MoviePilotClient()
+    try:
+        rows = await client.get_active_downloads()
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            return None
+        paths = set()
+        for row in rows:
+            identifiers = {str(row[key]).strip() for key in ("path", "save_path", "content_path", "target_path", "title", "name") if row.get(key)}
+            if not identifiers:
+                return None
+            paths.update(identifiers)
+        return paths
+    except Exception as exc:
+        log.warning("清理前未能核对 MoviePilot 活跃下载：%s", type(exc).__name__)
+        return None
+    finally:
+        await client.close()
+
+
+def _clean_selection(plan: dict) -> dict:
+    # CD2 同名序号可能变动，用稳定 ID 和文件属性核对已确认的两组对象。
+    fps = plan.get("file_fingerprints") or {}
+    result = {}
+    for group in ("to_keep", "to_delete"):
+        identities = []
+        for entry in plan.get(group) or []:
+            path = entry.get("path") or entry.get("name") or ""
+            info = fps.get(path) or {}
+            identities.append([str(info.get("id") or path), int(info.get("size") or 0), str(info.get("modified") or "")])
+        result[group] = sorted(identities)
+    return result
 
 
 def _duplicate_cleanup_block_reason(rec) -> str:
@@ -3515,6 +3670,8 @@ async def _clean_duplicates_impl(
     *,
     cd2_client: CloudDrive2Client | None = None,
     active_dl_paths_override: set[str] | None = None,
+    activity_checked: bool = False,
+    confirmed: dict | None = None,
     skip_summary_refresh: bool = False,
 ) -> StatusResponse:
     if not body.season_record_ids:
@@ -3536,37 +3693,23 @@ async def _clean_duplicates_impl(
     affected_tasks: set[str] = set()
 
     try:
-        # 可选查询 MoviePilot 活跃下载路径以防止清理连载季正在写入/做种的文件 (G02)
-        active_dl_paths: set[str] = set(active_dl_paths_override or ())
-        if active_dl_paths_override is None:
-            try:
-                settings = get_settings()
-                if settings.mp_url and settings.mp_token:
-                    mp_probe = MoviePilotClient()
-                    try:
-                        dls = await mp_probe.get_active_downloads()
-                        for dl in (dls if isinstance(dls, list) else []):
-                            for k in ("path", "save_path", "content_path", "target_path", "title", "name"):
-                                val = str(dl.get(k) or "").strip()
-                                if val:
-                                    active_dl_paths.add(val)
-                    finally:
-                        await mp_probe.close()
-            except Exception:
-                pass
-
+        active_dl_paths = active_dl_paths_override
+        activity_checked = activity_checked or active_dl_paths is not None
         for rec in records:
             season_path = rec.season_path
-
-            from app.core.season_classifier import get_record_work_main_category, is_airing_protected
-            work_cat = await get_record_work_main_category(db, rec)
-            was_airing = bool(
-                work_cat == "airing"
-                or rec.status == "airing"
-                or is_airing_protected(rec)
-                or (rec.season_finished is False and "连载中" in str(rec.status_detail or ""))
-            )
-
+            work_context = await get_record_work_context(db, rec)
+            work_cat = work_context.get("main_category", "")
+            was_airing = bool(work_context.get("airing_protected") or work_cat == "airing" or rec.status == "airing")
+            if confirmed and (season_path != confirmed["season_path"] or confirmed.get("task_id", rec.task_id) != rec.task_id):
+                errors.append("本季目录或任务已变化，请更新预览")
+                continue
+            if was_airing:
+                if not activity_checked:
+                    active_dl_paths = await _active_cleanup_paths()
+                    activity_checked = True
+                if work_cat != "review" or active_dl_paths is None:
+                    errors.append(f"{rec.show_name}：连载季没有已核实可清理的稳定副本，或未能核对活跃下载，本季已保留")
+                    continue
             block_reason = _duplicate_cleanup_block_reason(rec)
             if block_reason:
                 errors.append(f"{rec.show_name}：{block_reason}")
@@ -3600,9 +3743,13 @@ async def _clean_duplicates_impl(
             )
 
             # G24: 执行前局部复核文件变化，若预览后新增或变化了视频文件导致范围扩大则阻断并要求重新预览
-            if body.expected_fingerprints:
+            if confirmed and _clean_selection(plan) != _clean_selection(confirmed):
+                errors.append(f"{rec.show_name}：须保留或删除的文件已变化，请更新预览")
+                continue
+            expected_fps = confirmed.get("file_fingerprints") if confirmed else body.expected_fingerprints
+            if expected_fps:
                 planned_del_set = {d.get("path", "") for d in (plan.get("to_delete") or []) if d.get("path")}
-                fp_diff = compare_plan_fingerprints(body.expected_fingerprints, all_files, planned_del_set)
+                fp_diff = compare_plan_fingerprints(expected_fps, all_files, planned_del_set)
                 if fp_diff.get("needs_repreview"):
                     errors.append(
                         f"{rec.show_name} S{rec.season_number:02d}: 预览后检测到目录文件发生变化（新增/变动视频 {len(fp_diff['added_videos']) + len(fp_diff['modified_videos'])} 个），已拦截执行，请先更新预览后再确认"
@@ -3976,19 +4123,28 @@ async def clean_duplicates_preview(
 
     cd2 = CloudDrive2Client()
     previews: list[CleanPreviewItem] = []
+    pending_plans = []
 
+    contexts = await _batch_work_contexts(db, records)
     deleted_history = await _verified_deleted_names(db, [r.id for r in records])
+    activity_checked = False
+    active_dl_paths = None
     try:
         for rec in records:
             season_path = rec.season_path
-            from app.core.season_classifier import get_record_work_main_category, is_airing_protected
-            work_cat = await get_record_work_main_category(db, rec)
-            was_airing = bool(
-                work_cat == "airing"
-                or rec.status == "airing"
-                or is_airing_protected(rec)
-                or (rec.season_finished is False and "连载中" in str(rec.status_detail or ""))
-            )
+            work_context = contexts.get(rec.id, {})
+            was_airing = bool(work_context.get("airing_protected") or work_context.get("main_category") == "airing")
+            if was_airing and not activity_checked:
+                active_dl_paths = await _active_cleanup_paths()
+                activity_checked = True
+            blocked = _duplicate_cleanup_block_reason(rec)
+            if was_airing and (work_context.get("main_category") != "review" or active_dl_paths is None):
+                blocked = "连载季没有已核实可清理的稳定副本，或未能核对活跃下载"
+            if blocked:
+                previews.append(CleanPreviewItem(season_record_id=rec.id, show_name=rec.show_name,
+                    season_number=rec.season_number, can_clean=False, reason=blocked,
+                    version_note="", to_keep=[], to_delete=[], is_airing=was_airing))
+                continue
             try:
                 all_files = await cd2.list_files(season_path, force_refresh=True)
             except Exception as e:
@@ -4012,8 +4168,15 @@ async def clean_duplicates_preview(
                 season_number=rec.season_number,
                 total_episodes=total_eps,
                 force_clean=body.force_clean,
+                active_download_paths=active_dl_paths if was_airing else None,
             )
-
+            token = media_plans.new_plan_id()
+            pending_plans.append((token, rec.task_id, {
+                "task_id": rec.task_id, "season_record_id": rec.id, "season_path": season_path,
+                "show_path": rec.show_path, "force_clean": body.force_clean,
+                "file_fingerprints": plan.get("file_fingerprints") or {},
+                "to_keep": plan.get("to_keep") or [], "to_delete": plan.get("to_delete") or [],
+            }))
             previews.append(CleanPreviewItem(
                 season_record_id=rec.id,
                 show_name=rec.show_name,
@@ -4023,7 +4186,7 @@ async def clean_duplicates_preview(
                 version_note=str(plan.get("version_note", "")),
                 to_keep=list(plan.get("to_keep", [])),
                 to_delete=list(plan.get("to_delete", [])),
-                plan_id=str(plan.get("plan_id", "")),
+                plan_id=token,
                 rules_version=str(plan.get("rules_version", "v2.5.54")),
                 reclaimable_bytes=int(plan.get("reclaimable_bytes", 0)),
                 file_fingerprints=dict(plan.get("file_fingerprints") or {}),
@@ -4035,6 +4198,8 @@ async def clean_duplicates_preview(
     finally:
         await cd2.close()
 
+    await media_plans.save_plans(db, "clean_preview", pending_plans)
+    await db.commit()
     return CleanPreviewResponse(
         ok=True,
         message=f"已生成 {len(previews)} 季的复核清理预览",
@@ -5556,6 +5721,7 @@ async def build_recommended_batch_plan(
                     "show_name": w.get("show_name") or "",
                     "season_number": int(w.get("season_number") or 1),
                     "season_path": w.get("season_path") or "",
+                    "airing_protected": bool(w.get("airing_protected")),
                     "plan_id": c_plan.get("plan_id") or "",
                     "rules_version": c_plan.get("rules_version") or "v2.5.54",
                     "can_clean": bool(c_plan.get("can_clean")),
@@ -5932,23 +6098,8 @@ async def _run_recommended_batch_plan_locked(
     done_steps = 0
 
     cd2_exec = CloudDrive2Client()
-    # 批量开始前统一读取一次 MoviePilot 活跃下载清单，避免循环内重复请求 90+ 次
-    active_dl_paths: set[str] = set()
-    try:
-        settings = get_settings()
-        if settings.mp_url and settings.mp_token:
-            mp_probe = MoviePilotClient()
-            try:
-                dls = await mp_probe.get_active_downloads()
-                for dl in (dls if isinstance(dls, list) else []):
-                    for k in ("path", "save_path", "content_path", "target_path", "title", "name"):
-                        val = str(dl.get(k) or "").strip()
-                        if val:
-                            active_dl_paths.add(val)
-            finally:
-                await mp_probe.close()
-    except Exception:
-        pass
+    active_dl_paths = None
+    activity_checked = False
 
     try:
         # 1. 执行同 ID 目录规范化归并（幂等跳过已完成步骤）
@@ -6066,6 +6217,9 @@ async def _run_recommended_batch_plan_locked(
                     # 目录刚在步骤 1 接收合并文件，清空合并前旧指纹并按合并后实目录重算计划
                     raise ValueError("目录归并已完成；归并后清理范围需更新预览，未执行额外删除")
 
+                if not activity_checked and c_item.get("airing_protected", True):
+                    active_dl_paths = await _active_cleanup_paths()
+                    activity_checked = True
                 res = await _clean_duplicates_impl(
                     _ArchiveRequest(
                         season_record_ids=[target_rec_id],
@@ -6075,6 +6229,8 @@ async def _run_recommended_batch_plan_locked(
                     db,
                     cd2_client=cd2_exec,
                     active_dl_paths_override=active_dl_paths,
+                    activity_checked=activity_checked,
+                    confirmed=c_item,
                     skip_summary_refresh=True,
                 )
                 if res.ok:
@@ -6432,6 +6588,21 @@ async def normalize_season_emby_extras(
     if not rec:
         raise HTTPException(status_code=404, detail="未找到对应的剧季记录")
 
+    locks = await _acquire_show_locks([rec.show_path])
+    try:
+        await db.refresh(rec)
+        return await _normalize_locked_season_extras(rec, db)
+    finally:
+        _release_show_locks(locks)
+
+
+async def _normalize_locked_season_extras(rec, db):
+    from app.core.season_classifier import TERMINAL_STATUSES
+    if rec.status in TERMINAL_STATUSES:
+        raise HTTPException(status_code=409, detail="本季已结束处理，请刷新清单")
+    context = await get_record_work_context(db, rec)
+    if rec.status == "airing" or context.get("airing_protected"):
+        raise HTTPException(status_code=409, detail="本季正在连载或待播，花絮与伴生文件均留在源目录")
     settings = get_settings()
     norm_source_root = posixpath.normpath(settings.source_root.rstrip("/")) if settings.source_root else ""
     norm_season = posixpath.normpath((rec.season_path or "").rstrip("/"))
@@ -6457,15 +6628,26 @@ async def normalize_season_emby_extras(
                 "message": "当前季目录未检测到需要按 Emby 规范智能命名的越界/无集号彩蛋花絮",
             }
 
-        mig_res = await _migrate_or_normalize_emby_extras(
-            cd2=cd2,
-            contents=spec_info["regular_contents"],
-            source_season_path=norm_season,
-            target_season_path=norm_season,
-            show_name=rec.show_name,
-            season_number=rec.season_number,
-            total_episodes=rec.total_episodes,
-        )
+        try:
+            mig_res = await _migrate_or_normalize_emby_extras(
+                cd2=cd2,
+                contents=spec_info["regular_contents"],
+                source_season_path=norm_season,
+                target_season_path=norm_season,
+                show_name=rec.show_name,
+                season_number=rec.season_number,
+                total_episodes=rec.total_episodes,
+            )
+        except Exception as exc:
+            message = f"花絮整理尚未通过核验，请核对本季和 extras 内的文件：{exc}"
+            db.add(OperationLog(task_id=rec.task_id, season_record_id=rec.id,
+                action="normalize_emby_extras", status="unverified",
+                detail_json=json.dumps({"season_path": norm_season, "message": message,
+                    "planned_files": [{"video": ep["old_name"], "target_name": ep["new_name"],
+                        "companions": [x["old_name"] for x in ep["companions"]]} for ep in plan_info["extra_plans"]]},
+                    ensure_ascii=False)))
+            await db.commit()
+            raise HTTPException(status_code=409, detail=message) from exc
         moved_list = mig_res.get("moved_extras") or []
         db.add(
             OperationLog(

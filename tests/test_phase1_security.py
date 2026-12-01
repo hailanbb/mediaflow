@@ -229,16 +229,19 @@ class TestPhase1Security(unittest.TestCase):
                 mock_cd2 = MagicMock()
                 mock_cd2_cls.return_value = mock_cd2
                 src_files = [
-                    {"name": "TestShow.S01E01.mkv", "path": "/src/E01.mkv", "isDirectory": False, "size": 100},
-                    {"name": "TestShow.UnknownSpecial.mkv", "path": "/src/UnknownSpecial.mkv", "isDirectory": False, "size": 100},
+                    {"name": "TestShow.S01E01.mkv", "path": fake_rec.season_path + "/TestShow.S01E01.mkv", "isDirectory": False, "size": 100},
+                    {"name": "TestShow.UnknownSpecial.mkv", "path": fake_rec.season_path + "/TestShow.UnknownSpecial.mkv", "isDirectory": False, "size": 100},
                 ]
                 target_files = [
-                    {"name": "TestShow.S01E01.mkv", "path": "/target/E01.mkv", "isDirectory": False, "size": 100},
+                    {"name": "TestShow.S01E01.mkv", "path": fake_rec.archive_target_path + "/TestShow.S01E01.mkv", "isDirectory": False, "size": 100},
                 ]
                 async def mock_list(p, force_refresh=False):
-                    if "Media_Archive" in p:
-                        return target_files
-                    return src_files
+                    listings = {
+                        fake_rec.show_path: [{"name": "Season 1", "path": fake_rec.season_path, "isDirectory": True}],
+                        fake_rec.season_path: src_files,
+                        fake_rec.archive_target_path: target_files,
+                    }
+                    return listings[p]
                 mock_cd2.list_files = AsyncMock(side_effect=mock_list)
                 mock_cd2.delete_file = AsyncMock()
                 mock_cd2.close = AsyncMock()

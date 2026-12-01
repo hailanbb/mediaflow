@@ -6,30 +6,24 @@
 from __future__ import annotations
 
 import os
-import posixpath
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("MF_DATA_DIR", tempfile.mkdtemp(prefix="gap-fill-v2532-"))
 
-from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.database import Base
 from app.models.season import SeasonRecord
 from app.models.task import Task
-from app.models.gap_fill import GapFillEpisode
 from app.services.download_service import select_best_candidates
-from app.api.archive import (
-    DeleteSourceSeasonPreviewRequest,
-    DeleteSourceSeasonRequest,
-    preview_delete_source_season,
-    delete_source_season,
-)
+from app.api import source_discard
+from test_v2586_discard_show_dir import FakeCD2, _file, _folder
 
 
 def _cand(
@@ -139,136 +133,53 @@ class TestGapFillV2532(unittest.IsolatedAsyncioTestCase):
         for _, _, is_pack in plan_fallback:
             self.assertFalse(is_pack, "无整季包时应平滑回退至散集组合")
 
-    @patch("app.api.archive.get_settings")
-    @patch("app.api.archive.CloudDrive2Client")
-    async def test_delete_source_season_cascades_to_show_dir_when_no_other_seasons(self, mock_cd2_cls, mock_get_settings):
-        """当剧集无其他有效剧季时，删除源端本季应直接删除 show_path 并在 task.source_path 强制刷新。"""
-        # Mock settings
-        settings = MagicMock()
-        settings.source_root = "/115/Library_incs/nas/电视剧"
-        settings.archive_root = "/115/Media/电视剧"
-        settings.mp_url = ""
-        mock_get_settings.return_value = settings
-
-        mock_cd2 = MagicMock()
-        mock_cd2.list_files = AsyncMock(return_value=[])
-        mock_cd2.delete_file = AsyncMock(return_value={"success": True})
-        mock_cd2.close = AsyncMock()
-        mock_cd2_cls.return_value = mock_cd2
-
+    async def _verify_delete_scope(self, has_second_season):
+        settings = SimpleNamespace(source_root="/115/Library_incs/nas/电视剧", archive_root="/115/Media/电视剧",
+                                   mp_url="", mp_token="")
+        task_path = settings.source_root + "/香港剧集"
+        show_path = task_path + "/大剧 (2025) [tmdbid=12345]"
+        season = show_path + "/Season 1"
+        second = show_path + "/Season 2"
+        tree = {task_path: [_folder(show_path)], show_path: [_folder(season)],
+                season: [_file(season + "/Show.S01E01.mkv")]}
+        if has_second_season:
+            tree[show_path].append(_folder(second))
+            tree[second] = [_file(second + "/Show.S02E01.mkv")]
+        disk = FakeCD2(tree)
         async with self.session_factory() as db:
-            task = Task(
-                id="task-test-01",
-                name="香港剧集",
-                source_path="/115/Library_incs/nas/电视剧/香港剧集",
-            )
+            task = Task(id="t", name="香港剧集", source_path=task_path, status="completed")
             db.add(task)
-            rec = SeasonRecord(
-                id="season-rec-01",
-                task_id=task.id,
-                show_name="抗战 (2025) [tmdbid=303491]",
-                show_path="/115/Library_incs/nas/电视剧/香港剧集/抗战 (2025) [tmdbid=303491]",
-                season_number=1,
-                season_path="/115/Library_incs/nas/电视剧/香港剧集/抗战 (2025) [tmdbid=303491]/Season 1",
-                status="download_needed",
-                local_episode_count=0,
-                missing_episodes_json="[1, 2, 3]",
-            )
-            db.add(rec)
+            for n in ([1, 2] if has_second_season else [1]):
+                db.add(SeasonRecord(id=f"s{n}", task_id="t", show_name="大剧", show_path=show_path,
+                                    tmdb_id="12345", season_path=show_path+f"/Season {n}", season_number=n,
+                                    status="download_needed", season_finished=True, total_episodes=2,
+                                    local_episode_count=1, recognized_episodes_json="[1]", missing_episodes_json="[2]"))
             await db.commit()
+            with (patch.object(source_discard, "CloudDrive2Client", return_value=disk),
+                  patch.object(source_discard, "get_settings", return_value=settings)):
+                preview = await source_discard.preview(source_discard.PreviewRequest(season_record_id="s1"), db)
+                self.assertTrue(preview["ok"])
+                data = preview["data"]
+                self.assertEqual(data["will_delete_show_dir"], not has_second_season)
+                self.assertEqual(data["target_delete_path"], season if has_second_season else show_path)
+                self.assertEqual(data["task_source_path"], task_path)
+                self.assertEqual(disk.deleted, [])
+                before = len(disk.refreshed)
+                result = await source_discard.execute(source_discard.ExecuteRequest(
+                    season_record_id="s1", preview_token=data["preview_token"], confirm_abandon=True), db)
+                self.assertTrue(result["ok"])
+                self.assertEqual(disk.deleted, [season] if has_second_season else [season, show_path])
+                self.assertIn(task_path, disk.refreshed[before:])
+                self.assertEqual((await db.get(SeasonRecord, "s1")).status, "source_absent")
+                if has_second_season:
+                    self.assertIn(second, disk.tree)
+                    self.assertEqual((await db.get(SeasonRecord, "s2")).status, "download_needed")
 
-            # 1. 测试预检 preview_delete_source_season
-            preview_res = await preview_delete_source_season(
-                DeleteSourceSeasonPreviewRequest(season_record_id=rec.id),
-                db=db,
-            )
-            self.assertTrue(preview_res.get("ok"))
-            self.assertTrue(preview_res.get("will_delete_show_dir"), "无其他季时应识别 will_delete_show_dir=True")
-            self.assertEqual(preview_res.get("target_delete_path"), rec.show_path)
-            self.assertEqual(preview_res.get("task_source_path"), "/115/Library_incs/nas/电视剧/香港剧集")
+    async def test_delete_source_season_cascades_to_show_dir_when_no_other_seasons(self):
+        await self._verify_delete_scope(False)
 
-            # 2. 测试正式删除 delete_source_season
-            del_res = await delete_source_season(
-                DeleteSourceSeasonRequest(season_record_id=rec.id, confirm_abandon=True),
-                db=db,
-            )
-            self.assertTrue(del_res.ok)
-            # 断言删除的是整剧根目录 show_path
-            mock_cd2.delete_file.assert_awaited_with(rec.show_path)
-            # 断言在初检目录执行了 force_refresh 刷新
-            mock_cd2.list_files.assert_awaited_with(task.source_path, force_refresh=True)
-
-            # 检查记录状态被置为 source_absent
-            await db.refresh(rec)
-            self.assertEqual(rec.status, "source_absent")
-
-    @patch("app.api.archive.get_settings")
-    @patch("app.api.archive.CloudDrive2Client")
-    async def test_delete_source_season_keeps_show_dir_when_other_active_seasons_exist(self, mock_cd2_cls, mock_get_settings):
-        """当剧集仍有其他有效剧季时，删除源端本季仅删除 season_path，保护整剧根目录。"""
-        settings = MagicMock()
-        settings.source_root = "/115/Library_incs/nas/电视剧"
-        settings.archive_root = "/115/Media/电视剧"
-        settings.mp_url = ""
-        mock_get_settings.return_value = settings
-
-        mock_cd2 = MagicMock()
-        mock_cd2.list_files = AsyncMock(return_value=[])
-        mock_cd2.delete_file = AsyncMock(return_value={"success": True})
-        mock_cd2.close = AsyncMock()
-        mock_cd2_cls.return_value = mock_cd2
-
-        async with self.session_factory() as db:
-            task = Task(
-                id="task-test-02",
-                name="香港剧集",
-                source_path="/115/Library_incs/nas/电视剧/香港剧集",
-            )
-            db.add(task)
-            rec1 = SeasonRecord(
-                id="season-rec-s01",
-                task_id=task.id,
-                show_name="大剧 (2025) [tmdbid=12345]",
-                show_path="/115/Library_incs/nas/电视剧/香港剧集/大剧 (2025) [tmdbid=12345]",
-                season_number=1,
-                season_path="/115/Library_incs/nas/电视剧/香港剧集/大剧 (2025) [tmdbid=12345]/Season 1",
-                status="download_needed",
-                local_episode_count=0,
-                missing_episodes_json="[1, 2]",
-            )
-            rec2 = SeasonRecord(
-                id="season-rec-s02",
-                task_id=task.id,
-                show_name="大剧 (2025) [tmdbid=12345]",
-                show_path="/115/Library_incs/nas/电视剧/香港剧集/大剧 (2025) [tmdbid=12345]",
-                season_number=2,
-                season_path="/115/Library_incs/nas/电视剧/香港剧集/大剧 (2025) [tmdbid=12345]/Season 2",
-                status="download_needed",
-                local_episode_count=0,
-                missing_episodes_json="[5]",
-            )
-            db.add_all([rec1, rec2])
-            await db.commit()
-
-            # 1. 预检删除 S01
-            preview_res = await preview_delete_source_season(
-                DeleteSourceSeasonPreviewRequest(season_record_id=rec1.id),
-                db=db,
-            )
-            self.assertTrue(preview_res.get("ok"))
-            self.assertFalse(preview_res.get("will_delete_show_dir"), "存在活跃S02时，不应删除show_path")
-            self.assertEqual(preview_res.get("target_delete_path"), rec1.season_path)
-
-            # 2. 执行删除 S01
-            del_res = await delete_source_season(
-                DeleteSourceSeasonRequest(season_record_id=rec1.id, confirm_abandon=True),
-                db=db,
-            )
-            self.assertTrue(del_res.ok)
-            # 断言仅删除了本季目录 season_path，绝不误伤 show_path
-            mock_cd2.delete_file.assert_awaited_with(rec1.season_path)
-            # 并在初检目录刷新
-            mock_cd2.list_files.assert_awaited_with(task.source_path, force_refresh=True)
+    async def test_delete_source_season_keeps_show_dir_when_other_active_seasons_exist(self):
+        await self._verify_delete_scope(True)
 
 
 if __name__ == "__main__":

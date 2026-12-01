@@ -72,11 +72,21 @@ class MockCD2:
 
     async def move_file(self, src: str, dst: str, skip_existing: bool = True):
         self.move_calls.append((src, dst))
-        return {"ok": True}
+        src_parent, name = src.rsplit("/", 1)
+        item = next(x for x in self.tree[src_parent] if x["path"] == src)
+        self.tree[src_parent].remove(item)
+        self.tree[dst].append(dict(item, path=dst + "/" + name))
+        return {"success": True}
 
     async def delete_file(self, path: str):
         self.delete_calls.append(path)
-        return True
+        for p in list(self.tree):
+            if p == path or p.startswith(path + "/"):
+                del self.tree[p]
+        parent = path.rsplit("/", 1)[0]
+        if parent in self.tree:
+            self.tree[parent] = [x for x in self.tree[parent] if x["path"] != path]
+        return {"success": True}
 
     async def close(self):
         return None
@@ -316,8 +326,12 @@ class ReleaseAliasAndMultiDirTests(unittest.IsolatedAsyncioTestCase):
         by_name = {s.show_name: s for s in res.seasons}
         self.assertEqual(by_name["Gravesend (2021) [tmdbid=97125]"].status, "identity_review")
         self.assertEqual(by_name["Gravesend (2021) [tmdbid=97125]"].conflict.get("kind"), "identity_conflict")
-        self.assertEqual(by_name["王国 (2014) [tmdbid=61427]"].status, "identity_review")
-        self.assertEqual(by_name["王国 (2014) [tmdbid=61427]"].conflict.get("kind"), "ambiguous_title")
+        # 英文文件名与候选的中韩文片名缺少可信别名桥接；季号疑点仍须进入异常，不能采信检索命中。
+        kingdom = by_name["王国 (2014) [tmdbid=61427]"]
+        self.assertEqual(kingdom.evidence["meta_status"], "not_listed")
+        self.assertEqual(int(kingdom.tmdb_id), 61427)
+        from app.core.season_classifier import classify_single_record
+        self.assertEqual(classify_single_record(kingdom)[0], "anomaly")
         # 显式文件内 [tmdbid=888888] 与目录 [326975] 冲突依然必须拦截
         self.assertEqual(by_name["Boss的甜蜜诱惑 (2026) [tmdbid=326975]"].status, "identity_review")
 
@@ -683,7 +697,8 @@ class ReleaseAliasAndMultiDirTests(unittest.IsolatedAsyncioTestCase):
                 r_red3 = await client.post("/api/archive/clean-source-redundant", json={"season_record_ids": [rec_700004_id]}, headers=headers)
                 self.assertEqual(r_red3.status_code, 200)
                 self.assertTrue(r_red3.json()["ok"], r_red3.json())
-                self.assertEqual(len(cd2.delete_calls), 1)
+                expected_root = f"{src_cat}/旧名目录A (2025) [tmdbid=700004]"
+                self.assertEqual(cd2.delete_calls, [expected_root + "/Season 1", expected_root])
 
     async def test_zero_video_shell_checks_emby_and_promotes_to_download_needed(self):
         """0 视频仅剩 NFO 且归档无片时：Emby 无集直接进 download_needed；Emby 已有或查询失败则留 archive_check。"""
@@ -933,7 +948,7 @@ class ReleaseAliasAndMultiDirTests(unittest.IsolatedAsyncioTestCase):
 
         transport = httpx.ASGITransport(app=app)
         headers = {"Authorization": "Bearer fixture"}
-        with patch("app.clients.clouddrive2.CloudDrive2Client", return_value=cd2):
+        with patch("app.clients.clouddrive2.CloudDrive2Client", return_value=cd2), patch("app.api.archive.CloudDrive2Client", return_value=cd2):
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
                 # 1) 未确认目标 -> 400
                 r1 = await client.post(f"/api/tasks/t-clean-season/directory-groups/{grp_id}/clean-source-season", json={"season_record_id": rec_id}, headers=headers)
@@ -956,14 +971,15 @@ class ReleaseAliasAndMultiDirTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(cd2.move_calls), 1)
                 self.assertEqual(cd2.move_calls[0][1], s1_dst)
                 # 源端单季目录被安全删除
-                self.assertEqual(len(cd2.delete_calls), 1)
-                self.assertEqual(cd2.delete_calls[0], s1_src1)
+                self.assertEqual(cd2.delete_calls, [s1_src1, show_src1])
+                self.assertIn(s1_dst, cd2.tree)
+                self.assertIn(s1_src2, cd2.tree)
 
                 # 验证记录状态变为 cleaned_redundant
                 async with async_session() as db:
                     rec_after = await db.get(SeasonRecord, rec_id)
                     self.assertEqual(rec_after.status, "cleaned_redundant")
-                    self.assertIn("已通过多目录归档覆盖核验清理源端残留", rec_after.status_detail)
+                    self.assertTrue(json.loads(rec_after.evidence_json)["source_season_cleanup"]["verified"])
 
     async def test_stop_returns_while_inspection_holds_database_writer(self):
         import asyncio

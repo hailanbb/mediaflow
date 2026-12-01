@@ -52,7 +52,7 @@ class VarietySegmentsAutoVerifyTests(unittest.TestCase):
         self.assertEqual(missing, [])
         self.assertEqual(recognized, list(range(1, 11)))
         # 包含系统跟踪说明，不含打开样片骚扰
-        self.assertIn("系统跟踪中无需操作", detail)
+        self.assertIn("集数口径待核对", detail)
         self.assertNotIn("请打开同一版本的样片", detail)
         self.assertNotIn("17", detail)
 
@@ -88,7 +88,7 @@ class VarietySegmentsAutoVerifyTests(unittest.TestCase):
         # 衍生版不能替代正片 E01，正片 E01 尚未确认，保持系统跟踪
         self.assertEqual(status, "period_review")
         self.assertIn("衍生版本", detail)
-        self.assertIn("系统跟踪中无需操作", detail)
+        self.assertIn("集数口径待核对", detail)
         self.assertNotIn("请打开同一版本的样片", detail)
 
     def test_dual_interpretation_missing_offer(self):
@@ -178,7 +178,7 @@ class VarietySegmentsAutoVerifyTests(unittest.TestCase):
             1, mapping, ordinals, 2, True, False
         )
         self.assertNotIn("请打开同一版本的样片", d3)
-        self.assertIn("系统跟踪中无需操作", d3)
+        self.assertIn("集数口径待核对", d3)
 
 
 if __name__ == "__main__":

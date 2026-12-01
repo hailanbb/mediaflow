@@ -7,7 +7,7 @@ import os
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 os.environ.setdefault("MF_DATA_DIR", tempfile.mkdtemp(prefix="mf-v2585-"))
 
@@ -266,8 +266,7 @@ class TestV2585DiscardShowDir(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("剧集目录在预览后发生变化", ctx.exception.detail)
                 self.assertEqual(cd2.deleted, [])
 
-    async def test_04_batch_discard_all_seasons_cleans_show_dir_on_last_season(self) -> None:
-        """同剧 S01、S02 在无资源页被同时批量放弃删源时，删完最后一季后自动连带清理剧集目录并刷新 CD2。"""
+    async def _prepare_batch(self, db):
         cat_dir = "/115/Library_incs/nas/动漫/欧美动漫"
         show_dir = f"{cat_dir}/双季放弃番 [tmdbid=5000]"
         s1_dir = f"{show_dir}/Season 1"
@@ -279,39 +278,44 @@ class TestV2585DiscardShowDir(unittest.IsolatedAsyncioTestCase):
             s2_dir: [_file(f"{s2_dir}/S02E01.mkv", 1000)],
         })
 
-        async with self.Session() as db:
-            db.add(Task(id="t_b", name="欧美动漫", source_path=cat_dir, media_type="anime", status="completed"))
-            for sn, sdir in ((1, s1_dir), (2, s2_dir)):
-                show_name = "双季放弃番 [tmdbid=5000]"
-                rec = SeasonRecord(
-                    id=f"rec_b{sn}",
+        db.add(Task(id="t_b", name="欧美动漫", source_path=cat_dir, media_type="anime", status="completed"))
+        for sn, sdir in ((1, s1_dir), (2, s2_dir)):
+            show_name = "双季放弃番 [tmdbid=5000]"
+            rec = SeasonRecord(
+                id=f"rec_b{sn}",
+                task_id="t_b",
+                show_name=show_name,
+                show_path=show_dir,
+                tmdb_id="5000",
+                season_number=sn,
+                season_path=sdir,
+                total_episodes=2,
+                local_episode_count=1,
+                recognized_episodes_json="[1]",
+                missing_episodes_json="[2]",
+                status="download_needed",
+            )
+            db.add(rec)
+            db.add(
+                GapFillSeasonRun(
                     task_id="t_b",
-                    show_name=show_name,
-                    show_path=show_dir,
-                    tmdb_id="5000",
-                    season_number=sn,
+                    season_record_id=f"rec_b{sn}",
                     season_path=sdir,
-                    total_episodes=2,
-                    local_episode_count=1,
-                    recognized_episodes_json="[1]",
-                    missing_episodes_json="[2]",
-                    status="download_needed",
+                    show_name=show_name,
+                    season_number=sn,
+                    identity_key=build_identity_key(show_name, "5000", sn),
+                    outcome_status="zero_hits",
+                    target_episodes_json="[2]",
                 )
-                db.add(rec)
-                db.add(
-                    GapFillSeasonRun(
-                        task_id="t_b",
-                        season_record_id=f"rec_b{sn}",
-                        season_path=sdir,
-                        show_name=show_name,
-                        season_number=sn,
-                        identity_key=build_identity_key(show_name, "5000", sn),
-                        outcome_status="zero_hits",
-                        target_episodes_json="[2]",
-                    )
-                )
-            await db.commit()
+            )
+        await db.commit()
 
+        return cat_dir, show_dir, s1_dir, s2_dir, cd2
+
+    async def test_04_batch_discard_all_seasons_cleans_show_dir_on_last_season(self) -> None:
+        """同剧 S01、S02 在无资源页被同时批量放弃删源时，删完最后一季后自动连带清理剧集目录并刷新 CD2。"""
+        async with self.Session() as db:
+            cat_dir, show_dir, s1_dir, s2_dir, cd2 = await self._prepare_batch(db)
             with (
                 patch.object(source_discard, "CloudDrive2Client", return_value=cd2),
                 patch.object(source_discard, "get_settings", return_value=self.settings),
@@ -321,6 +325,22 @@ class TestV2585DiscardShowDir(unittest.IsolatedAsyncioTestCase):
                     db,
                 )
                 self.assertEqual(len(b_prev["items"]), 2)
+                self.assertEqual(cd2.refreshed.count(show_dir), 1)
+                self.assertEqual(cd2.refreshed.count(cat_dir), 1)
+                self.assertEqual(cd2.refreshed.count(s1_dir), 1)
+                self.assertEqual(cd2.refreshed.count(s2_dir), 1)
+                self.assertEqual(len(b_prev["show_roots"]), 1)
+                scope = b_prev["show_roots"][0]
+                self.assertEqual(scope["show_path"], show_dir)
+                self.assertEqual(scope["season_paths"], [s1_dir, s2_dir])
+                self.assertEqual([f["path"] for f in scope["files"]], [show_dir + "/tvshow.nfo"])
+                self.assertEqual(scope["total_size_bytes"], 300)
+                self.assertTrue(all(not x["will_delete_show_dir"] for x in b_prev["items"]))
+                self.assertTrue(all(len(x["files"]) == 1 for x in b_prev["items"]))
+                with self.assertRaises(HTTPException):
+                    await source_discard.execute(source_discard.ExecuteRequest(
+                        season_record_id="rec_b2", preview_token=b_prev["items"][1]["preview_token"],
+                        confirm_abandon=True), db)
                 b_res = await source_discard.execute_batch(
                     source_discard.BatchExecuteRequest(preview_token=b_prev["preview_token"], confirm_abandon=True),
                     db,
@@ -330,6 +350,102 @@ class TestV2585DiscardShowDir(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cd2.deleted, [s1_dir, s2_dir, show_dir])
                 self.assertNotIn(show_dir, cd2.tree)
                 self.assertIn(cat_dir, cd2.refreshed)
+                self.assertTrue(b_res["show_root_results"][0]["deleted"])
+
+    async def test_season_only_authorization_stays_season_only(self):
+        async with self.Session() as db:
+            _, show, s1, s2, disk = await self._prepare_batch(db)
+            with (
+                patch.object(source_discard, "CloudDrive2Client", return_value=disk),
+                patch.object(source_discard, "get_settings", return_value=self.settings),
+            ):
+                data = (await source_discard.preview(source_discard.PreviewRequest(season_record_id="rec_b1"), db))["data"]
+                self.assertFalse(data["will_delete_show_dir"])
+                # 另一季在预览后被外部移走，此时剧根符合收尾条件，但未列在这次确认内。
+                await disk.delete_file(s2)
+                (await db.get(SeasonRecord, "rec_b2")).status = "source_absent"
+                await db.commit()
+                disk.deleted.clear()
+                result = await source_discard.execute(source_discard.ExecuteRequest(
+                    season_record_id="rec_b1", preview_token=data["preview_token"], confirm_abandon=True), db)
+                self.assertTrue(result["ok"])
+                self.assertEqual(disk.deleted, [s1])
+                self.assertEqual([x["name"] for x in disk.tree[show]], ["tvshow.nfo"])
+
+    async def test_batch_rechecks_root_fingerprint_and_avoids_repeat_reads(self):
+        async with self.Session() as db:
+            _, show, s1, s2, disk = await self._prepare_batch(db)
+            self.settings.mp_url = "http://fixture.invalid"
+            self.settings.mp_token = "fixture"
+            mp = AsyncMock()
+            mp.get_active_downloads.return_value = []
+            with (
+                patch.object(source_discard, "CloudDrive2Client", return_value=disk),
+                patch.object(source_discard, "MoviePilotClient", return_value=mp),
+                patch.object(source_discard, "get_settings", return_value=self.settings),
+            ):
+                preview = await source_discard.preview_batch(source_discard.BatchPreviewRequest(
+                    task_id="t_b", season_record_ids=["rec_b1", "rec_b2"]), db)
+                mp.get_active_downloads.assert_awaited_once()
+                disk.tree[show][-1]["id"] = "replacement-with-same-name-and-size"
+                body = source_discard.BatchExecuteRequest(preview_token=preview["preview_token"], confirm_abandon=True)
+                result = await source_discard.execute_batch(body, db)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["completed"], 2)
+                self.assertFalse(result["show_root_results"][0]["deleted"])
+                self.assertEqual(disk.deleted, [s1, s2])
+                self.assertEqual(mp.get_active_downloads.await_count, 3)
+                self.assertEqual(await source_discard.execute_batch(body, db), result)
+                status = await source_discard.batch_status(preview["preview_token"])
+                self.assertEqual(status["show_root_results"], result["show_root_results"])
+                self.assertEqual(disk.deleted, [s1, s2])
+
+    async def test_failed_season_prevents_its_group_root_cleanup(self):
+        async with self.Session() as db:
+            _, show, s1, s2, disk = await self._prepare_batch(db)
+            with (
+                patch.object(source_discard, "CloudDrive2Client", return_value=disk),
+                patch.object(source_discard, "get_settings", return_value=self.settings),
+            ):
+                preview = await source_discard.preview_batch(source_discard.BatchPreviewRequest(
+                    task_id="t_b", season_record_ids=["rec_b1", "rec_b2"]), db)
+                disk.tree[s2].append(_file(s2 + "/new.srt"))
+                result = await source_discard.execute_batch(source_discard.BatchExecuteRequest(
+                    preview_token=preview["preview_token"], confirm_abandon=True), db)
+                self.assertEqual((result["completed"], result["failed"]), (1, 1))
+                self.assertEqual(disk.deleted, [s1])
+                self.assertFalse(result["show_root_results"][0]["deleted"])
+                self.assertIn(show, disk.tree)
+
+    async def test_new_root_attachment_after_season_removal_is_preserved(self):
+        async with self.Session() as db:
+            _, show, s1, s2, disk = await self._prepare_batch(db)
+            await disk.delete_file(s2)
+            (await db.get(SeasonRecord, "rec_b2")).status = "source_absent"
+            await db.commit()
+            disk.deleted.clear()
+            with (
+                patch.object(source_discard, "CloudDrive2Client", return_value=disk),
+                patch.object(source_discard, "get_settings", return_value=self.settings),
+            ):
+                data = (await source_discard.preview(source_discard.PreviewRequest(season_record_id="rec_b1"), db))["data"]
+                self.assertTrue(data["will_delete_show_dir"])
+                original_delete = disk.delete_file
+                async def add_image_after_delete(path):
+                    result = await original_delete(path)
+                    disk.tree[show].append(_file(show + "/custom.jpg", 12345))
+                    return result
+                body = source_discard.ExecuteRequest(season_record_id="rec_b1", preview_token=data["preview_token"],
+                                                    confirm_abandon=True)
+                with patch.object(disk, "delete_file", side_effect=add_image_after_delete):
+                    result = await source_discard.execute(body, db)
+                self.assertFalse(result["ok"])
+                self.assertTrue(result["season_deleted"])
+                self.assertEqual(disk.deleted, [s1])
+                self.assertIn(show, disk.tree)
+                self.assertEqual((await db.get(SeasonRecord, "rec_b1")).status, "source_absent")
+                self.assertEqual(await source_discard.execute(body, db), result)
+
 
 
 if __name__ == "__main__":

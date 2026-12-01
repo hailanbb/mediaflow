@@ -93,12 +93,15 @@ class DirectoryRegression(unittest.TestCase):
             return dest+'/'+name
         with patch.object(merge,'get_settings',return_value=settings),patch.object(merge,'move_and_rename_file_robust',move):
             plan=f.immediate(merge.build_directory_merge_plan(self.db,'t','g',all_seasons=True,auto_canonical_target=True,cd2_client=tree))
-            self.assertTrue(plan['can_execute']);self.assertEqual(len(plan['assets_to_preserve']),2)
+            self.assertTrue(plan['can_execute'])
+            self.assertEqual([a['source_path'] for a in plan['assets_to_preserve']], [oldseason+'/poster.jpg'])
+            self.assertEqual([a['source_path'] for a in plan['redundant_scrape_to_clean']], [oldseason+'/season.nfo'])
             self.assertEqual(plan['isolated_conflicts'],[])
             result=f.immediate(merge.execute_directory_merge(self.db,'t','g',plan_id=plan['plan_id'],cd2_client=tree,skip_summary_refresh=True))
         self.assertEqual(group.status,'confirmed')
         self.assertNotIn(old,tree.tree)
-        self.assertEqual(tree.tree[newseason][0]['name'],'season.nfo')
+        self.assertEqual(sorted(f['name'] for f in tree.tree[newseason]), ['poster.jpg','season.nfo'])
+        self.assertNotIn(newseason+'/season.nfo', tree.deleted)
         for asset in plan['assets_to_preserve']:
             self.assertTrue(any(x['path']==asset['target_path'] for x in tree.tree[asset['target_dir']]))
 

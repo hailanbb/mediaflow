@@ -254,6 +254,7 @@ class TestManualFullCoverage(unittest.TestCase):
         exec_mock = MagicMock()
         exec_mock.scalars = MagicMock(return_value=MagicMock(all=MagicMock(return_value=[])))
         db_mock.execute = AsyncMock(return_value=exec_mock)
+        db_mock.commit = AsyncMock()
 
         with patch("app.services.download_service.get_settings") as mock_set:
             s = MagicMock()

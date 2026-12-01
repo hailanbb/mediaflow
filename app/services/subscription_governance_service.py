@@ -413,7 +413,7 @@ def _recalculate_snapshot_stats(items: list[dict[str, Any]]) -> tuple[dict[str, 
             1
             for x in tv_items
             if x.get("clean_rule") == "stalled"
-            and x.get("resource_status") in ("no_resource", "skipped", "error")
+            and x.get("resource_status") == "no_resource"
         ),
         "partial_stalled_checked": sum(
             1
@@ -447,7 +447,7 @@ def _recalculate_snapshot_stats(items: list[dict[str, Any]]) -> tuple[dict[str, 
             1
             for x in mov_items
             if x.get("clean_rule") in ("zombie", "douban_stale")
-            and x.get("resource_status") in ("no_resource", "skipped", "error")
+            and x.get("resource_status") == "no_resource"
         ),
         "old_zombie_checked": sum(
             1
@@ -1548,7 +1548,7 @@ async def _run_unified_query_worker(
                 st = res_item.get("audit_status")
                 if st == "downloadable":
                     dl_cnt += 1
-                elif st in ("no_resource", "skipped", "error"):
+                elif st == "no_resource":
                     no_cnt += 1
 
             if processed > 0:
@@ -1669,7 +1669,7 @@ def get_batch_audit_status(audit_id: str) -> dict[str, Any] | None:
         return None
     items = [_sanitize_audit_item_for_response(x) for x in job.get("items", [])]
     downloadable = [x for x in items if x.get("audit_status") == "downloadable"]
-    no_resource = [x for x in items if x.get("audit_status") in ("no_resource", "skipped", "error")]
+    no_resource = [x for x in items if x.get("audit_status") == "no_resource"]
     already_queued = [x for x in items if x.get("audit_status") == "already_queued"]
     return {
         "audit_id": job["audit_id"],
@@ -1685,6 +1685,7 @@ def get_batch_audit_status(audit_id: str) -> dict[str, Any] | None:
         "already_queued_count": len(already_queued),
         "downloadable_items": downloadable,
         "no_resource_items": no_resource,
+        "unverified_items": [x for x in items if x.get("audit_status") in ("skipped", "error")],
         "already_queued_items": already_queued,
         "created_at": job["created_at"],
     }
@@ -1765,11 +1766,11 @@ async def _run_batch_audit_worker(
             await save_resource_audit_cache(db, res_cache)
 
         dl_cnt = sum(1 for x in job["items"] if x.get("audit_status") == "downloadable")
-        no_cnt = sum(1 for x in job["items"] if x.get("audit_status") in ("no_resource", "skipped", "error"))
+        no_cnt = sum(1 for x in job["items"] if x.get("audit_status") == "no_resource")
         job["status"] = "aborted" if job["aborted"] else "completed"
         job["message"] = (
             f"梳理{'已中止' if job['aborted'] else '完成'}：共检查 {job['processed']}/{job['total']} 项，"
-            f"筛出 {dl_cnt} 部可一键补缺下载，{no_cnt} 部暂无合格资源（可直接退订）"
+            f"筛出 {dl_cnt} 部可一键补缺下载，{no_cnt} 部在所选站点暂无合格资源"
         )
     except Exception as exc:
         log.exception("批量资源梳理任务失败")

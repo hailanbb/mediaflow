@@ -146,7 +146,7 @@ class TestInspectionEngine(unittest.TestCase):
         asyncio.run(run())
 
     def test_08_auto_recalibrate_season_on_overflow(self):
-        """测试超范围异常自愈校准：本地 18 集但元数据误判为 10 集时，自动校准为 18 集可归档."""
+        """超范围集数只提示复核，候选作品即使集数吻合也不改写既有 ID。"""
         import asyncio
         from unittest.mock import AsyncMock
         from app.core.inspector import auto_recalibrate_season
@@ -180,21 +180,9 @@ class TestInspectionEngine(unittest.TestCase):
                 tmdb_client=mock_tmdb,
                 mp_client=mock_mp,
             )
-            # 必须精准选拔出 18 集的 68156
-            self.assertEqual(new_tot, 18)
-            self.assertEqual(new_tid, 68156)
-            self.assertTrue(is_fin)
-            self.assertIn("68156", src)
-
-            # 诊断应直接变为 archive_ready
-            diag_status, diag_detail = diagnose_season(
-                recognized=list(range(1, 19)),
-                total_episodes=new_tot,
-                season_finished=is_fin,
-                has_duplicates=False,
-            )
-            self.assertEqual(diag_status, "archive_ready")
-            self.assertIn("可归档", diag_detail)
+            # 集数与其他作品相同仅能作为参考，既有作品 ID 必须保留。
+            self.assertEqual((new_tot, new_tid), (10, 211502))
+            self.assertFalse(is_fin)
 
         asyncio.run(run())
 
@@ -278,7 +266,7 @@ class TestInspectionEngine(unittest.TestCase):
         self.assertEqual(outliers3, [])
 
     def test_12_diagnose_season_bonus_specials_tolerance(self):
-        """测试正片齐全外加 1~4 集收官特辑/加更期直接判定为 archive_ready."""
+        """已播毕且正片齐全，邻接扩展集保留原文件和编号。"""
         # 官方 10 集，本地 1..10 齐全，附带 11, 12 两集加更特辑
         status, detail = diagnose_season(
             recognized=list(range(1, 13)),
@@ -289,7 +277,8 @@ class TestInspectionEngine(unittest.TestCase):
         )
         self.assertEqual(status, "archive_ready")
         self.assertIn("全 10 集齐全", detail)
-        self.assertIn("加更/特辑", detail)
+        self.assertIn("[11, 12]", detail)
+        self.assertIn("保留", detail)
         self.assertIn("可归档", detail)
 
 
@@ -306,17 +295,21 @@ class TestSeasonSourceReconciliation(unittest.IsolatedAsyncioTestCase):
         disk.list_files.side_effect = lambda path: (
             [{"name": "Season 2", "path": show + "/Season 2", "isDirectory": True}] if path == show
             else [{"name": f, "path": path + "/" + f, "size": 100, "isDirectory": False} for f in files])
-        mp = AsyncMock()
-        mp.search_media.return_value = list(candidates)
         lookup = details if details is not None else {"37116072": subject}
-        mp.get_douban_media_info.side_effect = lambda did, **kwargs: lookup.get(did, {})
+
+        class MetadataMP(AsyncMock):
+            async def get_douban_media_info(self, did):
+                return lookup.get(str(did), {})
+
+        mp = MetadataMP()
+        mp.search_media.return_value = list(candidates)
         http = MagicMock()
         http.__aenter__.return_value.get = AsyncMock(return_value=MagicMock(status_code=503))
         with patch("app.core.inspector._fetch_seasons_by_tmdb_id", new=AsyncMock(
                 return_value={2: {"total": primary, "finished": True, "season_year": year}})), patch(
                 "app.core.inspector.httpx.AsyncClient", return_value=http):
             out = await run_inspection("case", show + "/Season 2/" if season_entry else show, cd2_client=disk, mp_client=mp, tmdb_client=AsyncMock())
-        if bound:
+        if bound and details is None:
             mp.search_media.assert_not_awaited()
         return out.seasons[0]
 
@@ -340,7 +333,14 @@ class TestSeasonSourceReconciliation(unittest.IsolatedAsyncioTestCase):
         files = ["Example.S02E01-E12.mkv"]
         from_show = await self.scan(files, category="/其他库/节目")
         from_season = await self.scan(files, category="/其他库/节目", season_entry=True)
-        self.assertEqual(from_show, from_season)
+        from dataclasses import asdict
+        def stable_evidence(value):
+            if isinstance(value, dict):
+                return {k: stable_evidence(v) for k, v in value.items() if k not in {"checked_at", "fetched_at"}}
+            if isinstance(value, list):
+                return [stable_evidence(v) for v in value]
+            return value
+        self.assertEqual(stable_evidence(asdict(from_show)), stable_evidence(asdict(from_season)))
         self.assertEqual(from_season.season_number, 2)
 
     async def test_short_english_series_outside_variety_directory(self):

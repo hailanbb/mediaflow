@@ -286,7 +286,7 @@ assert.equal(lists.unsearched[0].id, 'b1');
 
 ctx.renderEpisodesList();
 const rendered = node('episodeItemContainer').innerHTML;
-assert(rendered.includes('余集暂无源'), '应展示余集暂无源说明');
+assert(rendered.includes('所选站点未找到'), '应展示余集暂无源说明');
 assert(rendered.includes('重搜余集'), '应提供单卡重搜余集按钮');
 assert(!rendered.includes('openDeleteSourceSeasonModal'), '等待回执页严禁暴露删除源端按钮');
 """
@@ -301,15 +301,15 @@ assert(!rendered.includes('openDeleteSourceSeasonModal'), '等待回执页严禁
 
 
     def test_05_gap_fill_spec_doc_upgraded_to_v2599(self) -> None:
-        new_doc = ROOT_DIR / "MediaFlow缺集待补模块需求与交互方案-v2.5.99.md"
+        new_doc, = ROOT_DIR.glob("MediaFlow缺集待补模块需求与交互方案-v*.md")
         old_doc = ROOT_DIR / "MediaFlow缺集待补模块需求与交互方案-v2.5.95.md"
-        self.assertTrue(new_doc.exists(), "应存在 v2.5.99 缺集待补方案文档")
+        self.assertTrue(new_doc.exists(), "应存在当前版本的缺集待补方案文档")
         self.assertFalse(old_doc.exists(), "旧版 v2.5.95 缺集待补方案文档应已重命名移除")
         text = new_doc.read_text(encoding="utf-8")
         self.assertIn("partial_exhausted", text)
         self.assertIn("D17", text)
         readme = (ROOT_DIR / "README.md").read_text(encoding="utf-8")
-        self.assertIn("MediaFlow缺集待补模块需求与交互方案-v2.5.99.md", readme)
+        self.assertIn(new_doc.name, readme)
 
 
 if __name__ == "__main__":

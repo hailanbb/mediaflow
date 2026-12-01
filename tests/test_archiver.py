@@ -432,7 +432,10 @@ class TestArchiveAcceptanceScenarios(unittest.IsolatedAsyncioTestCase):
         disk.drop_file_on_season_move = "E.S01E02.mkv"
 
         with patch("app.api.archive.CloudDrive2Client", return_value=disk):
-            exe = (await self.http.post("/api/archive/execute", json={"season_record_ids": ["s_drop"]})).json()
+            ids = {"season_record_ids": ["s_drop"]}
+            prev = (await self.http.post("/api/archive/preview", json=ids)).json()
+            self.assertTrue(prev["ok"], prev)
+            exe = (await self.http.post("/api/archive/execute", json={**ids, "plan_id": prev["plan_id"]})).json()
             self.assertFalse(exe["ok"])
             self.assertEqual(exe["results"][0]["outcome"], "partial_archived")
 

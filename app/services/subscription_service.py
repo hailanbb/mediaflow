@@ -32,6 +32,8 @@ from app.core.subscription_cleaner import diagnose_subscription
 from app.models.directory_group import DirectoryGroup
 from app.models.operation import OperationLog
 from app.models.season import SeasonRecord
+from app.core.source_cleanup_assets import checked_listing
+from app.services.source_presence import source_entry
 from app.services.subscription_cd2_index import (
     _extract_dir_identity,
     _parse_season_dirname,
@@ -149,8 +151,7 @@ async def check_queues(mp: MoviePilotClient, sub: dict[str, Any]) -> None:
     is_movie = is_movie_sub(sub)
     sub_name = str(sub.get("name") or sub.get("title") or "").strip()
 
-    active_downloads = await mp.get_active_downloads()
-    transfer_queue = await mp.get_transfer_queue()
+    active_downloads, transfer_queue = await asyncio.gather(mp.get_active_downloads(), mp.get_transfer_queue())
 
     for queue, q_name in ((active_downloads, "下载"), (transfer_queue, "整理")):
         if not isinstance(queue, list):
@@ -462,6 +463,29 @@ async def preview(db, mp, disk, sub_id, cleanup, record_id=None):
     }
 
 
+async def _finish_source_directories(disk, path: str, source_root: str) -> tuple[bool, bool]:
+    """逐级核验空目录和父目录回执，避免递归删除预览后新到的文件。"""
+    if await disk.list_files(path, force_refresh=True) != []:
+        raise HTTPException(409, "季内仍有文件，已保留目录，请更新预览")
+    if (await disk.delete_file(path)).get("success") is not True:
+        raise HTTPException(409, "季目录删除尚未确认，请重新核对")
+    show_path = posixpath.dirname(path)
+    siblings = checked_listing(await disk.list_files(show_path, force_refresh=True), show_path)
+    if any(item["path"] == path for item in siblings):
+        raise HTTPException(409, "父目录尚未确认本季已移除")
+    root = posixpath.normpath(source_root or "")
+    if siblings or not source_root or not show_path.startswith(root.rstrip("/") + "/") or posixpath.dirname(show_path) == root:
+        return True, False
+    source_path(show_path)
+    if (await disk.delete_file(show_path)).get("success") is not True:
+        raise HTTPException(409, "本季已移除，剧集外层尚未确认")
+    parent = posixpath.dirname(show_path)
+    remaining = checked_listing(await disk.list_files(parent, force_refresh=True), parent)
+    if any(item["path"] == show_path for item in remaining):
+        raise HTTPException(409, "本季已移除，剧集外层仍待核验")
+    return True, True
+
+
 async def execute(db, mp, disk, operation_id):
     op = await db.get(OperationLog, operation_id)
     if not op or op.action != "subscription_cleanup":
@@ -501,6 +525,7 @@ async def execute(db, mp, disk, operation_id):
             data["unsubscribed"] = True
 
         await check_queues(mp, current or data["subscription"])
+        season_already_gone = False
 
         if data["cleanup"] and data.get("media_type") != "movie":
             path = source_path(data["path"])
@@ -516,11 +541,14 @@ async def execute(db, mp, disk, operation_id):
                         409,
                         f"存在未确认或已失效的{blocked_group.title or '同 ID 多目录组'}（TMDB {blocked_group.tmdb_id}），已中止退订清理",
                     )
-            items = [fingerprint(f) for f in await disk.list_files(path, force_refresh=True)]
+            if data.get("season_cleanup_started"):
+                season_already_gone = await source_entry(disk, path, get_settings().source_root) is None
+            items = [] if season_already_gone else [fingerprint(f) for f in await disk.list_files(path, force_refresh=True)]
             expected = [f for f in data["inventory"] if f["path"] not in data["deleted"]]
             actual = {f["path"]: f for f in items}
             removable = {f["path"] for f in data["files"]}
-            if any(actual.get(f["path"]) != f and (f["path"] in actual or f["path"] not in removable) for f in expected) or any(f["path"] not in {e["path"] for e in expected} for f in items):
+            expected_paths = {f["path"] for f in expected}
+            if any(actual.get(f["path"]) != f and (f["path"] in actual or f["path"] not in removable) for f in expected) or any(f["path"] not in expected_paths for f in items):
                 raise HTTPException(409, "源目录内容已变化，请重新预览剩余文件")
 
         if current:
@@ -546,39 +574,15 @@ async def execute(db, mp, disk, operation_id):
                 data["deleted"].append(f["path"])
                 await save("executing")
 
-            # 彻底删除该季源目录本身，并通过 CD2 刷新父级
-            season_path = data["path"]
-            show_path = posixpath.dirname(season_path)
-            try:
-                del_season_res = await disk.delete_file(season_path)
-                if del_season_res.get("success") is True:
-                    season_dir_deleted = True
-            except Exception as s_err:
-                log.warning("清理季目录异常: %s", s_err)
-
-            # 检查剧集根目录：若该剧集没有其它季或文件在目录中，则删除整个剧集目录并刷新 CD2
-            try:
-                parent_items = await disk.list_files(show_path, force_refresh=True)
-                meaningful_items = [
-                    it for it in parent_items
-                    if it.get("path") != season_path and it.get("name") not in (".DS_Store", "Thumbs.db")
-                ]
-                settings = get_settings()
-                src_root_norm = posixpath.normpath(settings.source_root) if settings.source_root else ""
-                is_safe_show_dir = (
-                    src_root_norm
-                    and show_path.startswith(src_root_norm.rstrip("/") + "/")
-                    and show_path != src_root_norm
-                    and len(show_path.strip("/").split("/")) > len(src_root_norm.strip("/").split("/")) + 1
+            if season_already_gone:
+                season_dir_deleted = True
+                show_dir_deleted = await source_entry(disk, posixpath.dirname(data["path"]), get_settings().source_root) is None
+            else:
+                data["season_cleanup_started"] = True
+                await save("executing")
+                season_dir_deleted, show_dir_deleted = await _finish_source_directories(
+                    disk, data["path"], get_settings().source_root,
                 )
-                if not meaningful_items and is_safe_show_dir:
-                    del_show_res = await disk.delete_file(show_path)
-                    if del_show_res.get("success") is True:
-                        show_dir_deleted = True
-                        cat_dir = posixpath.dirname(show_path)
-                        await disk.list_files(cat_dir, force_refresh=True)
-            except Exception as show_err:
-                log.warning("清理剧集空目录异常: %s", show_err)
 
             records = list(await db.scalars(select(SeasonRecord).where(SeasonRecord.season_path == data["path"])))
             for record in records:
@@ -801,37 +805,7 @@ async def cleanup_subscription_source_season(
             raise RuntimeError(f"网盘未确认文件删除成功: {fpath}")
         deleted_files += 1
 
-    season_dir_deleted = False
-    try:
-        del_season_res = await disk.delete_file(path)
-        if del_season_res.get("success") is True:
-            season_dir_deleted = True
-    except Exception as s_err:
-        log.warning("批量清理季目录异常: %s", s_err)
-
-    show_path = posixpath.dirname(path)
-    show_dir_deleted = False
-    try:
-        parent_items = await disk.list_files(show_path, force_refresh=True)
-        meaningful_items = [
-            it for it in parent_items
-            if it.get("path") != path and it.get("name") not in (".DS_Store", "Thumbs.db")
-        ]
-        src_root_norm = posixpath.normpath(settings.source_root) if settings.source_root else ""
-        is_safe_show_dir = (
-            src_root_norm
-            and show_path.startswith(src_root_norm.rstrip("/") + "/")
-            and show_path != src_root_norm
-            and len(show_path.strip("/").split("/")) > len(src_root_norm.strip("/").split("/")) + 1
-        )
-        if not meaningful_items and is_safe_show_dir:
-            del_show_res = await disk.delete_file(show_path)
-            if del_show_res.get("success") is True:
-                show_dir_deleted = True
-                cat_dir = posixpath.dirname(show_path)
-                await disk.list_files(cat_dir, force_refresh=True)
-    except Exception as show_err:
-        log.warning("批量清理剧集空目录异常: %s", show_err)
+    season_dir_deleted, show_dir_deleted = await _finish_source_directories(disk, path, settings.source_root)
 
     for record in check_recs:
         if record.status != "manually_handled":

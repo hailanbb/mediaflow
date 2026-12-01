@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.5.99"
+VERSION = "2.6.0"
 
 
 
@@ -63,4 +64,6 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     """返回全局单例配置，首次调用时从环境/文件加载。"""
+    if os.environ.get("MEDIAFLOW_ISOLATED_TEST") == "1":
+        return Settings(_env_file=None)
     return Settings()  # type: ignore[call-arg]

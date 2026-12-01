@@ -787,9 +787,18 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
         mp.delete_subscription = AsyncMock(return_value={})
 
         disk = AsyncMock()
-        disk.list_files = AsyncMock(return_value=[vid_file])
+        deleted = set()
+        async def list_source(path, force_refresh=False):
+            if path == src_season: return [] if vid_file["path"] in deleted else [vid_file]
+            if path == show_root and src_season not in deleted:
+                return [{"name":"Season 4","path":src_season,"isDirectory":True}]
+            return []
+        disk.list_files = AsyncMock(side_effect=list_source)
         disk.get_file_info = AsyncMock(side_effect=[vid_file, None])
-        disk.delete_file = AsyncMock(return_value={"success": True})
+        async def remove_source(path):
+            deleted.add(path)
+            return {"success": True}
+        disk.delete_file = AsyncMock(side_effect=remove_source)
 
         with patch("app.services.subscription_service.get_settings", return_value=fake_settings):
             async with async_session() as db:
@@ -1034,6 +1043,8 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
 
         # 场景 B: 批量退订+删源 cleanup_source=True -> 有源删全季+剧空目录，无源安全仅退订
         mp_clean = AsyncMock()
+        mp_clean.get_active_downloads.return_value = []
+        mp_clean.get_transfer_queue.return_value = []
         mp_clean.list_subscriptions = AsyncMock(return_value=[sub_with_src, sub_zero_src])
         mp_clean.delete_subscription = AsyncMock(return_value={})
         mp_clean.close = AsyncMock()
@@ -1046,6 +1057,7 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
         disk_clean = AsyncMock()
         disk_clean.list_files = AsyncMock(side_effect=[
             [vid_file, nfo_file],  # 列出 Season 1
+            [],                    # 删除文件后复核季目录为空
             [],                    # 刷新 show_dir -> 为空
             [],                    # 刷新分类目录
         ])

@@ -56,12 +56,9 @@ class TestV2590CrossLibraryOverlapArchive(unittest.IsolatedAsyncioTestCase):
 
         get_settings.cache_clear()
         import httpx
-        from app.api.archive import _ARCHIVE_PREVIEW_PLANS, _COMPLETED_PLAN_SEASONS
         from app.database import Base, engine, init_db
         from app.main import app
 
-        _ARCHIVE_PREVIEW_PLANS.clear()
-        _COMPLETED_PLAN_SEASONS.clear()
 
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.drop_all)

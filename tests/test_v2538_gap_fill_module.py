@@ -106,15 +106,18 @@ class TestV2538GapFillModule(unittest.IsolatedAsyncioTestCase):
             return []
 
         disk.list_files.side_effect = _list_files
-        mp = AsyncMock()
+        class MetadataMP(AsyncMock):
+            async def get_douban_media_info(self, subject_id):
+                return {
+                    "douban_id": subject_id,
+                    "title": "24小时主厨生死门 第三季",
+                    "season": 3,
+                    "number_of_episodes": 8,
+                    "year": "2024",
+                }
+
+        mp = MetadataMP()
         mp.search_media.return_value = [{"id": "36990001", "title": "24小时主厨生死门 第三季"}]
-        mp.get_douban_media_info.return_value = {
-            "douban_id": "36990001",
-            "title": "24小时主厨生死门 第三季",
-            "season": 3,
-            "number_of_episodes": 8,
-            "year": "2024",
-        }
         with patch(
             "app.core.inspector._fetch_seasons_by_tmdb_id",
             new=AsyncMock(
@@ -259,7 +262,8 @@ class TestV2538GapFillModule(unittest.IsolatedAsyncioTestCase):
 
             self.assertTrue(out["ok"])
             view = await compute_season_gap_fill_view(db, rec)
-            self.assertEqual(view["view_bucket"], "todo")
+            self.assertEqual(view["view_bucket"], "pushed_pending")
+            self.assertTrue(view["partial_exhausted"])
             self.assertEqual(view["pushed_episodes"], [3, 7])
             self.assertEqual(view["actionable_missing_episodes"], [9])
             ep9_row = next(e for e in view["episodes"] if e["episode_number"] == 9)

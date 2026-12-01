@@ -10,6 +10,7 @@
 """
 
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,9 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.0 归档和清理计划、连载与回执恢复", "cmd": [sys.executable, "tests/test_v260_archive_plans.py"], "type": "python"},
+    {"name": "v2.6.0 季清单预取和整季包取证", "cmd": [sys.executable, "tests/test_season_query_and_pack_evidence.py"], "type": "python"},
+    {"name": "v2.6.0 前端预览、计数与订阅预选", "cmd": ["node", "tests/test_v260_workflow_ui.js"], "type": "node"},
     {"name": "v2.5.99 缺集部分在途余集无源转入等待回执、入库后自动收口无资源与新增缺号筛选回归", "cmd": [sys.executable, "tests/test_v2599_partial_exhausted_gap_routing.py"], "type": "python"},
     {"name": "v2.5.98 综艺七大类异常系统治理、Emby花絮智能命名、站点整季包探针与CD2目录直达回归", "cmd": [sys.executable, "tests/test_v2598_variety_anomalies_and_cd2_links.py"], "type": "python"},
     {"name": "v2.5.97 智能分段完整性识别、免手动自动归档与残缺单分段转缺集回归", "cmd": [sys.executable, "tests/test_v2597_smart_segment_auto_archive.py"], "type": "python"},
@@ -76,7 +80,7 @@ LIVE_SUITES = [
     {"name": "23. 原生 Edge Playwright 无头浏览器 E2E 冒烟巡检", "cmd": [sys.executable, "tests/e2e_browser_smoke.py"], "type": "python"},
 ]
 
-def run_suite(include_live: bool = False):
+def run_suite(include_live: bool = False, extended: bool = False):
     print("=" * 70)
     print("🚀 启动 MediaFlow 全矩阵自动化回归测试流水线")
     print("=" * 70)
@@ -85,12 +89,28 @@ def run_suite(include_live: bool = False):
     results = []
     target_suites = SUITES + (LIVE_SUITES if include_live else [])
 
+    project_root = Path(__file__).resolve().parents[1]
+    registered = {Path(arg).name for suite in SUITES for arg in suite["cmd"]}
+    extra = [p for p in sorted((project_root / "tests").glob("test_*")) if p.suffix in (".py", ".js") and p.name not in registered]
+    if extended:
+        for path in extra:
+            exe = "node" if path.suffix == ".js" else sys.executable
+            target_suites.append({"name": path.name, "cmd": [exe, str(path)], "type": path.suffix})
+    else:
+        print(f"另有 {len(extra)} 个历史专项，可用 --extended 一并执行。")
+
     for s in target_suites:
         print(f"\n▶ 正在执行套件: 【{s['name']}】...")
         t0 = time.time()
         suite_tmp_dir = tempfile.mkdtemp(prefix="mf-suite-")
         sub_env = os.environ.copy()
+        sub_env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(project_root), sub_env.get("PYTHONPATH")]))
+        if s not in LIVE_SUITES:
+            sub_env = {k: v for k, v in sub_env.items() if not k.startswith("MF_")}
+            sub_env.update(MEDIAFLOW_ISOLATED_TEST="1", MF_TMDB_API_KEY="", MF_SOURCE_ROOT="/src",
+                           MF_ARCHIVE_ROOT="/dst", MF_LIBRARY_ROOT="/dst")
         sub_env["MF_DATA_DIR"] = suite_tmp_dir
+        sub_env["PYTHONIOENCODING"] = "utf-8"
         try:
             res = subprocess.run(
                 s["cmd"],
@@ -100,6 +120,7 @@ def run_suite(include_live: bool = False):
                 encoding="utf-8",
                 errors="replace",
                 env=sub_env,
+                cwd=project_root,
             )
         finally:
             shutil.rmtree(suite_tmp_dir, ignore_errors=True)
@@ -139,4 +160,4 @@ def run_suite(include_live: bool = False):
         sys.exit(1)
 
 if __name__ == "__main__":
-    run_suite(include_live="--live" in sys.argv[1:])
+    run_suite(include_live="--live" in sys.argv[1:], extended="--extended" in sys.argv[1:])

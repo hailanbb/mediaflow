@@ -273,7 +273,7 @@ def get_mp_instance_key(mp: Any = None) -> str:
     origin = getattr(mp, "origin", None)
     if not origin:
         try:
-            origin = get_settings().mp_url
+            origin = get_settings().mp_url.rstrip("/")
         except Exception:
             origin = "default"
     cleaned = re.sub(r"[^a-zA-Z0-9_.-]", "_", str(origin or "default").strip())

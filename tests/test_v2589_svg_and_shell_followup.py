@@ -182,7 +182,10 @@ class TestV2589SvgScrapeAndShellFollowup(unittest.IsolatedAsyncioTestCase):
         })
 
         with patch("app.api.archive.CloudDrive2Client", return_value=disk):
-            exe = (await self.http.post("/api/archive/execute", json={"season_record_ids": ["rec_315209"]})).json()
+            ids = {"season_record_ids": ["rec_315209"]}
+            prev = (await self.http.post("/api/archive/preview", json=ids)).json()
+            self.assertTrue(prev["ok"], prev)
+            exe = (await self.http.post("/api/archive/execute", json={**ids, "plan_id": prev["plan_id"]})).json()
             self.assertTrue(exe["ok"])
             self.assertEqual(exe["results"][0]["outcome"], "archived")
             self.assertNotIn(src_show, disk.entries)
@@ -238,7 +241,10 @@ class TestV2589SvgScrapeAndShellFollowup(unittest.IsolatedAsyncioTestCase):
         })
 
         with patch("app.api.archive.CloudDrive2Client", return_value=disk):
-            exe = (await self.http.post("/api/archive/execute", json={"season_record_ids": ["rec_unk"]})).json()
+            ids = {"season_record_ids": ["rec_unk"]}
+            prev = (await self.http.post("/api/archive/preview", json=ids)).json()
+            self.assertTrue(prev["ok"], prev)
+            exe = (await self.http.post("/api/archive/execute", json={**ids, "plan_id": prev["plan_id"]})).json()
             self.assertTrue(exe["ok"])
             self.assertEqual(exe["results"][0]["outcome"], "archived_pending_cleanup")
             self.assertIn(src_show, disk.entries)

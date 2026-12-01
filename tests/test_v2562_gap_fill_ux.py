@@ -146,7 +146,7 @@ class TestV2562GapFillUX(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="gapFillReconcileProgress"', html)
         self.assertIn('/reconcile-gap-fill-start', html)
         self.assertIn('/reconcile-gap-fill-status/', html)
-        self.assertIn('>确认源已移删</button>', html)
+        self.assertIn('>核对源目录是否还在</button>', html)
         self.assertNotIn('>核对源目录</button>', html)
 
     async def test_04_reconcile_start_and_status_endpoints(self) -> None:

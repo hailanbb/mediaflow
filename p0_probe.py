@@ -80,7 +80,9 @@ async def check_route(http, case, mode):
         src_parent, dst_parent = "/qa/src/"+alias_show, "/qa/dst/别名 [tmdbid=42]"
         show = src_parent
         src, dst = src_parent+"/Season 1", dst_parent+"/S01"
-        disk = Disk({src:[item(src+"/"+n) for n in names], dst:[item(dst+"/"+n) for n in names],
+        disk = Disk({"/qa/src":[item(show,directory=True)],
+                     show:[item(src,directory=True), item(show+"/Extras",directory=True)],
+                     src:[item(src+"/"+n) for n in names], dst:[item(dst+"/"+n) for n in names],
                      "/qa/dst":[item(dst_parent,directory=True)],dst_parent:[item(dst,directory=True)]})
     if mode == "unreadable":
         disk.entries.pop(dst)

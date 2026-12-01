@@ -440,15 +440,15 @@ class IdentityAndMappingAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             db.add_all([rec_s1, rec_s6])
             await db.commit()
 
-        # Blocking conflict must reject clean/archive/download actions cleanly (ok=False + 安全拦截)
-        r_arch = await self.http.post("/api/archive/execute", json={"season_record_ids": ["rec_k_s6"]})
-        self.assertEqual(r_arch.status_code, 200, r_arch.text)
-        self.assertFalse(r_arch.json()["ok"])
-        self.assertIn("安全拦截", r_arch.json()["message"])
-        r_clean = await self.http.post("/api/archive/clean", json={"season_record_ids": ["rec_k_s6"]})
-        self.assertEqual(r_clean.status_code, 200, r_clean.text)
-        self.assertFalse(r_clean.json()["ok"])
-        self.assertTrue("安全拦截" in r_clean.json()["message"] or "不适用" in r_clean.json()["message"])
+        pre = await self.http.post("/api/archive/preview", json={"season_record_ids":["rec_k_s6"]})
+        self.assertEqual(pre.status_code, 200, pre.text)
+        self.assertFalse(pre.json()["ok"])
+        self.assertFalse(pre.json()["executable_ids"])
+        # 已阻断的季不分配计划；直接执行不得发生任何归档或清理。
+        for route in ("execute", "clean"):
+            result = await self.http.post("/api/archive/" + route, json={"season_record_ids":["rec_k_s6"]})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertFalse(result.json()["ok"])
         r_dl = await self.http.post("/api/moviepilot/download-gap-fill", json={"season_record_ids": ["rec_k_s6"]})
         self.assertEqual(r_dl.status_code, 200, r_dl.text)
         self.assertFalse(r_dl.json()["ok"])
@@ -696,9 +696,10 @@ class IdentityAndMappingAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(by_name["CachedShow (2023) [tmdbid=77770]"].status, "download_needed")
             self.assertEqual(by_name["CachedShow (2023) [tmdbid=77770]"].missing_episodes, [2])
 
-            # Mixed works in same directory blocked as identity_review / mixed_works
+            # Two incompatible release names without conflicting IDs require identity review.
             self.assertEqual(by_name["MixedShow (2023) [tmdbid=66660]"].status, "identity_review")
-            self.assertEqual(by_name["MixedShow (2023) [tmdbid=66660]"].conflict.get("kind"), "mixed_works")
+            self.assertTrue(by_name["MixedShow (2023) [tmdbid=66660]"].conflict["blocking"])
+            self.assertEqual(by_name["MixedShow (2023) [tmdbid=66660]"].conflict.get("kind"), "release_title_unverified")
 
             # Verify read-only /recalculate preserves manually_handled without modifying files
             db.add(Task(id="t_recalc", name="Recalc", source_path="/qa/src", status="completed"))
@@ -819,6 +820,8 @@ class IdentityAndMappingAcceptanceTests(unittest.IsolatedAsyncioTestCase):
     async def test_airing_anomaly_group_disallows_handled_for_every_member(self):
         async with async_session() as db:
             db.add(Task(id="air-group", name="BOSS", source_path="/qa/src", status="completed"))
+            from app.models.directory_group import DirectoryGroup
+            db.add(DirectoryGroup(id="boss-group", task_id="air-group", tmdb_id="326975", category_key="cat:_root_", status="pending_confirm"))
             for rid, status, eps in (("boss-a", "airing", "[1]"), ("boss-b", "identity_review", "[2]")):
                 db.add(SeasonRecord(id=rid, task_id="air-group", show_name="BOSS", show_path=f"/qa/src/{rid}",
                                     season_path=f"/qa/src/{rid}/Season 1", tmdb_id="326975", season_number=1,

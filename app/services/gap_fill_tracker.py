@@ -417,6 +417,51 @@ def _dt_ts(dt: datetime | None) -> float:
     return dt.timestamp()
 
 
+async def prefetch_gap_fill_state(db: AsyncSession, task_id: str, records: list[SeasonRecord]) -> dict[str, Any]:
+    """批量读取同路径的跨任务分集、本任务的最近检索与兼容回执。"""
+    result: dict[str, Any] = {"episodes": {}, "runs": {}, "legacy": {}}
+    paths = sorted({_norm_path(r.season_path) for r in records})
+    for start in range(0, len(paths), 500):
+        batch = paths[start:start + 500]
+        episodes = (await db.execute(select(GapFillEpisode).where(
+            GapFillEpisode.season_path.in_(batch), GapFillEpisode.state != "superseded"
+        ))).scalars().all()
+        for row in episodes:
+            result["episodes"].setdefault((row.season_path, row.identity_key), []).append(row)
+        runs = (await db.execute(select(GapFillSeasonRun).where(
+            GapFillSeasonRun.task_id == task_id, GapFillSeasonRun.season_path.in_(batch)
+        ).order_by(GapFillSeasonRun.updated_at.desc(), GapFillSeasonRun.id.desc()))).scalars().all()
+        for row in runs:
+            result["runs"].setdefault((row.season_path, row.identity_key), row)
+
+    # 重检可能重建记录 ID，旧回执还需要按同任务作品名和季号匹配。
+    missing_by_work: dict[tuple[str, int], set[str]] = {}
+    for rec in records:
+        key = (_norm_path(rec.season_path), build_identity_key(
+            rec.show_name, rec.tmdb_id, rec.season_number, _parse_json_safe(rec.mapping_json, None)
+        ))
+        if _parse_json_safe(rec.missing_episodes_json, []) and key not in result["episodes"]:
+            missing_by_work.setdefault((normalize_title_token(rec.show_name), rec.season_number), set()).add(rec.id)
+    if missing_by_work:
+        legacy = (await db.execute(select(OperationLog).where(
+            OperationLog.task_id == task_id, OperationLog.action == "download_gap_fill",
+            OperationLog.status == "completed"
+        ).order_by(OperationLog.created_at.desc(), OperationLog.id.desc()))).scalars().all()
+        missing_ids = set().union(*missing_by_work.values())
+        for row in legacy:
+            detail = _parse_json_safe(row.detail_json, {})
+            if not isinstance(detail, dict):
+                continue
+            season = str(detail.get("season") or "")
+            key = (normalize_title_token(str(detail.get("show") or "")), int(season) if season.isdigit() else 0)
+            matches = set(missing_by_work.get(key, ()))
+            if row.season_record_id in missing_ids:
+                matches.add(row.season_record_id)
+            for rec_id in matches:
+                result["legacy"].setdefault(rec_id, []).append(row)
+    return result
+
+
 async def compute_season_gap_fill_view(
     db: AsyncSession,
     rec: SeasonRecord,
@@ -469,7 +514,7 @@ async def compute_season_gap_fill_view(
     legacy_inferred_eps: dict[int, dict[str, Any]] = {}
     if not ep_by_num and physical_missing:
         if prefetched is not None:
-            op_rows = prefetched["legacy"]
+            op_rows = prefetched["legacy"].get(rec.id, [])
         else:
             op_rows = (
                 await db.execute(
@@ -479,7 +524,7 @@ async def compute_season_gap_fill_view(
                         OperationLog.action == "download_gap_fill",
                         OperationLog.status == "completed",
                     )
-                    .order_by(OperationLog.id.desc())
+                    .order_by(OperationLog.created_at.desc(), OperationLog.id.desc())
                 )
             ).scalars().all()
         rec_clean_norm = normalize_title_token(rec.show_name)
@@ -489,7 +534,8 @@ async def compute_season_gap_fill_view(
                 continue
             if op.season_record_id != rec.id:
                 op_show = normalize_title_token(str(d.get("show") or ""))
-                if not (op_show and op_show == rec_clean_norm and int(d.get("season") or 0) == int(rec.season_number)):
+                op_season = str(d.get("season") or "")
+                if not (op_show and op_show == rec_clean_norm and op_season.isdigit() and int(op_season) == rec.season_number):
                     continue
             if d.get("mp_accepted") is False:
                 continue
@@ -1330,26 +1376,13 @@ async def refresh_task_summary(task_id: str, db: AsyncSession) -> dict[str, Any]
     # 单次汇总只读取一次三类台账；分集查询保留跨任务防重语义。
     gap_seasons = [s for s in all_seasons if s.status in ("download_needed", "period_missing", "airing") or _parse_json_safe(s.missing_episodes_json, [])
                    or (_parse_json_safe(s.evidence_json, {}).get("post_download_review") or {}).get("state") == "pending"]
-    prefetched = {"episodes": {}, "runs": {}, "legacy": []}
-    paths = sorted({_norm_path(s.season_path) for s in gap_seasons})
-    if paths:
-        ep_rows = (await db.execute(select(GapFillEpisode).where(
-            GapFillEpisode.season_path.in_(paths), GapFillEpisode.state != "superseded"))).scalars().all()
-        for row in ep_rows:
-            prefetched["episodes"].setdefault((row.season_path, row.identity_key), []).append(row)
-        runs = (await db.execute(select(GapFillSeasonRun).where(
-            GapFillSeasonRun.task_id == task_id, GapFillSeasonRun.season_path.in_(paths)
-        ).order_by(GapFillSeasonRun.updated_at.desc(), GapFillSeasonRun.id.desc()))).scalars().all()
-        for row in runs:
-            prefetched["runs"].setdefault((row.season_path, row.identity_key), row)
-        prefetched["legacy"] = (await db.execute(select(OperationLog).where(
-            OperationLog.task_id == task_id, OperationLog.action == "download_gap_fill",
-            OperationLog.status == "completed").order_by(OperationLog.id.desc()))).scalars().all()
+    prefetched = await prefetch_gap_fill_state(db, task_id, gap_seasons)
+    gap_ids = {r.id for r in gap_seasons}
 
     records_with_gap_view: list[dict[str, Any]] = []
     for s in all_seasons:
         gap_view = None
-        if s in gap_seasons:
+        if s.id in gap_ids:
             gap_view = await compute_season_gap_fill_view(db, s, prefetched=prefetched)
         records_with_gap_view.append({
             "id": s.id,

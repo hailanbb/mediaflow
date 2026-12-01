@@ -219,7 +219,7 @@ class GapFillPersistenceAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         await engine.dispose()
 
     async def test_01_three_season_batch_partial_deduction_and_restart_survival(self):
-        """3-season batch: A full accepted (-> pushed_pending), B E02+E03 accepted & E09 low_seeders (-> stays todo w/ actionable=[9]), C zero_hits (-> no_resource); survives reload + re-run deduplication."""
+        """3-season batch: A full accepted (-> pushed_pending), B E02+E03 accepted & E09 low_seeders (-> partial_exhausted w/ actionable=[9]), C zero_hits (-> no_resource); survives reload + re-run deduplication."""
         async with async_session() as db:
             db.add(Task(id="t_batch", name="3季批处理", source_path="/qa/src", status="completed"))
             db.add(Task(id="t_other", name="其他任务", source_path="/qa/src_other", status="completed"))
@@ -287,15 +287,16 @@ class GapFillPersistenceAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         # Verify task summary and serialized seasons via HTTP (simulates fresh page load / restart)
         download_service._recently_submitted_tasks.clear()
         task_resp = (await self.http.get("/api/tasks/t_batch")).json()
-        self.assertEqual(task_resp["summary"]["download_needed"], 2)  # B + C
-        self.assertEqual(task_resp["summary"]["download_pushed"], 1)  # A
+        self.assertEqual(task_resp["summary"]["download_needed"], 1)  # C（无合格资源）
+        self.assertEqual(task_resp["summary"]["download_pushed"], 2)  # A 与余集无源的 B
 
         seasons = {s["id"]: s for s in (await self.http.get("/api/tasks/t_batch/seasons")).json()}
         self.assertEqual(seasons["rec_A"]["gap_fill_state"]["view_bucket"], "pushed_pending")
         self.assertEqual(seasons["rec_A"]["gap_fill_state"]["actionable_missing_episodes"], [])
         self.assertEqual(seasons["rec_A"]["gap_fill_state"]["pushed_episodes"], [1, 2])
 
-        self.assertEqual(seasons["rec_B"]["gap_fill_state"]["view_bucket"], "todo")
+        self.assertEqual(seasons["rec_B"]["gap_fill_state"]["view_bucket"], "pushed_pending")
+        self.assertTrue(seasons["rec_B"]["gap_fill_state"]["partial_exhausted"])
         self.assertEqual(seasons["rec_B"]["gap_fill_state"]["actionable_missing_episodes"], [9])
         self.assertEqual(seasons["rec_B"]["gap_fill_state"]["pushed_episodes"], [2, 3])
         ep9_rec = [e for e in seasons["rec_B"]["gap_fill_state"]["episodes"] if e["episode"] == 9][0]
@@ -342,7 +343,7 @@ class GapFillPersistenceAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             db.add(SeasonRecord(
                 id="rec_to", task_id="t_rec", show_name="TimeoutShow [tmdbid=2001]", show_path="/qa/src/TimeoutShow [tmdbid=2001]",
                 tmdb_id="2001", season_number=1, season_path="/qa/src/TimeoutShow [tmdbid=2001]/Season 1",
-                archive_target_path="/qa/dst/TimeoutShow/Season 1",
+                archive_target_path="/qa/dst/TimeoutShow [tmdbid=2001]/Season 1",
                 total_episodes=5, local_episode_count=3,
                 recognized_episodes_json="[1, 2, 3]", missing_episodes_json="[4, 5]",
                 status="download_needed", status_detail="缺 4, 5 集", season_finished=True,
@@ -358,7 +359,7 @@ class GapFillPersistenceAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         )
         cd2 = StubCD2({
             **_show_tree("/qa/src/TimeoutShow [tmdbid=2001]", "TimeoutShow", 1, [1, 2, 3]),
-            "/qa/dst/TimeoutShow/Season 1": [],
+            "/qa/dst/TimeoutShow [tmdbid=2001]/Season 1": [],
         })
 
         with patch.object(download_service, "MoviePilotClient", return_value=mp), \
@@ -404,11 +405,11 @@ class GapFillPersistenceAcceptanceTests(unittest.IsolatedAsyncioTestCase):
             async with async_session() as db:
                 await download_service.execute_gap_fill_download(["rec_to"], db, batch_run_id="b_to2")
 
-        cd2.tree["/qa/dst"] = [{"name": "TimeoutShow", "path": "/qa/dst/TimeoutShow", "isDirectory": True, "size": 0}]
-        cd2.tree["/qa/dst/TimeoutShow"] = [{"name": "Season 1", "path": "/qa/dst/TimeoutShow/Season 1", "isDirectory": True, "size": 0}]
-        cd2.tree["/qa/dst/TimeoutShow/Season 1"] = [
-            {"name": "TimeoutShow.S01E04.mkv", "path": "/qa/dst/TimeoutShow/Season 1/TimeoutShow.S01E04.mkv", "isDirectory": False, "size": 1_000_000_000},
-            {"name": "TimeoutShow.S01E05.mkv", "path": "/qa/dst/TimeoutShow/Season 1/TimeoutShow.S01E05.mkv", "isDirectory": False, "size": 1_000_000_000},
+        cd2.tree["/qa/dst"] = [{"name": "TimeoutShow [tmdbid=2001]", "path": "/qa/dst/TimeoutShow [tmdbid=2001]", "isDirectory": True, "size": 0}]
+        cd2.tree["/qa/dst/TimeoutShow [tmdbid=2001]"] = [{"name": "Season 1", "path": "/qa/dst/TimeoutShow [tmdbid=2001]/Season 1", "isDirectory": True, "size": 0}]
+        cd2.tree["/qa/dst/TimeoutShow [tmdbid=2001]/Season 1"] = [
+            {"name": "TimeoutShow.S01E04.mkv", "path": "/qa/dst/TimeoutShow [tmdbid=2001]/Season 1/TimeoutShow.S01E04.mkv", "isDirectory": False, "size": 1_000_000_000},
+            {"name": "TimeoutShow.S01E05.mkv", "path": "/qa/dst/TimeoutShow [tmdbid=2001]/Season 1/TimeoutShow.S01E05.mkv", "isDirectory": False, "size": 1_000_000_000},
         ]
         with patch.object(mp_mod, "MoviePilotClient", return_value=mp), \
              patch.object(cd2_mod, "CloudDrive2Client", return_value=cd2):
