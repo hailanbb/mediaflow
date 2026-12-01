@@ -1,12 +1,29 @@
 # MediaFlow「订阅清理」剧集智能治理需求与交互方案
 
-现行落地稿 · 2026-11-24 · MediaFlow **`v2.5.72`**（沿用并全面升级自 v2.5.39 评审稿）· 已连接 MoviePilot v2.15.6 与 CloudDrive2。
+现行版本 `v2.6.1` · 2026-12-02。此前实盘记录与环境版本见下文各期核查日期。
 
-本文针对「MoviePilot 运维 → 订阅清理（剧集 / 电影）→ 电视剧」规范现行生效的诊断口径、CD2 实盘核验、多维短剧识别、断更联动补缺、异常特征治理、电视剧/电影独立分轨查询、差异化「仅退订 / 退订+删源」、CD2 实盘路径直出与批量补缺对齐规范。**第 0 节为 v2.5.63 ~ v2.5.72 现行最高优先级生效规范**；第 1 ~ 11 节完整保留 v2.5.39 原始实盘调研基线与长期自动治理远景作为参考。
+本文针对「MoviePilot 运维 → 订阅清理（剧集 / 电影）→ 电视剧」规范现行生效的诊断口径、CD2 实盘核验、多维短剧识别、断更联动补缺、异常特征治理、电视剧/电影独立分轨查询、差异化「仅退订 / 退订+删源」、CD2 实盘路径直出与批量补缺对齐规范。本次变更见「v2.6.1 运维交互」，第 0 节记录此前已上线的基础行为；第 1 ~ 11 节完整保留 v2.5.39 原始实盘调研基线与长期自动治理远景作为参考。
 
 ---
 
-## 0. v2.5.63 ~ v2.5.72 修订落地与现行生效规范（最高优先级）
+## v2.6.1 运维交互
+
+### 剧集资源与退订的判断
+
+进入电视剧页先读取本地快照。点击「查询最新订阅数据」后，按剧集和季核对库存，再查询候选资源。同一订阅 ID 换了作品、同一作品换季、电影与剧集共用数字 TMDB ID，都需要重新核验。复用可下载方案还要求核验在四小时内，当前库存、站点配置与选种条件匹配，且该季未出现在本轮读到的下载队列中。
+
+| 梳理结果 | 用户可执行的操作 |
+| --- | --- |
+| 可补缺资源 | 核对缺集与覆盖集后勾选推送。提交前再读活跃下载队列，队列不可读时提示重试。 |
+| 本轮无合格资源 | 核对站点结果与该季库存后决定是否退订。下次主动查询会重新搜索。 |
+| 待核实 | 类别站点暂停、未就绪或下载队列不可读时暂停该项检索。 查看原因。如缺少识别信息、站点异常、旧缓存已过期，重新查询后再决定。 |
+| 已在下载 | 等待下载或入库，下次查询复核队列。 |
+
+特别篇与季号缺失的订阅进入待核实，需要先核对对应的集清单。资源梳理弹窗中的批量退订仅取消 MP 订阅。分类清理入口若涉及源季目录，须另行核对其预览范围。当前库存为零只描述文件数量，资源状态来自站点检索。验收时可复用一个订阅 ID，先查第一季、再切第二季，确认第一季的退订候选和种子都不会出现在第二季。
+
+手动按片名或 TMDB ID 搜索时，资源下载页显示至多 50 条候选。选择电影或剧集类型可精确查询对应 ID。手动推送只提交选中的资源，页面以 MoviePilot 的接收回执显示成功或失败。
+
+## 0. v2.5.63 ~ v2.5.72 落地记录
 
 > **零回归隔离红线**：本模块所有新增与优化严格收口在订阅治理域（`subscription_cleaner.py`、`subscription_cd2_index.py`、`subscription_governance_service.py`、`app/api/moviepilot.py` 订阅路由及 `frontend/index.html` 订阅视图），**不改动**初检引擎、五模块归档与清源、补缺核心及任何数据库表结构（快照与缓存统一持久化至既有 `metadata_cache` 表）。
 
@@ -316,6 +333,6 @@ DoubanRank 的公开实现通过标题加豆瓣 ID 组成同步历史键，因�
 ## 11. 核查依据与文档关联
 
 - 本地实现与页面依据：[订阅诊断引擎](app/core/subscription_cleaner.py)、[CD2 实盘索引](app/services/subscription_cd2_index.py)、[订阅统一采集与补缺服务](app/services/subscription_governance_service.py)、[订阅操作服务](app/services/subscription_service.py)、[MoviePilot 接口](app/api/moviepilot.py)、[MP 客户端](app/clients/moviepilot.py)、[前端页面](frontend/index.html)、[专项测试](tests/test_v2563_subscription_governance.py)。
-- 相邻需求及历史设计：[电影订阅智能清理方案](MediaFlow电影订阅智能清理需求与交互方案-v2.5.69.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.5.83.md)、[订阅与综艺改进](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)、[连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.0.md)、[缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.0.md)、[异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.0.md)。
+- 相邻需求及历史设计：[电影订阅智能清理方案](MediaFlow电影订阅智能清理需求与交互方案-v2.6.1.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.1.md)、[订阅与综艺改进](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)、[连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.0.md)、[缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.0.md)、[异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.0.md)。
 - 上游版本依据：[v2.15.6 订阅模型](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/db/models/subscribe.py)、[响应计数与写入字段](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/schemas/subscribe.py)、[订阅执行与完成](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/chain/subscribe.py)、[订阅 API](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/api/endpoints/subscribe.py)。
 - 来源插件与开源参考：[DoubanRank 实现](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/plugins.v2/doubanrank/__init__.py)、[PlayletCategory 短剧分类参考](https://github.com/jxxghp/MoviePilot-Plugins)、[v2 插件清单](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/package.v2.json)。

@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, Literal
 
 from app.database import get_db
 from app.schemas.common import StatusResponse
@@ -185,9 +185,9 @@ async def trigger_unified_subscriptions_query(
     from app.services.subscription_governance_service import start_unified_subscription_query
     search_res = True if body is None else bool(body.search_resources)
     reuse_cache = True if body is None else bool(body.reuse_resource_cache)
-    req_media_type = (body.media_type.lower() if body and body.media_type else "all").strip()
+    req_media_type = body.media_type.strip().lower() if body else "all"
     if req_media_type not in ("all", "tv", "movie"):
-        req_media_type = "all"
+        raise HTTPException(status_code=422, detail="查询范围必须为 tv、movie 或 all")
     return start_unified_subscription_query(
         async_session,
         media_type=req_media_type,
@@ -1295,21 +1295,27 @@ async def repair_transfer(
 # ---------- 资源搜索与下载 ----------
 
 class _SearchRequest(BaseModel):
-    keyword: str
+    keyword: str = ""
+    media_type: Literal["tv", "movie"] = "tv"
     tmdb_id: int | None = None
     season: int | None = None
 
 
 @router.post("/search-resources")
 async def search_resources(body: _SearchRequest) -> list[dict]:
-    """搜索 PT 资源。"""
+    """按关键词或指定媒体类型的 TMDB ID 搜索 PT 资源。"""
+    if body.tmdb_id is not None and body.tmdb_id <= 0:
+        raise HTTPException(status_code=422, detail="TMDB ID 必须是正整数")
+    if body.tmdb_id is None and not body.keyword.strip():
+        raise HTTPException(status_code=422, detail="请输入搜索关键词或 TMDB ID")
     _check_mp_configured()
     mp = MoviePilotClient()
     try:
         results = await mp.search_resources(
             tmdb_id=body.tmdb_id,
             season=body.season,
-            title=body.keyword,
+            title=body.keyword.strip(),
+            media_type=body.media_type,
         )
         return results[:50]  # 限制返回数量
     except Exception as e:
@@ -1323,7 +1329,7 @@ class _DownloadRequest(BaseModel):
     download_url: str
     media_info: dict | None = None
     torrent_info: dict | None = None
-    clean_transfer_history: bool = True
+    clean_transfer_history: bool = False
     season: int | None = None
     episodes: list[int] | None = None
     show_title: str | None = None
@@ -1331,15 +1337,19 @@ class _DownloadRequest(BaseModel):
 
 @router.post("/download", response_model=StatusResponse)
 async def download_resource(body: _DownloadRequest) -> StatusResponse:
-    """提交资源下载（默认在下载前自动清理重叠的媒体整理历史，确保入库不被跳过）。"""
+    """推送用户选中的资源，可在确认接收后按指定集号清理整理历史。"""
     _check_mp_configured()
     mp = MoviePilotClient()
     try:
         media = body.media_info or {"title": body.title}
         torrent = body.torrent_info or {"title": body.title, "enclosure": body.download_url}
 
+        reply = await mp.submit_download(media, torrent)
+        if not isinstance(reply, dict) or reply.get("success") is not True:
+            detail = reply.get("message") if isinstance(reply, dict) else None
+            return StatusResponse(ok=False, message=detail or "MoviePilot 未确认接收，请先检查下载队列")
         cleared_count = 0
-        if body.clean_transfer_history:
+        if body.clean_transfer_history and body.episodes:
             # 提取剧名、季、集
             raw_title = body.show_title or media.get("title") or body.title
             clean_title = re.sub(r"\[tmdbid[=:]\d+\]", "", str(raw_title), flags=re.I)
@@ -1363,16 +1373,15 @@ async def download_resource(body: _DownloadRequest) -> StatusResponse:
                     c_res = await mp.clear_transfer_history_for_episodes(
                         title=clean_title,
                         season=target_season,
-                        episodes=set(body.episodes) if body.episodes else None,
+                        episodes=set(body.episodes),
                     )
                     cleared_count = c_res.get("cleared_count", 0)
                 except Exception as ce:
-                    log.warning("下载前自动清理转移历史失败（不阻断下载）: %s", ce)
+                    log.warning("下载已接收，清理转移历史失败（不阻断下载）: %s", ce)
 
-        await mp.submit_download(media, torrent)
-        msg = "下载任务已提交"
+        msg = "MoviePilot 已接收下载任务"
         if cleared_count > 0:
-            msg += f"（已前置仅清理 {cleared_count} 条旧整理记录，确保新剧集正常入库）"
+            msg += f"（已清理所选集的 {cleared_count} 条旧整理记录）"
         return StatusResponse(ok=True, message=msg)
     except Exception as e:
         return StatusResponse(ok=False, message=f"下载失败: {e}")

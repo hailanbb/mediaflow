@@ -1,12 +1,29 @@
 # MediaFlow「订阅清理」电影智能治理需求与交互方案
 
-现行落地稿 · 2026-11-24 · MediaFlow **`v2.5.72`**（沿用并全面升级自 v2.5.40 评审稿）· 已连接 MoviePilot v2.15.6 与 CloudDrive2。
+现行版本 `v2.6.1` · 2026-12-02。此前实盘记录与环境版本见下文各期核查日期。
 
-本文对应「MoviePilot 运维 → 订阅清理（剧集 / 电影）→ 电影」。与《[剧集订阅智能清理需求与交互方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.5.72.md)》共用独立分轨三阶段采集引擎、CD2 实盘核验索引、诚实批量进度状态机、CD2 实盘路径一键复制与高性能页面交互框架，并独立定义电影专属的 CD2 入库核验、老片死种补缺、发行阶段保护与异常特征清理规则。**第 0 节为 v2.5.63 ~ v2.5.72 现行最高优先级生效规范**；第 1 ~ 11 节保留 v2.5.40 原始实盘调研基线与长期自动治理远景作为参考。
+本文对应「MoviePilot 运维 → 订阅清理（剧集 / 电影）→ 电影」。与《[剧集订阅智能清理需求与交互方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.1.md)》共用独立分轨三阶段采集引擎、CD2 实盘核验索引、诚实批量进度状态机、CD2 实盘路径一键复制与高性能页面交互框架，并独立定义电影专属的 CD2 入库核验、老片死种补缺、发行阶段保护与异常特征清理规则。本次变更见「v2.6.1 运维交互」，第 0 节记录此前已上线的基础行为；第 1 ~ 11 节保留 v2.5.40 原始实盘调研基线与长期自动治理远景作为参考。
 
 ---
 
-## 0. v2.5.63 ~ v2.5.72 修订落地与现行生效规范（最高优先级）
+## v2.6.1 运维交互
+
+### 电影尚未入库时如何处理
+
+先检查电影的发行保护与 CD2 入库结论，再看本轮站点能否提供合格资源。同名或同号剧集、被重复使用的订阅 ID、缺失媒体识别资料，均不能为这部电影提供有效的推送或退订依据。电影退订保留已下载的影片。
+
+| 页面显示 | 判断和操作 |
+| --- | --- |
+| 可补缺资源 | 查看片名、年份及选中的资源。提交前核对下载队列，作品已在下载则跳过，队列读取失败时提示重试。 |
+| 本轮无合格资源 | 表示本轮所查站点未提供通过筛选的资源。用户可选退订或保留订阅，下一次主动查询重新检索。 |
+| 待核实 | 类别站点暂停、未就绪或下载队列不可读时暂停该项检索。 查看识别失败、搜索异常或缓存过期等原因。此页只提供诊断信息。 |
+| 已在下载 | 等待队列回执与入库更新。 |
+
+可下载方案的复用期限为四小时，仍须匹配当前订阅、电影 TMDB ID、站点与选种条件。读取订阅清单失败时保留上次快照。验收时分别模拟「成功返回空列表」与「上游业务失败」，只有前者可生成空订阅快照。再用同一数字 TMDB ID 的电视剧和电影验证结果隔离。
+
+手动按片名或 TMDB ID 搜索时，资源下载页显示至多 50 条候选。选择电影或剧集类型可精确查询对应 ID。手动推送只提交选中的资源，页面以 MoviePilot 的接收回执显示成功或失败。
+
+## 0. v2.5.63 ~ v2.5.72 落地记录
 
 > **零回归隔离红线**：本模块改动严格收口在订阅治理域（`subscription_cleaner.py`、`subscription_cd2_index.py`、`subscription_governance_service.py`、`app/api/moviepilot.py` 订阅路由及 `frontend/index.html` 订阅视图），**不改动**初检、五模块归档与清源、补缺核心及数据库表结构。
 
@@ -240,5 +257,5 @@ MP last_update 为空时不代填“无进展 60 天”。可用下载/整理历
 ## 11. 核查范围与依据
 
 - 本地代码与页面依据：[订阅诊断引擎](app/core/subscription_cleaner.py)、[CD2 实盘索引](app/services/subscription_cd2_index.py)、[订阅统一采集与补缺服务](app/services/subscription_governance_service.py)、[订阅操作服务](app/services/subscription_service.py)、[MP API](app/api/moviepilot.py)、[MP 客户端](app/clients/moviepilot.py)、[TMDB 客户端](app/clients/tmdb.py)、[前端页面](frontend/index.html)、[专项测试](tests/test_v2563_subscription_governance.py)、[基础测试](tests/test_moviepilot.py)。
-- 共用流程与既有需求：[剧集订阅智能清理方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.5.69.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.5.83.md)、[订阅清理历史改进](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)。
+- 共用流程与既有需求：[剧集订阅智能清理方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.1.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.1.md)、[订阅清理历史改进](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)。
 - 外部契约：[MP v2.15.6 媒体库接口](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/api/endpoints/mediaserver.py)、[订阅模型与状态](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/db/models/subscribe.py)、[订阅写入接口](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/api/endpoints/subscribe.py)、[TMDB 电影发行日期](https://developer.themoviedb.org/reference/movie-release-dates)。

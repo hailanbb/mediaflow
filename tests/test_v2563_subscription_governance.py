@@ -54,6 +54,82 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.now = datetime(2026, 11, 22, 12, 0, 0)
 
+    async def test_resource_identity_expiry_and_missing_audit(self):
+        from app.services import subscription_governance_service as service
+        entry = {"id": 7, "tmdb_id": 88, "season": 2, "media_type": "tv", "audit_status": "no_resource"}
+        store = {}
+        service._store_item_in_resource_cache(store, entry)
+        key = dict(sub_id=7, tmdb_id=88, season=2, media_type="tv")
+        self.assertEqual(service._lookup_item_in_resource_cache(store, **key)["audit_status"], "no_resource")
+        for changed in [dict(season=None), dict(season=0), dict(season="待查"), dict(season=1), dict(media_type="movie"), dict(tmdb_id=99), dict(sub_id=8)]:
+            self.assertIsNone(service._lookup_item_in_resource_cache(store, **{**key, **changed}))
+        store["id:7"]["checked_at"] = "2000-01-01 12:00:00"
+        self.assertEqual(service._lookup_item_in_resource_cache(store, **key)["audit_status"], "unchecked")
+        store["id:7"]["reason"] = "旧缓存缺少有效的 TMDB/媒体识别信息"
+        self.assertTrue(service._sanitize_poisoned_resource_cache(store))
+        self.assertEqual(store["id:7"]["audit_status"], "unchecked")
+        async with async_session() as db:
+            with patch.object(service, "MoviePilotClient") as mp:
+                res = await service.execute_batch_subscription_gap_fill(db, audit_id="expired", sub_ids=[7])
+                self.assertFalse(res["ok"])
+                mp.assert_not_called()
+
+    async def test_manual_download_only_cleans_requested_episodes_after_acceptance(self):
+        from app.api import moviepilot as api
+        mp = AsyncMock()
+        mp.search_resources.return_value = []
+        mp.clear_transfer_history_for_episodes.return_value = {"cleared_count": 1}
+        body = dict(title="测试剧集 S01", show_title="测试剧集", download_url="mock", season=1)
+        with patch.object(api, "MoviePilotClient", return_value=mp), patch.object(api, "_check_mp_configured"):
+            await api.search_resources(api._SearchRequest(keyword="", tmdb_id=123, media_type="movie"))
+            mp.search_resources.assert_awaited_once_with(tmdb_id=123, season=None, title="", media_type="movie")
+            for reply in ({"success": False, "message": "拒绝"}, {}, None):
+                mp.submit_download.return_value = reply
+                result = await api.download_resource(api._DownloadRequest(**body, episodes=[1], clean_transfer_history=True))
+                self.assertFalse(result.ok)
+            mp.submit_download.return_value = {"success": True}
+            for fields in ({}, {"episodes": [1]}, {"clean_transfer_history": True}):
+                self.assertTrue((await api.download_resource(api._DownloadRequest(**body, **fields))).ok)
+            mp.clear_transfer_history_for_episodes.assert_not_awaited()
+            result = await api.download_resource(api._DownloadRequest(**body, episodes=[2], clean_transfer_history=True))
+            self.assertTrue(result.ok)
+            mp.clear_transfer_history_for_episodes.assert_awaited_once_with(title="测试剧集", season=1, episodes={2})
+
+    async def test_paused_sites_or_unreadable_queue_are_not_negative_results(self):
+        from app.services import subscription_governance_service as service
+        import asyncio
+        for queue, ready, expected in [([], False, "skipped"), (None, True, "error")]:
+            mp = AsyncMock()
+            item = await service._audit_single_subscription_item(
+                {"id": 7, "name": "测试电影", "type": "电影", "tmdbid": 42}, mp=mp, tmdb=AsyncMock(),
+                category_plans={"non_anime": {"ready": ready, "reason": "该类别暂停补缺"}},
+                active_downloads=queue, sem=asyncio.Semaphore(1), is_aborted_fn=lambda: False,
+                min_seeders=1, tier_ratio=0.5, min_slack=0, min_resolution="", require_chinese=False,
+            )
+            self.assertEqual(item["audit_status"], expected)
+            mp.search_resources.assert_not_awaited()
+
+    async def test_mp_list_contracts_and_unreadable_download_queue(self):
+        from app.clients.moviepilot import MoviePilotClient
+        from app.services import subscription_governance_service as service
+        client = MoviePilotClient.__new__(MoviePilotClient)
+        for endpoint in (client.list_subscriptions, client.get_transfer_queue, client.get_active_downloads):
+            for response in ([], {"success": True, "data": []}):
+                client._get = AsyncMock(return_value=response)
+                self.assertEqual(await endpoint(), [])
+            for response in ({"success": False, "data": []}, {"unknown": []}, [None]):
+                client._get = AsyncMock(return_value=response)
+                with self.assertRaises(RuntimeError):
+                    await endpoint()
+        job = {"items": [{"id": 7, "media_type": "movie", "audit_status": "downloadable", "_selected_payloads": [{}]}]}
+        mp = AsyncMock()
+        mp.get_active_downloads.side_effect = RuntimeError("offline")
+        async with async_session() as db:
+            with patch.dict(service._audit_jobs, {"job7": job}), patch.object(service, "MoviePilotClient", return_value=mp):
+                result = await service.execute_batch_subscription_gap_fill(db, audit_id="job7", sub_ids=[7])
+        self.assertEqual(result["pushed_count"], 0)
+        mp.submit_download.assert_not_awaited()
+
     async def asyncSetUp(self):
         import app.services.subscription_cd2_index as cd2_idx
         import app.services.subscription_governance_service as sub_gov
@@ -987,7 +1063,6 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
         self.assertIn('loading="lazy"', html)
         self.assertIn('decoding="async"', html)
         self.assertIn("_syncModalCheckboxDom", html)
-        self.assertIn("else if (!reloaded)", html)
 
     async def test_16_batch_delete_cleanup_source_and_label_rename(self):
         from unittest.mock import AsyncMock, patch
@@ -1556,7 +1631,7 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
             sgs._memory_resource_cache = None
 
             healed = await sgs.load_resource_audit_cache(db)
-            self.assertEqual(healed["id:6725"]["audit_status"], "no_resource")
+            self.assertEqual(healed["id:6725"]["audit_status"], "unchecked")
             self.assertEqual(healed["id:6725"]["_selected_payloads"], [])
             res_blocked = await sgs.execute_batch_subscription_gap_fill(db, audit_id="unified", sub_ids=[6725])
             self.assertFalse(res_blocked["ok"])

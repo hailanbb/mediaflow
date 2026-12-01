@@ -1,6 +1,8 @@
 """媒体整理智能修复全矩阵自动化测试套件 (v2.5.66 完整闭环，覆盖 R01–R33 验收场景)。"""
 
 import json
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 import os
 import posixpath
 import sys
@@ -35,6 +37,7 @@ from app.services.transfer_repair_service import (
     get_repair_summary,
     recheck_single_item,
     reset_baseline,
+    run_transfer_repair_tick,
     scan_new_failures,
     update_item_plan_choice,
     verify_repair_item,
@@ -440,6 +443,109 @@ class TestTransferRepairEngine(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ver_res["ok"])
         self.assertEqual(ver_res["status"], "resolved")
         self.assertIn("伴随字幕", ver_res["message"])
+
+    async def test_queue_summary_distinguishes_error_and_empty_groups(self):
+        mp = MockMoviePilotClientV2(queue_items=[{"media": {}, "tasks": []}])
+        self.db.add(TransferRepairItem(id="spent", status="exhausted", source_path="/src/a"))
+        await self.db.commit()
+        summary = await get_repair_summary(self.db, mp)
+        self.assertEqual((summary["mp_queue_status"], summary["mp_queue_count"]), ("ready", 0))
+        self.assertEqual(summary["counts"]["pending"], (await get_repair_items(self.db))["total"])
+        mp.get_transfer_queue = AsyncMock(side_effect=RuntimeError("offline"))
+        summary = await get_repair_summary(self.db, mp)
+        self.assertEqual((summary["mp_queue_status"], summary["mp_queue_count"]), ("unavailable", None))
+
+    async def test_due_retry_rechecks_storage_before_auto_execution(self):
+        mp = MockMoviePilotClientV2(offline_storages={"local"})
+        baseline = await get_or_create_baseline(self.db, mp)
+        baseline.is_enabled = False
+        baseline.auto_repair_enabled = True
+        baseline.baseline_status = "active"
+        old = datetime.now(timezone.utc) - timedelta(minutes=5)
+        item = TransferRepairItem(id="retry", source_path="/src/s01e03.mkv", status="waiting_environment",
+                                  next_retry_at=old, retry_count=1, raw_error="存储不可达")
+        self.db.add(item)
+        await self.db.commit()
+        result = await run_transfer_repair_tick(self.db, mp)
+        self.assertEqual(result["auto_executed"], 0)
+        self.assertEqual(item.status, "waiting_environment")
+        self.assertGreater(item.next_retry_at, old)
+        mp.list_storage_dir = AsyncMock(wraps=mp.list_storage_dir)
+        await run_transfer_repair_tick(self.db, mp)
+        mp.list_storage_dir.assert_not_awaited()
+        self.assertEqual(mp.manual_transfer_calls, [])
+
+    async def test_ambiguous_submission_is_never_automatically_resent(self):
+        mp = MockMoviePilotClientV2(execute_response={"message": "pending"},
+                                    storage_dirs={("local", "/src"): [{"name": "show.mkv", "size": 1024}]})
+        baseline = await get_or_create_baseline(self.db, mp)
+        baseline.is_enabled = False
+        baseline.auto_repair_enabled = True
+        baseline.baseline_status = "active"
+        item = TransferRepairItem(id="unknown", source_path="/src/show.mkv", title="测试", media_type="tv",
+                                  tmdb_id=11, season_number=2, episode_numbers_json="[8]", status="ready")
+        self.db.add(item)
+        await self.db.commit()
+        res = await run_transfer_repair_tick(self.db, mp)
+        self.assertEqual(res["auto_executed"], 1)
+        self.assertEqual((item.status, item.retry_count), ("verifying", 0))
+        await run_transfer_repair_tick(self.db, mp)
+        self.assertEqual(sum(not call.get("preview") for call in mp.manual_transfer_calls), 1)
+
+    async def test_verification_history_compares_each_subtitle_and_rejects_unsubmitted(self):
+        src = "/src/Show.E01.mkv"
+        dest = "/library/新片名.mkv"
+        mp = MockMoviePilotClientV2(
+            history_records=[{"id": 2, "status": True, "title": "Show", "src": src, "dest": dest}],
+            storage_dirs={("local", "/library"): [
+                {"name": "新片名.mkv", "size": 500 * 1024**2}, {"name": "新片名.zh.srt"},
+            ]},
+        )
+        item = TransferRepairItem(id="two-subs", source_path=src, title="Show", status="needs_confirmation",
+                                  evidence_json=json.dumps({"companion_subtitles": [
+                                      {"name": "Show.E01.zh.srt"}, {"name": "Show.E01.en.srt"}]}))
+        self.db.add(item)
+        await self.db.commit()
+        self.assertFalse((await verify_repair_item(self.db, mp, item.id))["ok"])
+        self.assertEqual(item.status, "needs_confirmation")
+        item.status = "submitted"
+        await self.db.commit()
+        result = await verify_repair_item(self.db, mp, item.id)
+        self.assertTrue(result["verification"]["stages"]["mp_history_matched"])
+        self.assertFalse(result["verification"]["stages"]["subtitles_verified"])
+        self.assertIn("Show.E01.en.srt", result["message"])
+        self.assertNotIn("zh.srt", result["message"])
+        self.assertEqual(item.status, "resolved")
+        closed_at = item.resolved_at
+        await verify_repair_item(self.db, mp, item.id)
+        self.assertEqual(item.resolved_at, closed_at)
+        self.assertEqual(mp.manual_transfer_calls, [])
+
+    async def test_restart_fair_verification_shares_only_one_round_of_reads(self):
+        old = datetime.now(timezone.utc) - timedelta(minutes=30)
+        mp = MockMoviePilotClientV2(storage_dirs={("local", "/library"): [{"name": "other"}]})
+        baseline = await get_or_create_baseline(self.db, mp)
+        baseline.is_enabled = baseline.auto_repair_enabled = False
+        for i in range(21):
+            self.db.add(TransferRepairItem(
+                id=f"item-{i:02d}", source_path=f"/src/{i}.mkv", target_path=f"/library/{i}.mkv",
+                title="同一作品", status="submitted", submitted_at=old, updated_at=old,
+            ))
+        await self.db.commit()
+        self.db.expunge_all()
+        mp.list_storage_dir = AsyncMock(wraps=mp.list_storage_dir)
+        mp.get_transfer_history_paginated = AsyncMock(wraps=mp.get_transfer_history_paginated)
+        result = await run_transfer_repair_tick(self.db, mp)
+        self.assertEqual(result["verified"], 20)
+        self.assertEqual(mp.list_storage_dir.await_count, 1)
+        self.assertEqual(mp.get_transfer_history_paginated.await_count, 1)
+        self.assertEqual((await self.db.get(TransferRepairItem, "item-20")).status, "submitted")
+        await run_transfer_repair_tick(self.db, mp)
+        last = await self.db.get(TransferRepairItem, "item-20")
+        self.assertEqual(last.status, "verifying")
+        self.assertIn("15 分钟", last.main_block_reason)
+        self.assertEqual(mp.list_storage_dir.await_count, 2)
+        self.assertEqual(mp.get_transfer_history_paginated.await_count, 2)
 
     async def test_queue_flatten_and_rule_reuse_recheck(self):
         """测试嵌套 MP 队列展开与规则保存后重诊断命中 (R24)。"""

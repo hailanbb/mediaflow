@@ -20,6 +20,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.1 MoviePilot 运维页与手动下载回执", "cmd": ["node", "tests/test_v261_moviepilot_ui.js"], "type": "node"},
     {"name": "v2.6.0 归档和清理计划、连载与回执恢复", "cmd": [sys.executable, "tests/test_v260_archive_plans.py"], "type": "python"},
     {"name": "v2.6.0 季清单预取和整季包取证", "cmd": [sys.executable, "tests/test_season_query_and_pack_evidence.py"], "type": "python"},
     {"name": "v2.6.0 前端预览、计数与订阅预选", "cmd": ["node", "tests/test_v260_workflow_ui.js"], "type": "node"},

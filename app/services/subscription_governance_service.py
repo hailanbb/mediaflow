@@ -159,6 +159,11 @@ def _prune_old_audits() -> None:
             _audit_tasks.pop(aid, None)
 
 
+def _subscription_season(value: Any) -> int | None:
+    raw = str(value).strip()
+    return int(raw) if raw.isdecimal() and len(raw) < 8 else None
+
+
 def _resource_cache_keys_for_sub(
     *,
     sub_id: int | str | None,
@@ -172,7 +177,7 @@ def _resource_cache_keys_for_sub(
     tid = str(tmdb_id or "").strip()
     if tid and tid != "None":
         mt = (media_type or "tv").strip().lower()
-        sn = int(season or 0) if mt == "tv" else 0
+        sn = _subscription_season(season) if mt == "tv" else 0
         keys.append(f"tmdb:{mt}:{tid}:{sn}")
     return keys
 
@@ -194,9 +199,14 @@ def _sanitize_poisoned_resource_cache(cache_data: dict[str, Any]) -> bool:
     """自愈清理历史缺少 media_info 的脏 downloadable 缓存，避免 UI 误显示异片资源及触发 500。"""
     changed = False
     for k, v in list(cache_data.items()):
-        if isinstance(v, dict) and v.get("audit_status") == "downloadable" and not _has_valid_download_payloads(v):
+        if not isinstance(v, dict):
+            continue
+        status = v.get("audit_status")
+        reason = str(v.get("reason") or "")
+        legacy_error = status == "no_resource" and ("media_info 为空" in reason or reason.startswith("旧缓存缺少"))
+        if legacy_error or (status == "downloadable" and not _has_valid_download_payloads(v)):
             clean_v = dict(v)
-            clean_v["audit_status"] = "no_resource"
+            clean_v["audit_status"] = "unchecked"
             clean_v["selected_torrents"] = []
             clean_v["_selected_payloads"] = []
             clean_v["plan_summary"] = ""
@@ -318,12 +328,27 @@ def _lookup_item_in_resource_cache(
     tmdb_id: int | str | None,
     season: int | None,
 ) -> dict[str, Any] | None:
-    for k in _resource_cache_keys_for_sub(
+    expected = _resource_cache_keys_for_sub(
         sub_id=sub_id, media_type=media_type, tmdb_id=tmdb_id, season=season
-    ):
-        hit = cache_data.get(k)
-        if isinstance(hit, dict):
-            return hit
+    )
+    for key in expected:
+        hit = cache_data.get(key)
+        if not isinstance(hit, dict) or (media_type and hit.get("media_type") != media_type):
+            continue
+        identity = _resource_cache_keys_for_sub(
+            sub_id=hit.get("id"), media_type=hit.get("media_type"),
+            tmdb_id=hit.get("tmdb_id"), season=hit.get("season"),
+        )
+        if media_type == "tv" and not _subscription_season(season) and hit.get("audit_status") in ("no_resource", "downloadable"):
+            continue
+        if not all(part in identity for part in expected):
+            continue
+        if media_type and not tmdb_id and hit.get("tmdb_id"):
+            continue
+        if hit.get("audit_status") in ("no_resource", "downloadable") and not _is_downloadable_cache_fresh(hit):
+            return {**hit, "audit_status": "unchecked", "selected_torrents": [], "_selected_payloads": [],
+                    "plan_summary": "", "reason": "资源核验已过期，请重新查询所选站点"}
+        return hit
     return None
 
 
@@ -580,7 +605,6 @@ async def get_cached_or_empty_subscriptions_payload(
 ) -> dict[str, Any]:
     """仅读取本地持久化快照（进入订阅清理页面时调用，绝不触发外部请求）。"""
     snap = await load_unified_snapshot(db)
-    res_cache = await load_resource_audit_cache(db)
     if not snap:
         empty_stats = {
             "total": 0,
@@ -621,7 +645,8 @@ async def get_cached_or_empty_subscriptions_payload(
         }
 
     # 将最新的站点资源缓存实时叠加到快照条目上
-    all_items = list(snap.get("subscriptions") or [])
+    res_cache = await load_resource_audit_cache(db)
+    all_items = [dict(item) for item in snap.get("subscriptions") or []]
     for item in all_items:
         cached_res = _lookup_item_in_resource_cache(
             res_cache,
@@ -630,13 +655,13 @@ async def get_cached_or_empty_subscriptions_payload(
             tmdb_id=item.get("tmdb_id"),
             season=item.get("season"),
         )
-        if cached_res:
-            item["resource_status"] = cached_res.get("audit_status") or "unchecked"
-            item["resource_plan_summary"] = cached_res.get("plan_summary") or cached_res.get("reason") or ""
-            item["resource_reason"] = cached_res.get("reason") or ""
-            item["resource_torrents"] = cached_res.get("selected_torrents") or []
-            item["resource_missing_episodes"] = cached_res.get("missing_episodes") or []
-            item["resource_checked_at"] = cached_res.get("checked_at")
+        cached_res = cached_res or {}
+        item["resource_status"] = cached_res.get("audit_status") or "unchecked"
+        item["resource_plan_summary"] = cached_res.get("plan_summary") or cached_res.get("reason") or ""
+        item["resource_reason"] = cached_res.get("reason") or ""
+        item["resource_torrents"] = cached_res.get("selected_torrents") or []
+        item["resource_missing_episodes"] = cached_res.get("missing_episodes") or []
+        item["resource_checked_at"] = cached_res.get("checked_at")
 
     overall, tv_stats, movie_stats = _recalculate_snapshot_stats(all_items)
     filtered_items = (
@@ -814,7 +839,7 @@ def _is_tv_season_in_active_downloads(
     active_downloads: list[dict[str, Any]],
     tmdb_id: str,
     title: str,
-    season: int,
+    season: int | None,
 ) -> bool:
     """检查指定剧集与季号是否已在 MoviePilot 活跃下载队列中（忽略已完成/纯做种任务）。"""
     title_cf = (title or "").strip().casefold()
@@ -864,7 +889,7 @@ def _is_tv_season_in_active_downloads(
 
 
 def _sanitize_audit_item_for_response(item: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in item.items() if k != "_selected_payloads"}
+    return {k: v for k, v in item.items() if not k.startswith("_")}
 
 
 async def _audit_single_subscription_item(
@@ -873,7 +898,7 @@ async def _audit_single_subscription_item(
     mp: MoviePilotClient,
     tmdb: TMDBClient,
     category_plans: dict[str, dict[str, Any]],
-    active_downloads: list[dict[str, Any]],
+    active_downloads: list[dict[str, Any]] | None,
     sem: asyncio.Semaphore,
     is_aborted_fn,
     min_seeders: int,
@@ -894,7 +919,7 @@ async def _audit_single_subscription_item(
     tid_num = int(tid_str) if tid_str.isdigit() else 0
     poster = str(sub.get("backdrop") or sub.get("poster") or "")
     is_movie = diag.media_type == "movie"
-    season = int(diag.season or 1) if not is_movie else None
+    season = _subscription_season(diag.season) if not is_movie else None
 
     base_item: dict[str, Any] = {
         "id": sid,
@@ -928,17 +953,21 @@ async def _audit_single_subscription_item(
         base_item["reason"] = "缺少有效 TMDB ID，无法精准匹配站点资源"
         return base_item
 
+    if not is_movie and not season:
+        base_item.update(audit_status="skipped", reason="特别篇或季号待核实，请核对季号与缺集清单")
+        return base_item
+    if active_downloads is None:
+        base_item.update(audit_status="error", reason="活跃下载队列读取失败，请恢复连接后重新查询")
+        return base_item
     cat = "anime" if _is_anime_subscription(sub) else "non_anime"
-    plan = category_plans.get(cat) or category_plans.get("non_anime") or {}
+    plan = category_plans.get(cat) or {}
     if not plan.get("ready"):
-        sites_param = None
-        allowed_site_ids = None
-        site_priority_map = {}
-    else:
-        sites_param = plan.get("sites_param")
-        ordered_ids = plan.get("active_ordered_ids") or []
-        allowed_site_ids = set(ordered_ids) if ordered_ids else None
-        site_priority_map = plan.get("site_priority_map") or {}
+        base_item.update(audit_status="skipped", reason=plan.get("reason") or "补缺站点尚未就绪，请核对站点设置")
+        return base_item
+    sites_param = plan.get("sites_param")
+    ordered_ids = plan.get("active_ordered_ids") or []
+    allowed_site_ids = set(ordered_ids) if ordered_ids else None
+    site_priority_map = plan.get("site_priority_map") or {}
 
     search_kwargs: dict[str, Any] = {"sites": sites_param} if sites_param else {}
 
@@ -984,7 +1013,7 @@ async def _audit_single_subscription_item(
                 if not best:
                     base_item["audit_status"] = "no_resource"
                     if not raw:
-                        base_item["reason"] = "已检索配置的补缺站点，全网未命中任何电影种子"
+                        base_item["reason"] = "本轮查询的站点未找到该电影的种子"
                     else:
                         base_item["reason"] = (
                             f"检索到 {len(raw)} 个原始结果，但无合格资源（最高做种 {max_s}，原因：{' / '.join(rej) or '不满足条件'}）"
@@ -1002,7 +1031,7 @@ async def _audit_single_subscription_item(
                     prefer_complete=True,
                 )
                 if not is_valid_download_payload(m_info, t_info):
-                    base_item["audit_status"] = "no_resource"
+                    base_item["audit_status"] = "error"
                     base_item["reason"] = "命中候选种子，但未能获取有效的 MoviePilot 媒体识别信息 (media_info 为空)"
                     return base_item
 
@@ -1134,7 +1163,7 @@ async def _audit_single_subscription_item(
                 if not selected_evals:
                     base_item["audit_status"] = "no_resource"
                     if not raw:
-                        base_item["reason"] = f"缺 {len(missing_eps)} 集，全网补缺站点未搜到 S{sn:02d} 种子"
+                        base_item["reason"] = f"缺 {len(missing_eps)} 集，本轮查询的站点未找到 S{sn:02d} 种子"
                     else:
                         top_rej = " / ".join(list(dict.fromkeys(rej))[:3]) or "未覆盖缺集或做种不足"
                         base_item["reason"] = (
@@ -1159,7 +1188,7 @@ async def _audit_single_subscription_item(
                     tv_payloads.append({"media_info": m_ev, "torrent_info": t_ev})
 
                 if not tv_payloads:
-                    base_item["audit_status"] = "no_resource"
+                    base_item["audit_status"] = "error"
                     base_item["reason"] = "命中候选剧集种子，但未能获取有效的 MoviePilot 媒体识别信息 (media_info 为空)"
                     return base_item
 
@@ -1297,7 +1326,9 @@ async def _run_unified_query_worker(
                     if (raw_tot is None or int(raw_tot) in (0, 99)) and not s.get("tmdb_season_episodes"):
                         tid_raw = str(s.get("tmdbid") or s.get("tmdb_id") or "").strip()
                         if tid_raw.isdigit():
-                            sn_val = int(s.get("season") or 1)
+                            sn_val = _subscription_season(s.get("season"))
+                            if not sn_val:
+                                continue
                             pair = (int(tid_raw), sn_val)
                             if pair not in seen_fix_pairs:
                                 seen_fix_pairs.add(pair)
@@ -1471,7 +1502,7 @@ async def _run_unified_query_worker(
                     category_plans[cat] = {"ready": False, "reason": f"站点规则解析失败: {exc}"}
             await db.commit()
 
-        active_downloads: list[dict[str, Any]] = []
+        active_downloads: list[dict[str, Any]] | None = None
         try:
             fetched = await mp.get_active_downloads()
             if isinstance(fetched, list):
@@ -1497,18 +1528,20 @@ async def _run_unified_query_worker(
                     tmdb_id=tid,
                     season=diag.season,
                 )
-            if cached_hit and cached_hit.get("audit_status") in (
-                "downloadable",
-                "no_resource",
-                "already_queued",
-                "skipped",
-            ):
-                # downloadable 含站点下载直链（部分 PT 站带短时效签名），超 TTL 或缺少有效 media_info 时强制重新搜种刷新
-                if cached_hit.get("audit_status") == "downloadable":
-                    if _is_downloadable_cache_fresh(cached_hit) and _has_valid_download_payloads(cached_hit):
-                        return cached_hit, False
-                elif not str(cached_hit.get("reason") or "").startswith("旧缓存缺少"):
-                    return cached_hit, False
+            plan = category_plans.get("anime" if _is_anime_subscription(sub) else "non_anime") or {}
+            policy = [plan.get("active_ordered_ids") or [], plan.get("sites_param"), min_seeders,
+                      tier_ratio, min_slack, min_resolution, require_chinese, diag.total_episodes,
+                      diag.completed_episodes, sorted(map(str, diag.cd2_episode_numbers or [])), diag.cd2_verified]
+            if active_downloads is None:
+                queued = True
+            elif diag.media_type == "movie":
+                queued = _is_movie_in_active_downloads(active_downloads, str(tid), diag.name)
+            else:
+                queued = _is_tv_season_in_active_downloads(active_downloads, str(tid), diag.name, _subscription_season(diag.season))
+            if (cached_hit and plan.get("ready") and not queued and cached_hit.get("_search_policy") == policy
+                    and cached_hit.get("audit_status") == "downloadable"
+                    and _has_valid_download_payloads(cached_hit)):
+                return cached_hit, False
 
             res_item = await _audit_single_subscription_item(
                 sub,
@@ -1524,6 +1557,8 @@ async def _run_unified_query_worker(
                 min_resolution=min_resolution,
                 require_chinese=require_chinese,
             )
+            if res_item:
+                res_item["_search_policy"] = policy
             return (res_item or None), True
 
         BATCH_SIZE = 3
@@ -1564,8 +1599,8 @@ async def _run_unified_query_worker(
                     ),
                 })
 
-            # 每完成 2 批网络搜寻或到达末尾时落盘并递增 snapshot_version
-            if (batch_network and (processed % 6 == 0 or start_idx + BATCH_SIZE >= total_targets)) or processed == total_targets:
+            # 中间结果每两批发布一次，末批由收尾统一持久化。
+            if batch_network and processed % 6 == 0 and start_idx + BATCH_SIZE < total_targets:
                 async with db_session_factory() as db:
                     await save_resource_audit_cache(db, res_cache)
                     await assemble_subscriptions_payload(
@@ -1685,7 +1720,7 @@ def get_batch_audit_status(audit_id: str) -> dict[str, Any] | None:
         "already_queued_count": len(already_queued),
         "downloadable_items": downloadable,
         "no_resource_items": no_resource,
-        "unverified_items": [x for x in items if x.get("audit_status") in ("skipped", "error")],
+        "unverified_items": [x for x in items if x.get("audit_status") in ("skipped", "error", "unchecked")],
         "already_queued_items": already_queued,
         "created_at": job["created_at"],
     }
@@ -1730,13 +1765,13 @@ async def _run_batch_audit_worker(
                     category_plans[cat] = {"ready": False, "reason": f"站点规则解析失败: {exc}"}
             await db.commit()
 
-        active_downloads: list[dict[str, Any]] = []
+        active_downloads: list[dict[str, Any]] | None = None
         try:
             fetched = await mp.get_active_downloads()
             if isinstance(fetched, list):
                 active_downloads = fetched
         except Exception as q_err:
-            log.warning("批量梳理获取 MP 下载队列失败（降级继续）: %s", q_err)
+            log.warning("批量梳理获取 MP 下载队列失败（条目待核实）: %s", q_err)
 
         for idx, sub in enumerate(target_subs):
             if job["aborted"]:
@@ -1871,27 +1906,31 @@ async def execute_batch_subscription_gap_fill(
     if not target_set:
         return {"ok": False, "message": "未勾选任何需要推送下载的作品"}
 
-    res_cache = await load_resource_audit_cache(db)
-    targets: list[dict[str, Any]] = []
-    snap = await load_unified_snapshot(db)
-    snap_map: dict[int, dict[str, Any]] = {}
-    if snap and isinstance(snap.get("subscriptions"), list):
-        for s in snap["subscriptions"]:
-            if s.get("id") is not None:
-                snap_map[int(s["id"])] = s
+    job = None
+    if audit_id and audit_id != "unified":
+        job = _audit_jobs.get(audit_id)
+        if not job:
+            return {"ok": False, "message": "本次梳理记录已失效，请重新梳理后推送"}
 
-    if audit_id and audit_id != "unified" and audit_id in _audit_jobs:
-        job = _audit_jobs[audit_id]
+    res_cache = await load_resource_audit_cache(db)
+    snap = await load_unified_snapshot(db)
+    snap_map = {
+        int(row["id"]): row for row in (snap or {}).get("subscriptions", [])
+        if str(row.get("id")).isdigit() and int(row["id"]) in target_set
+    }
+    targets: list[dict[str, Any]] = []
+    poisoned_blocked = False
+    if job is not None:
         targets = [
             item
             for item in job.get("items", [])
             if int(item.get("id") or 0) in target_set
             and item.get("audit_status") == "downloadable"
             and item.get("_selected_payloads")
+            and (item.get("media_type") == "movie" or _subscription_season(item.get("season")))
         ]
     else:
         # 从统一查询缓存中按 sub_id 查找（结合快照中的 tmdb_id/season 辅助查找）
-        poisoned_blocked = False
         for sid in target_set:
             s_meta = snap_map.get(sid) or {}
             hit = _lookup_item_in_resource_cache(
@@ -1905,15 +1944,13 @@ async def execute_batch_subscription_gap_fill(
                 poisoned_blocked = True
                 continue
             if (
-                hit
+                s_meta and s_meta.get("tmdb_id") and hit
                 and hit.get("audit_status") == "downloadable"
                 and hit.get("_selected_payloads")
             ):
                 targets.append(hit)
 
     if not targets:
-        if audit_id and audit_id != "unified":
-            poisoned_blocked = False
         if poisoned_blocked:
             return {
                 "ok": False,
@@ -1979,13 +2016,12 @@ async def execute_batch_subscription_gap_fill(
         return pushed, errs, sites_seen, p_titles, failed_keys
 
     try:
-        active_downloads: list[dict[str, Any]] = []
         try:
-            dl_res = await mp.get_active_downloads()
-            if isinstance(dl_res, list):
-                active_downloads = dl_res
-        except Exception as dl_err:
-            log.warning("批量补缺推送前获取 MP 活跃下载队列失败（继续执行推送）: %s", dl_err)
+            active_downloads = await mp.get_active_downloads()
+        except Exception:
+            msg = "未能读取 MoviePilot 活跃下载队列，本次未推送。请恢复连接后重试。"
+            update_batch_action_progress(status="failed", fail_count=total_targets, message=msg)
+            return {"ok": False, "message": msg, "pushed_count": 0, "failed_count": total_targets}
 
         for idx, item in enumerate(targets):
             item_name = str(item.get("name") or f"#{item.get('id')}")

@@ -813,9 +813,9 @@
 
             <!-- 唯一数据获取入口：查询最新订阅数据 -->
             <div class="flex items-center flex-wrap gap-2.5 flex-shrink-0">
-              <label class="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800" title="勾选后对已搜寻过站点资源的剧集/电影直接复用结果；取消勾选则强制重新向 PT 站点搜索全部断更条目">
+              <label class="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800" title="勾选后复用四小时内、库存和选种条件仍匹配的可下载方案。取消勾选可重新搜索。">
                 <input type="checkbox" id="subQueryReuseCacheChk" checked class="w-3.5 h-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500">
-                <span>复用已查站点缓存</span>
+                <span>复用有效补缺方案</span>
               </label>
               <button onclick="startUnifiedSubscriptionQuery()" id="subUnifiedQueryBtn" class="px-4 py-2 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white font-bold transition flex items-center gap-2 shadow-sm shadow-indigo-600/20 text-xs" title="独立查询电视剧最新订阅、扫描 CD2 剧集实盘并搜寻断更补缺资源（保留电影数据）">
                 <i class="fa-solid fa-satellite-dish text-xs"></i>
@@ -951,7 +951,7 @@
               <div class="text-lg font-bold text-teal-600 dark:text-teal-400 mt-0.5" id="trStatVerifiedToday">-</div>
             </div>
             <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800">
-              <div class="text-[11px] text-slate-500 dark:text-slate-400">MP 运行中任务</div>
+              <div class="text-[11px] text-slate-500 dark:text-slate-400">MP 整理队列</div>
               <div class="text-lg font-bold text-slate-700 dark:text-slate-300 mt-0.5" id="trStatMpQueue">-</div>
             </div>
           </div>
@@ -999,12 +999,17 @@
               <i class="fa-solid fa-cloud-arrow-down text-indigo-500"></i>
               MoviePilot 资源站搜索与下载
             </h2>
-            <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">直接通过 MoviePilot 索引站点实时检索真实种子，严格按「做种数≥2、中文优先、容量最优」排重优选</p>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">按关键词或 TMDB ID 搜索。最多显示 50 条结果，核对作品、站点、体积和做种数后可手动推送。</p>
           </div>
 
           <!-- 检索框 -->
-          <div class="flex gap-2">
-            <input type="text" id="resourceKeyword" onkeydown="if(event.key==='Enter') executeResourceSearch()" placeholder="输入剧名、电影名、TMDB ID 或 种子关键词 (回车直接搜索)..." class="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500 transition">
+          <div class="flex flex-wrap gap-2">
+            <select id="resourceSearchMode" aria-label="资源搜索方式" class="rounded-lg border border-slate-200 bg-slate-50 px-2 text-xs dark:border-slate-800 dark:bg-slate-950">
+              <option value="keyword">关键词</option>
+              <option value="movie">电影 TMDB ID</option>
+              <option value="tv">剧集 TMDB ID</option>
+            </select>
+            <input type="text" id="resourceKeyword" aria-label="资源关键词或 TMDB ID" onkeydown="if(event.key==='Enter' && !event.isComposing) executeResourceSearch()" placeholder="输入关键词或所选类型的 TMDB ID" class="min-w-0 flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500 transition">
             <button onclick="executeResourceSearch()" id="searchResourceBtn" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition flex items-center gap-1.5 shadow-sm shadow-indigo-600/20">
               <i class="fa-solid fa-magnifying-glass text-xs"></i>
               <span>搜索资源</span>
@@ -1751,7 +1756,7 @@
           </div>
           <div>
             <h3 class="text-sm sm:text-base font-bold text-slate-900 dark:text-white" id="subAuditModalTitle">订阅停滞批量补缺梳理助手</h3>
-            <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">复用「补缺站点设置」与同档省容量选种规则：有合格资源的一键批量补缺，无源项直接一键退订</p>
+            <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">复用「补缺站点设置」与同档省容量选种规则：可推送合格资源，或核对本轮搜索结果后选择退订</p>
           </div>
         </div>
         <button onclick="closeModal('subBatchAuditModal')" class="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><i class="fa-solid fa-xmark text-base"></i></button>
@@ -1796,15 +1801,17 @@
 
       <!-- 结果分流 Tab -->
       <div class="flex items-center justify-between gap-2 flex-shrink-0">
-        <div class="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-800 p-1 rounded-lg text-xs">
+        <div class="flex flex-wrap items-center gap-1.5 bg-slate-100 dark:bg-slate-800 p-1 rounded-lg text-xs">
           <button onclick="switchSubAuditResultTab('downloadable')" id="subAuditTabDownloadable" class="px-3 py-1 rounded-md font-bold bg-white dark:bg-slate-700 text-emerald-600 dark:text-emerald-400 shadow-sm">
             ✅ 可补缺资源 (<span id="subAuditDownloadableCount">0</span>)
           </button>
           <button onclick="switchSubAuditResultTab('no_resource')" id="subAuditTabNoResource" class="px-3 py-1 rounded-md font-semibold text-slate-600 dark:text-slate-400">
-            ❌ 无合格资源·待退订 (<span id="subAuditNoResourceCount">0</span>)
+            本轮无合格资源 (<span id="subAuditNoResourceCount">0</span>)
           </button>
+          <button type="button" onclick="switchSubAuditResultTab('unverified')" id="subAuditTabUnverified" class="px-3 py-1 rounded-md">待核实 (<span id="subAuditUnverifiedCount">0</span>)</button>
+          <button type="button" onclick="switchSubAuditResultTab('already_queued')" id="subAuditTabQueued" class="px-3 py-1 rounded-md">已在下载 (<span id="subAuditQueuedCount">0</span>)</button>
         </div>
-        <div class="flex items-center gap-2 text-xs">
+        <div id="subAuditSelectionControls" class="flex items-center gap-2 text-xs">
           <button type="button" onclick="toggleAuditSelectAll(true)" class="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold">全选本页</button>
           <span class="text-slate-300 dark:text-slate-700">/</span>
           <button type="button" onclick="toggleAuditSelectAll(false)" class="text-slate-500 hover:underline font-semibold">全不选</button>
@@ -1831,7 +1838,7 @@
           </button>
           <button onclick="executeAuditBatchUnsubscribe()" id="subAuditBatchUnsubBtn" class="hidden px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition">
             <i class="fa-solid fa-ban text-xs"></i>
-            <span id="subAuditUnsubBtnText">一键批量退订无源项 (0部)</span>
+            <span id="subAuditUnsubBtnText">一键批量退订所选作品 (0部)</span>
           </button>
         </div>
       </div>
@@ -9652,6 +9659,7 @@
     let subUnifiedQueryState = null;
     let subUnifiedPollTimer = null;
     let lastRenderedSnapshotVersion = -1;
+    let subPollFailures = 0;
     let currentCleanMode = 'safe';
     let currentPreviewData = null;
 
@@ -9758,6 +9766,7 @@
           })
         });
         subUnifiedQueryState = st;
+        subPollFailures = 0;
         lastRenderedSnapshotVersion = st.snapshot_version || 0;
         renderUnifiedQueryBanner(st, subCd2Meta);
 
@@ -9791,22 +9800,22 @@
         const st = await api('/api/moviepilot/subscriptions/unified-query/status');
         subUnifiedQueryState = st;
         const ver = st.snapshot_version || 0;
-        let reloaded = false;
         if (st.data_ready && ver !== lastRenderedSnapshotVersion) {
+          const loaded = await loadSubscriptions({ cachedOnly: true, silent: true, preserveScroll: true });
+          if (!loaded) throw new Error('读取订阅快照失败');
           lastRenderedSnapshotVersion = ver;
-          await loadSubscriptions({ cachedOnly: true, silent: true, preserveScroll: true });
-          reloaded = true;
         } else {
           renderUnifiedQueryBanner(st, subCd2Meta);
         }
-
-        if (st.status === 'running') {
-          subUnifiedPollTimer = setTimeout(pollUnifiedSubscriptionQuery, 2000);
-        } else if (!reloaded) {
-          await loadSubscriptions({ cachedOnly: true, silent: true, preserveScroll: true });
-        }
+        subPollFailures = 0;
       } catch (e) {
-        console.warn('统一查询轮询异常:', e);
+        subPollFailures++;
+        if (!subUnifiedPollTimer && subPollFailures <= 3) {
+          subUnifiedPollTimer = setTimeout(pollUnifiedSubscriptionQuery, 2000 * subPollFailures);
+        } else if (subPollFailures > 3) {
+          const hint = document.getElementById('subCd2SyncText');
+          if (hint) hint.textContent = '查询进度暂不可读，请刷新页面重新连接。';
+        }
       }
     }
 
@@ -9845,6 +9854,11 @@
         return await window.scheduler.yield();
       }
       return new Promise(resolve => setTimeout(resolve, 0));
+    }
+
+    function formatSubscriptionSeason(season) {
+      const raw = String(season ?? '').trim();
+      return /^\d{1,7}$/.test(raw) ? 'S' + String(Number(raw)).padStart(2, '0') : '季号待核实';
     }
 
     function _subPosterUrl(url) {
@@ -9983,8 +9997,10 @@
 
         renderSubFilters(true);
         renderSubscriptionList({ preserveScroll });
+        return true;
       } catch (e) {
-        container.innerHTML = `<div class="p-8 text-center text-red-500 text-xs">加载订阅数据失败: ${e.message}</div>`;
+        if (!silent || !hasSubSnapshot) container.textContent = '加载订阅数据失败：' + e.message;
+        return false;
       }
     }
 
@@ -10155,7 +10171,7 @@
           <div class="space-y-1.5">
             <div>
               <span class="font-bold">${labelTitle}（共 ${count} 部）：</span>
-              <span>已搜到合格补缺站点资源 <b class="text-emerald-600 dark:text-emerald-400">${dlCount}</b> 部 · 暂无合格资源 <b class="text-amber-700 dark:text-amber-400">${noResCount}</b> 部${queuedCount > 0 ? ` · 已在下载队列 <b>${queuedCount}</b> 部` : ''}${uncheckedCount > 0 ? ` · 待搜寻 <b class="text-slate-500">${uncheckedCount}</b> 部` : ''}</span>
+              <span>已搜到合格补缺站点资源 <b class="text-emerald-600 dark:text-emerald-400">${dlCount}</b> 部 · 暂无合格资源 <b class="text-amber-700 dark:text-amber-400">${noResCount}</b> 部${queuedCount > 0 ? ` · 已在下载队列 <b>${queuedCount}</b> 部` : ''}${uncheckedCount > 0 ? ` · 待核实 <b class="text-slate-500">${uncheckedCount}</b> 部` : ''}</span>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="text-[11px] text-slate-500">快速筛选：</span>
@@ -10165,9 +10181,9 @@
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-2 flex-shrink-0">
-            <button onclick="openUnifiedGapFillModal()" ${dlCount === 0 ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-bold transition shadow-sm flex items-center gap-1.5" title="对前面已经通过 MoviePilot 搜寻出的合格站点资源一键批量推送补缺下载">
+            <button onclick="openUnifiedGapFillModal()" ${count === 0 ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-bold transition shadow-sm flex items-center gap-1.5" title="查看每部作品的搜索结果，可选择补缺或退订">
               <i class="fa-solid fa-cloud-arrow-down text-[11px]"></i>
-              <span>批量补缺下载 (${dlCount})</span>
+              <span>查看站点结果 (${count})</span>
             </button>
             <button onclick="openCategoryBatchUnsubModal('${modeKey}')" ${count === 0 ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg ${currentMediaTab === 'tv' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-amber-600 hover:bg-amber-700'} disabled:opacity-40 text-white font-bold transition shadow-sm flex items-center gap-1.5" title="${currentMediaTab === 'tv' ? '对该分类下无源或不再需要的剧集执行批量取消订阅并彻底清理受控源季目录' : '对该分类下无源或不再需要的电影批量取消订阅'}">
               <i class="fa-solid fa-${currentMediaTab === 'tv' ? 'trash-can' : 'ban'} text-[11px]"></i>
@@ -10333,7 +10349,7 @@
     function _buildSubscriptionCardHtml(s, idx) {
       let typeBadge = '';
       if (s.media_type === 'tv') {
-        typeBadge = `<span class="sub-chip sub-chip-mono sub-chip-tv">S${String(s.season || 1).padStart(2, '0')}</span>`;
+        typeBadge = `<span class="sub-chip sub-chip-mono sub-chip-tv">${formatSubscriptionSeason(s.season)}</span>`;
         if (s.is_short_tv) {
           typeBadge += `<span class="sub-chip sub-chip-mono sub-chip-short" title="${escapeHtml(s.short_drama_reason || '微短剧特征')}">短剧</span>`;
         }
@@ -10410,7 +10426,7 @@
         _isNoResourceStatus(s.resource_status)
       ) {
         resourceBoxHtml = `<div class="sub-res-none">⚪ 站点搜寻结论：${escapeHtml(s.resource_reason || '本轮所选站点未找到合格资源')}</div>`;
-      } else if (['error', 'skipped'].includes(s.resource_status)) {
+      } else if (['error', 'skipped', 'unchecked'].includes(s.resource_status) && s.resource_reason) {
         resourceBoxHtml = `<div class="sub-res-none">本次站点查询未完成：${escapeHtml(s.resource_reason || '可稍后重新查询')}</div>`;
       }
 
@@ -10765,18 +10781,13 @@
 
     // ── 打开「批量补缺下载」确认弹窗（直接展示前面已通过 MoviePilot 搜寻好的站点资源） ──
     function openUnifiedGapFillModal() {
-      openModal('subBatchAuditModal');
+      openSubBatchAuditModal();
+      if (subAuditPollTimer) clearTimeout(subAuditPollTimer);
+      subAuditPollTimer = null;
       currentSubAuditId = 'unified';
       currentSubAuditTab = 'downloadable';
       const progBox = document.getElementById('subAuditProgressBox');
       if (progBox) progBox.classList.add('hidden');
-
-      const titleEl = document.getElementById('subAuditModalTitle');
-      if (titleEl) {
-        titleEl.textContent = currentMediaTab === 'tv'
-          ? '📥 电视剧「部分已下·断更」· 批量补缺下载确认'
-          : '📥 电影「往年老片死种」· 批量补缺下载确认';
-      }
 
       const catItems = allSubscriptions.filter(s => {
         if (s.media_type !== currentMediaTab) return false;
@@ -10784,67 +10795,26 @@
         return s.clean_rule === 'zombie' || s.clean_rule === 'douban_stale';
       });
 
-      const downloadableItems = catItems
-        .filter(s => s.resource_status === 'downloadable')
-        .map(s => ({
-          id: s.id,
-          sub_id: s.id,
-          name: s.name,
-          year: s.year,
-          media_type: s.media_type,
-          season: s.season,
-          tmdb_id: s.tmdb_id,
-          poster: s.poster,
-          cd2_verified: s.cd2_verified,
-          audit_status: 'downloadable',
-          missing_episodes: s.resource_missing_episodes || [],
-          selected_torrents: s.resource_torrents || [],
-          plan_summary: s.resource_plan_summary || '',
-          reason: s.resource_reason || s.resource_plan_summary || '',
-        }));
-
-      const noResourceItems = catItems
-        .filter(s => s.resource_status === 'no_resource')
-        .map(s => ({
-          id: s.id,
-          sub_id: s.id,
-          name: s.name,
-          year: s.year,
-          media_type: s.media_type,
-          season: s.season,
-          tmdb_id: s.tmdb_id,
-          poster: s.poster,
-          cd2_verified: s.cd2_verified,
-          audit_status: 'no_resource',
-          missing_episodes: s.resource_missing_episodes || [],
-          selected_torrents: [],
-          plan_summary: '',
-          reason: s.resource_reason || '本轮所选站点未找到合格资源',
-        }));
-
-      currentSubAuditData = {
-        audit_id: 'unified',
-        media_type: currentMediaTab,
-        status: 'completed',
-        total: catItems.length,
-        processed: downloadableItems.length + noResourceItems.length,
-        progress_pct: 100,
-        message: `已从统一查询结果中加载 ${downloadableItems.length} 部可补缺作品`,
-        downloadable_count: downloadableItems.length,
-        no_resource_count: noResourceItems.length,
-        downloadable_items: downloadableItems,
-        no_resource_items: noResourceItems,
-      };
-
-      auditSelectedDownloadIds = new Set(downloadableItems.map(x => x.id));
-      auditSelectedUnsubIds = new Set(noResourceItems.map(x => x.id));
-
-      const dlCntEl = document.getElementById('subAuditDownloadableCount');
-      const noCntEl = document.getElementById('subAuditNoResourceCount');
-      if (dlCntEl) dlCntEl.textContent = downloadableItems.length;
-      if (noCntEl) noCntEl.textContent = noResourceItems.length;
-
-      switchSubAuditResultTab('downloadable');
+      const items = catItems.map(s => ({
+        ...s, audit_status: s.resource_status, reason: s.resource_reason || s.resource_plan_summary || '',
+        selected_torrents: s.resource_torrents || [], missing_episodes: s.resource_missing_episodes || [],
+      }));
+      const downloadable = items.filter(s => s.audit_status === 'downloadable');
+      const noResource = items.filter(s => s.audit_status === 'no_resource');
+      auditSelectedDownloadIds = new Set();
+      auditSelectedUnsubIds = new Set(noResource.map(x => x.id));
+      applySubAuditSnapshot({
+        audit_id: 'unified', media_type: currentMediaTab, status: 'completed',
+        total: items.length, processed: items.filter(s => s.audit_status !== 'unchecked').length,
+        progress_pct: 100, message: '已读取本地订阅快照。点击查询最新订阅数据可重新核实资源。',
+        downloadable_count: downloadable.length, downloadable_items: downloadable,
+        no_resource_count: noResource.length, no_resource_items: noResource,
+        unverified_items: items.filter(s => !['downloadable', 'no_resource', 'already_queued'].includes(s.audit_status)),
+        already_queued_items: items.filter(s => s.audit_status === 'already_queued'),
+      }, true);
+      const first = ['downloadable', 'unverified', 'no_resource', 'already_queued']
+        .find(tab => currentSubAuditData[`${tab}_items`]?.length);
+      switchSubAuditResultTab(first || 'downloadable');
     }
 
     // ── 智能清理助手专属预案与弹窗（兼容保留） ─────────────────────────────
@@ -10873,7 +10843,7 @@
               <span>⚫ 尚未入库</span>
               <i class="fa-solid fa-skull text-slate-500"></i>
             </div>
-            <p class="text-[10px] text-slate-500 dark:text-slate-400 mt-1">订阅至今实存 0 集无源</p>
+            <p class="text-[10px] text-slate-500 dark:text-slate-400 mt-1">当前库存未发现剧集文件</p>
             <div class="text-[11px] font-semibold text-slate-600 dark:text-slate-300 mt-1.5" id="modeCountNever">点击核查</div>
           </div>
 
@@ -10930,7 +10900,7 @@
               <span>🟠 往年老片死种</span>
               <i class="fa-solid fa-skull text-amber-600"></i>
             </div>
-            <p class="text-[10px] text-slate-500 dark:text-slate-400 mt-1">往年/长期未入库老片无源</p>
+            <p class="text-[10px] text-slate-500 dark:text-slate-400 mt-1">发行已久且尚未入库</p>
             <div class="text-[11px] font-semibold text-amber-700 dark:text-amber-400 mt-1.5" id="modeCountOldZombie">点击核查</div>
           </div>
 
@@ -11170,7 +11140,7 @@
 
       let typeBadge = isMovie
         ? `<span class="sub-chip sub-chip-mov"><i class="fa-solid fa-film text-[10px] mr-1"></i>电影</span>`
-        : `<span class="sub-chip sub-chip-mono sub-chip-tv"><i class="fa-solid fa-tv text-[10px] mr-1"></i>S${String(item.season || 1).padStart(2, '0')}</span>`;
+        : `<span class="sub-chip sub-chip-mono sub-chip-tv"><i class="fa-solid fa-tv text-[10px] mr-1"></i>${formatSubscriptionSeason(item.season)}</span>`;
 
       const shortTvBadge = item.is_short_tv
         ? `<span class="sub-chip sub-chip-short" title="${escapeHtml(item.short_drama_reason || '微短剧特征')}">短剧</span>`
@@ -11651,7 +11621,7 @@
     // ── 12.1 订阅停滞批量资源梳理与一键补缺（复用补缺选种引擎） ────────
     let currentSubAuditId = null;
     let currentSubAuditData = null;
-    let currentSubAuditTab = 'downloadable'; // 'downloadable' | 'no_resource'
+    let currentSubAuditTab = 'downloadable';
     let subAuditPollTimer = null;
     let auditSelectedDownloadIds = new Set();
     let auditSelectedUnsubIds = new Set();
@@ -11662,8 +11632,8 @@
       const selEl = document.getElementById('subAuditBucketSelect');
       if (titleEl) {
         titleEl.textContent = currentMediaTab === 'tv'
-          ? '📺 电视剧断更停滞 · 批量补缺梳理助手'
-          : '🎬 电影往年老片死种 · 批量资源筛查与一键下载';
+          ? '剧集订阅 · 站点查询结果'
+          : '电影订阅 · 站点查询结果';
       }
       if (selEl) {
         if (currentMediaTab === 'tv') {
@@ -11675,7 +11645,7 @@
           selEl.value = defaultBucket || 'partial_stalled';
         } else {
           selEl.innerHTML = `
-            <option value="old_zombie">🟠 往年老片 / 长期未下无源电影</option>
+            <option value="old_zombie">🟠 往年老片 / 长期未入库电影</option>
             <option value="never_downloaded">全部未入库电影（不含待映保护）</option>
           `;
           selEl.value = defaultBucket || 'old_zombie';
@@ -11726,9 +11696,11 @@
 
     async function pollSubBatchAudit() {
       subAuditPollTimer = null;
-      if (!currentSubAuditId) return;
+      const auditId = currentSubAuditId;
+      if (!auditId || auditId === 'unified') return;
       try {
-        const res = await api('/api/moviepilot/subscriptions/batch-resource-audit/' + currentSubAuditId);
+        const res = await api('/api/moviepilot/subscriptions/batch-resource-audit/' + auditId);
+        if (auditId !== currentSubAuditId) return;
         applySubAuditSnapshot(res, false);
         if (res.status === 'running') {
           subAuditPollTimer = setTimeout(pollSubBatchAudit, 2000);
@@ -11755,6 +11727,10 @@
     function applySubAuditSnapshot(res, resetSelection) {
       const prevDlIds = new Set((currentSubAuditData?.downloadable_items || []).map(x => x.id));
       currentSubAuditData = res;
+      const available = new Set((res.downloadable_items || []).map(x => x.id));
+      const noResource = new Set((res.no_resource_items || []).map(x => x.id));
+      auditSelectedDownloadIds = new Set([...auditSelectedDownloadIds].filter(id => available.has(id)));
+      auditSelectedUnsubIds = new Set([...auditSelectedUnsubIds].filter(id => noResource.has(id)));
 
       // 新增筛出的可补缺条目默认自动勾选，方便直接一键补缺
       (res.downloadable_items || []).forEach(x => {
@@ -11774,6 +11750,8 @@
       if (barEl) barEl.style.width = `${res.progress_pct ?? 0}%`;
       if (dlCntEl) dlCntEl.textContent = res.downloadable_count || 0;
       if (noCntEl) noCntEl.textContent = res.no_resource_count || 0;
+      document.getElementById('subAuditUnverifiedCount').textContent = (res.unverified_items || []).length;
+      document.getElementById('subAuditQueuedCount').textContent = (res.already_queued_items || []).length;
 
       renderSubBatchAuditResults();
       updateAuditBottomButtons();
@@ -11781,21 +11759,25 @@
 
     function switchSubAuditResultTab(tab) {
       currentSubAuditTab = tab;
-      const t1 = document.getElementById('subAuditTabDownloadable');
-      const t2 = document.getElementById('subAuditTabNoResource');
-      if (tab === 'downloadable') {
-        if (t1) t1.className = "px-3 py-1 rounded-md font-bold bg-white dark:bg-slate-700 text-emerald-600 dark:text-emerald-400 shadow-sm";
-        if (t2) t2.className = "px-3 py-1 rounded-md font-semibold text-slate-600 dark:text-slate-400";
-      } else {
-        if (t1) t1.className = "px-3 py-1 rounded-md font-semibold text-slate-600 dark:text-slate-400";
-        if (t2) t2.className = "px-3 py-1 rounded-md font-bold bg-white dark:bg-slate-700 text-amber-600 dark:text-amber-400 shadow-sm";
+      const tabIds = { downloadable: 'subAuditTabDownloadable', no_resource: 'subAuditTabNoResource',
+        unverified: 'subAuditTabUnverified', already_queued: 'subAuditTabQueued' };
+      for (const [key, id] of Object.entries(tabIds)) {
+        const button = document.getElementById(id);
+        button.className = key === tab
+          ? 'px-3 py-1 rounded-md font-bold bg-white dark:bg-slate-700 text-indigo-600 dark:text-indigo-400 shadow-sm'
+          : 'px-3 py-1 rounded-md font-semibold text-slate-600 dark:text-slate-400';
+        button.setAttribute('aria-pressed', String(key === tab));
       }
+      const canSelect = ['downloadable', 'no_resource'].includes(tab);
+      const controls = document.getElementById('subAuditSelectionControls');
+      controls.classList.toggle('hidden', !canSelect);
+      controls.classList.toggle('flex', canSelect);
       renderSubBatchAuditResults();
       updateAuditBottomButtons();
     }
 
     function toggleAuditSelectAll(select) {
-      if (!currentSubAuditData) return;
+      if (!currentSubAuditData || !['downloadable', 'no_resource'].includes(currentSubAuditTab)) return;
       if (currentSubAuditTab === 'downloadable') {
         const items = currentSubAuditData.downloadable_items || [];
         if (select) items.forEach(x => auditSelectedDownloadIds.add(x.id));
@@ -11838,7 +11820,7 @@
         if (currentSubAuditTab === 'no_resource' && (currentSubAuditData?.no_resource_count || 0) > 0) {
           unsubBtn.classList.remove('hidden');
           unsubBtn.disabled = unsubCount === 0;
-          if (unsubTxt) unsubTxt.textContent = `一键批量退订无源项 (${unsubCount}部)`;
+          if (unsubTxt) unsubTxt.textContent = `一键批量退订所选作品 (${unsubCount}部)`;
         } else {
           unsubBtn.classList.add('hidden');
         }
@@ -11850,21 +11832,22 @@
       if (!listEl || !currentSubAuditData) return;
 
       const isDlTab = currentSubAuditTab === 'downloadable';
-      const items = isDlTab ? (currentSubAuditData.downloadable_items || []) : (currentSubAuditData.no_resource_items || []);
+      const readOnly = !isDlTab && currentSubAuditTab !== 'no_resource';
+      const items = currentSubAuditData[`${currentSubAuditTab}_items`] || [];
       const selSet = isDlTab ? auditSelectedDownloadIds : auditSelectedUnsubIds;
 
       if (items.length === 0) {
         listEl.innerHTML = `
           <div class="p-10 text-center text-slate-400 text-xs">
             <i class="fa-solid fa-${isDlTab ? 'inbox' : 'circle-check'} text-2xl mb-2 block text-slate-300 dark:text-slate-700"></i>
-            <p>${currentSubAuditData.status === 'running' ? '正在持续筛查中，命中结果会实时出现在此处...' : (isDlTab ? '本批梳理未发现符合补缺条件的可用资源' : '没有无合格资源的条目')}</p>
+            <p>${currentSubAuditData.status === 'running' ? '正在持续筛查中，命中结果会实时出现在此处...' : '此分类暂无条目'}</p>
           </div>`;
         return;
       }
 
       listEl.innerHTML = items.map((item, idx) => {
         const isMovie = item.media_type === 'movie';
-        const checked = selSet.has(item.id);
+        const checked = !readOnly && selSet.has(item.id);
         const torrentsHtml = (item.selected_torrents || []).map(t => `
           <div class="text-[11px] px-2 py-1 rounded bg-emerald-50/70 dark:bg-emerald-950/40 border border-emerald-200/70 dark:border-emerald-900/50 flex flex-wrap items-center gap-2">
             <span class="px-1.5 py-0.5 rounded bg-emerald-600 text-white font-bold text-[10px]">${escapeHtml(t.site_name || 'PT')}</span>
@@ -11881,7 +11864,7 @@
         return `
           <div class="p-3 rounded-xl bg-white dark:bg-slate-900 border ${checked ? 'border-indigo-400 dark:border-indigo-600 shadow-sm' : 'border-slate-200 dark:border-slate-800'} flex items-start gap-3 text-xs${idx >= 8 ? ' sub-card-deferred' : ''}">
             <div class="flex flex-col items-center pt-1 flex-shrink-0">
-              <input type="checkbox" class="w-4 h-4 rounded border-slate-300 text-indigo-600 cursor-pointer" ${checked ? 'checked' : ''} onchange="toggleAuditItemCheck(${item.id}, this.checked)">
+              ${readOnly ? '' : `<input type="checkbox" aria-label="选择作品" class="w-4 h-4 rounded border-slate-300 text-indigo-600 cursor-pointer" ${checked ? 'checked' : ''} onchange="toggleAuditItemCheck(${item.id}, this.checked)">`}
               <span class="text-[10px] text-slate-400 font-mono mt-1">${idx + 1}</span>
             </div>
             <div class="w-11 h-16 rounded-lg bg-slate-100 dark:bg-slate-800 flex-shrink-0 overflow-hidden relative border border-slate-200 dark:border-slate-700">
@@ -11892,11 +11875,11 @@
               <div class="flex flex-wrap items-center gap-1.5">
                 <h4 class="text-sm font-bold text-slate-900 dark:text-white">${escapeHtml(item.name)}</h4>
                 <span class="text-xs text-slate-500 font-mono">${item.year ? `(${item.year})` : ''}</span>
-                <span class="px-1.5 py-0.5 rounded font-mono text-[10px] ${isMovie ? 'bg-purple-50 text-purple-700' : 'bg-indigo-50 text-indigo-700'}">${isMovie ? '电影' : `S${String(item.season || 1).padStart(2, '0')}`}</span>
+                <span class="px-1.5 py-0.5 rounded font-mono text-[10px] ${isMovie ? 'bg-purple-50 text-purple-700' : 'bg-indigo-50 text-indigo-700'}">${isMovie ? '电影' : formatSubscriptionSeason(item.season)}</span>
                 ${(!isMovie && item.missing_episodes && item.missing_episodes.length) ? `<span class="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-mono text-[10px]">缺 ${item.missing_episodes.length} 集</span>` : ''}
                 ${item.cd2_verified ? '<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 text-[10px]">CD2核实</span>' : ''}
               </div>
-              <div class="text-slate-600 dark:text-slate-300">${escapeHtml(item.reason || item.plan_summary || '')}</div>
+              <div class="text-slate-600 dark:text-slate-300">${escapeHtml(item.reason || item.plan_summary || (currentSubAuditTab === 'unverified' ? '请查询最新订阅数据，核实该作品的站点资源。' : ''))}</div>
               ${torrentsHtml ? `<div class="space-y-1 pt-0.5">${torrentsHtml}</div>` : ''}
             </div>
           </div>
@@ -12031,7 +12014,7 @@
         setTxt('trStatWaitingEnv', counts.waiting_env || 0);
         setTxt('trStatRepairedToday', counts.repaired_today || 0);
         setTxt('trStatVerifiedToday', counts.already_present_verified || 0);
-        setTxt('trStatMpQueue', summary.mp_queue_count || 0);
+        setTxt('trStatMpQueue', summary.mp_queue_count ?? '未核实');
 
         setTxt('trBadge-pending', counts.pending || 0);
         setTxt('trBadge-executing', counts.executing || 0);
@@ -12047,7 +12030,9 @@
             ? `最近检查 ${new Date(summary.last_scanned_at).toLocaleString()}`
             : '尚未扫描';
           const autoTxt = summary.auto_repair_enabled ? '自动修复: 开启' : '自动修复: 观察模式';
-          subEl.textContent = `已连接 ${mpVer} · 接管起点 #${baseId}${baseDate} · ${lastScan} · ${autoTxt}`;
+          const queueInfo = summary.mp_queue_status === 'ready' ? '队列已读取' :
+            (summary.mp_queue_status === 'unconfigured' ? '尚未配置连接' : '队列暂不可读');
+          subEl.textContent = `${mpVer} · ${queueInfo} · 接管起点 #${baseId}${baseDate} · ${lastScan} · ${autoTxt}`;
         }
 
         // 基线异常 / 扫描截断告警条
@@ -12592,7 +12577,8 @@
               ${stageBadge(Boolean(stages.submitted || item.submitted_at), '已提交')}
               ${stageBadge(Boolean(stages.mp_history_matched), 'MP 处理记录')}
               ${stageBadge(Boolean(stages.target_landed || item.resolution_code === 'already_present_verified'), '目标实物落地')}
-              ${stageBadge(Boolean(stages.subtitles_verified && stages.target_landed), '伴随字幕')}
+              ${subs.length ? stageBadge(Boolean(stages.subtitles_verified && stages.target_landed), '伴随字幕') : ''}
+              ${ver.subtitle_warning ? `<span class="text-amber-700">${escapeHtml(ver.subtitle_warning)}</span>` : ''}
             </div>
             <div class="text-[11px] text-slate-600 dark:text-slate-400">重试次数: ${item.retry_count || 0} 次 | 保护状态: ${item.is_protected ? '已保护' : '未保护'} | 计划哈希: <span class="font-mono">${escapeHtml(item.plan_hash || '-')}</span></div>
           </div>
@@ -12789,25 +12775,32 @@
 
       const container = document.getElementById('searchResultList');
       const btn = document.getElementById('searchResourceBtn');
+      if (btn?.disabled) return;
+      const mode = document.getElementById('resourceSearchMode').value;
+      if (mode !== 'keyword' && (!/^\d+$/.test(kw) || !Number.isSafeInteger(Number(kw)) || Number(kw) < 1)) {
+        alert('请输入正整数 TMDB ID');
+        return;
+      }
+      window._currentSearchResults = [];
       if (btn) btn.setAttribute('disabled', 'true');
 
       container.innerHTML = `
         <div class="p-10 text-center text-slate-400">
           <i class="fa-solid fa-spinner fa-spin text-2xl mb-2 text-indigo-500 block"></i>
-          <p class="text-xs">正在连接 MoviePilot 索引的各个 PT 站点检索 [${kw}]，请稍候...</p>
+          <p class="text-xs">正在连接 MoviePilot 索引的各个 PT 站点检索 [${escapeHtml(String(kw))}]，请稍候...</p>
         </div>`;
 
       try {
         const results = await api('/api/moviepilot/search-resources', {
           method: 'POST',
-          body: JSON.stringify({ keyword: kw })
+          body: JSON.stringify(mode === 'keyword' ? { keyword: kw } : { keyword: '', tmdb_id: Number(kw), media_type: mode })
         });
 
         if (!Array.isArray(results) || results.length === 0) {
           container.innerHTML = `
             <div class="p-8 text-center text-slate-400">
               <i class="fa-solid fa-inbox text-2xl mb-2 text-slate-300 dark:text-slate-700 block"></i>
-              <p class="text-xs">未在已配置的 PT 站点中检索到与「${kw}」相关的做种资源</p>
+              <p class="text-xs">本次搜索未找到与「${escapeHtml(String(kw))}」匹配的资源</p>
             </div>`;
           return;
         }
@@ -12835,10 +12828,10 @@
             <div class="app-card rounded-xl p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs hover:border-slate-300 dark:hover:border-slate-700 transition">
               <div class="space-y-1.5 min-w-0 flex-1">
                 <div class="flex items-center gap-2 flex-wrap">
-                  <span class="font-bold text-slate-900 dark:text-white break-all">${title}</span>
-                  <span class="px-1.5 py-0.5 rounded font-mono text-[10px] ${epBadgeClass}">${epTag}</span>
-                  <span class="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 font-mono text-[10px]">${resPix}</span>
-                  <span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono text-[10px]">${site}</span>
+                  <span class="font-bold text-slate-900 dark:text-white break-all">${escapeHtml(String(title))}</span>
+                  <span class="px-1.5 py-0.5 rounded font-mono text-[10px] ${epBadgeClass}">${escapeHtml(String(epTag))}</span>
+                  <span class="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-600 dark:text-indigo-400 font-mono text-[10px]">${escapeHtml(String(resPix))}</span>
+                  <span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono text-[10px]">${escapeHtml(String(site))}</span>
                 </div>
                 <div class="text-slate-500 dark:text-slate-400 text-[11px] flex items-center gap-3 font-mono">
                   <span>体积: ${sizeGb} GB</span>
@@ -12858,7 +12851,7 @@
         // 将当前搜索结果暂存给下载按钮使用
         window._currentSearchResults = results;
       } catch (e) {
-        container.innerHTML = `<div class="p-6 text-center text-xs text-red-500">搜索失败: ${e.message}</div>`;
+        container.innerHTML = `<div class="p-6 text-center text-xs text-red-500">搜索失败: ${escapeHtml(String(e.message))}</div>`;
       } finally {
         if (btn) btn.removeAttribute('disabled');
       }
@@ -12880,9 +12873,6 @@
       }
 
       try {
-        const meta = item.meta_info || {};
-        const eps = meta.episode_list || [];
-        const isComplete = /Complete|全集|全\d+集|\bS\d{1,2}\b(?!\s*E\d+)/i.test(title);
         const resp = await api('/api/moviepilot/download', {
           method: 'POST',
           body: JSON.stringify({
@@ -12890,13 +12880,11 @@
             download_url: t.enclosure || t.download_url || '',
             media_info: m,
             torrent_info: t,
-            clean_transfer_history: true,
-            season: meta.begin_season || (title.match(/S(\d{1,2})/i) ? parseInt(title.match(/S(\d{1,2})/i)[1]) : 1),
-            episodes: isComplete ? null : (eps.length > 0 ? eps : null),
-            show_title: m.title || '',
+            clean_transfer_history: false,
           })
         });
-        alert(resp.message || `[${title}] 已成功提交至 MoviePilot 下载队列！`);
+        if (resp.ok !== true) throw new Error(resp.message || 'MoviePilot 未确认接收，请检查下载队列');
+        alert(resp.message || `MoviePilot 已接收「${title}」`);
         if (btn) {
           btn.className = "px-3.5 py-1.5 rounded-lg bg-emerald-600 text-white font-semibold text-xs flex-shrink-0";
           btn.innerHTML = '<i class="fa-solid fa-check"></i> 已推送';

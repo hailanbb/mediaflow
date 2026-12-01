@@ -238,13 +238,18 @@ class MoviePilotClient:
         raise RuntimeError("资源搜索返回未知格式")
 
     # ── 订阅管理 ──────────────────────────────────────────
+    @staticmethod
+    def _read_list_response(res: Any, label: str) -> list[dict]:
+        if isinstance(res, dict) and res.get("success") is False:
+            raise RuntimeError(str(res.get("message") or f"MoviePilot {label}读取失败"))
+        rows = res.get("data") if isinstance(res, dict) else res
+        if isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
+            return rows
+        raise RuntimeError(f"MoviePilot {label}返回了无法识别的列表")
+
     async def list_subscriptions(self) -> list[dict]:
         res = await self._get("/api/v1/subscribe/")
-        if isinstance(res, list):
-            return res
-        if isinstance(res, dict):
-            return res.get("data") or []
-        return []
+        return self._read_list_response(res, "订阅")
 
     async def delete_subscription(self, sub_id: int) -> dict:
         res = await self._delete(f"/api/v1/subscribe/{sub_id}")
@@ -279,12 +284,7 @@ class MoviePilotClient:
     # ── 转移队列 ──────────────────────────────────────────
     async def get_transfer_queue(self) -> list[dict]:
         res = await self._get("/api/v1/transfer/queue")
-        # 兼容 MP 返回嵌套队列结构 {media: ..., season: ..., tasks: [...]}
-        if isinstance(res, list):
-            return res
-        if isinstance(res, dict) and isinstance(res.get("data"), list):
-            return res["data"]
-        return []
+        return self._read_list_response(res, "整理队列")
 
     @staticmethod
     def flatten_transfer_queue(queue: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -296,7 +296,7 @@ class MoviePilotClient:
             if not isinstance(group, dict):
                 continue
             tasks = group.get("tasks")
-            if isinstance(tasks, list) and tasks:
+            if isinstance(tasks, list):
                 media = group.get("media") or {}
                 season = group.get("season")
                 for t in tasks:
@@ -686,7 +686,8 @@ class MoviePilotClient:
         return res
 
     async def get_active_downloads(self) -> list[dict]:
-        return await self._get("/api/v1/download/")
+        res = await self._get("/api/v1/download/")
+        return self._read_list_response(res, "活跃下载队列")
 
     async def get_download_history(self, page: int = 1, count: int = 100) -> list[dict]:
         """获取 MoviePilot 下载历史记录（兼容多种响应格式，不支持或失败时安全返回空列表）。"""

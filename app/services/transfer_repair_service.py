@@ -10,7 +10,7 @@ import posixpath
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.moviepilot import MoviePilotClient
@@ -887,13 +887,21 @@ async def verify_repair_item(
     db: AsyncSession,
     mp_client: MoviePilotClient,
     item_id: str,
+    *,
+    probe_cache: _StorageProbeCache | None = None,
 ) -> dict[str, Any]:
     """对已提交整理的项目执行真实落地核验（第 7.3 节：绝不以接口返回成功冒充落地成功）。"""
     item = await db.get(TransferRepairItem, item_id)
     if not item:
         return {"ok": False, "message": "修复项不存在"}
 
-    probe_cache = _StorageProbeCache(mp_client)
+    if item.status == "resolved":
+        return {"ok": True, "status": item.status, "message": item.main_block_reason,
+                "verification": json.loads(item.verification_json or "{}")}
+    if item.status not in ("submitted", "verifying"):
+        return {"ok": False, "status": item.status, "message": "仅已提交的整理任务可以核验落地"}
+
+    probe_cache = probe_cache or _StorageProbeCache(mp_client)
     evidence = json.loads(item.evidence_json or "{}")
     preview = json.loads(item.preview_json or "{}")
     plan = json.loads(item.plan_json or "{}")
@@ -903,7 +911,7 @@ async def verify_repair_item(
         "submitted": True,
         "mp_history_matched": False,
         "target_landed": False,
-        "subtitles_verified": True,
+        "subtitles_verified": not bool(evidence.get("companion_subtitles")),
         "mediaserver_confirmed": False,
         "checked_at": _utc_now().isoformat(),
     }
@@ -941,13 +949,22 @@ async def verify_repair_item(
         if dest_probe["exists"] and dest_probe["size"] > MIN_QUALIFIED_VIDEO_BYTES:
             stages["target_landed"] = True
             ver["landed_size"] = dest_probe["size"]
-            # 检查伴随字幕是否同步到位（R20）
-            expected_subs = evidence.get("companion_subtitles") or []
-            if expected_subs:
-                dest_subs = find_companion_subtitles(posixpath.basename(dest_path), dest_probe.get("siblings"))
-                if not dest_subs:
-                    stages["subtitles_verified"] = False
-                    ver["subtitle_warning"] = f"主视频已落地，但 {len(expected_subs)} 个伴随字幕尚未同步到位（独立待办，不重跑视频）"
+
+    expected_subs = evidence.get("companion_subtitles") or []
+    if stages["target_landed"] and expected_subs:
+        dest_probe = await probe_cache.probe_file(dest_storage, dest_path)
+        dest_name = posixpath.basename(dest_path)
+        dest_stem = posixpath.splitext(dest_name)[0]
+        source_stem = posixpath.splitext(posixpath.basename(normalize_file_path(item.source_path)))[0]
+        landed = {entry["name"][len(dest_stem):].casefold() for entry in
+                  find_companion_subtitles(dest_name, dest_probe.get("siblings"))}
+        missing = [entry["name"] for entry in expected_subs
+                   if entry["name"][len(source_stem):].casefold() not in landed]
+        stages["subtitles_verified"] = not missing
+        if missing:
+            ver["subtitle_warning"] = "主视频已落地，伴随字幕待核对：" + "、".join(missing)
+        else:
+            ver.pop("subtitle_warning", None)
 
     ver["stages"] = stages
     ver["dest_path"] = dest_path
@@ -955,6 +972,7 @@ async def verify_repair_item(
 
     if stages["target_landed"]:
         item.target_path = dest_path or item.target_path
+        item.target_storage = dest_storage
         item.status = "resolved"
         item.resolution_code = "repaired"
         item.resolved_at = _utc_now()
@@ -967,7 +985,10 @@ async def verify_repair_item(
         return {"ok": True, "status": "resolved", "message": item.main_block_reason, "verification": ver}
 
     # 目标尚未核实落地 -> 留在 verifying，超过 15 分钟标注“结果待确认”防止盲目重提（R19, R21）
-    elapsed = (_utc_now() - item.submitted_at).total_seconds() if item.submitted_at else 0
+    submitted = item.submitted_at
+    if submitted and submitted.tzinfo is None:
+        submitted = submitted.replace(tzinfo=timezone.utc)
+    elapsed = (_utc_now() - submitted).total_seconds() if submitted else 0
     item.status = "verifying"
     if elapsed > 900:
         item.main_block_reason = "已提交超过 15 分钟仍未核实目标落地（结果待确认），请人工核查或点立即核验，暂不重复提交"
@@ -983,6 +1004,8 @@ async def execute_repair_plans(
     mp_client: MoviePilotClient,
     item_ids: list[str],
     skip_preview: bool = False,
+    *,
+    automatic: bool = False,
 ) -> dict[str, Any]:
     """批量或单项执行已就绪的整理计划：加锁 → 防漂移 → 预览核对 → 落盘幂等键 → 提交 → 核验（第 7 节）。"""
     baseline = await get_or_create_baseline(db, mp_client)
@@ -990,14 +1013,13 @@ async def execute_repair_plans(
     items = res.scalars().all()
 
     results: list[dict[str, Any]] = []
-    probe_cache = _StorageProbeCache(mp_client)
 
     for item in items:
         if item.is_protected:
             results.append({"id": item.id, "ok": False, "reason": "条目已被保护，跳过执行"})
             continue
 
-        if item.status not in ("ready", "needs_confirmation"):
+        if item.status != "ready" and (automatic or item.status != "needs_confirmation"):
             results.append({"id": item.id, "ok": False, "reason": f"当前状态 [{item.status}] 不支持直接执行"})
             continue
 
@@ -1014,6 +1036,7 @@ async def execute_repair_plans(
             continue
 
         _ACTIVE_REPAIR_PATHS.add(norm_src)
+        probe_cache = _StorageProbeCache(mp_client)
         try:
             src_storage = item.src_storage or item.storage or "local"
 
@@ -1131,12 +1154,13 @@ async def execute_repair_plans(
 
             # 5. 正式调用 MoviePilot 执行整理
             mp_res = await mp_client.manual_transfer_v2(exec_payload)
-            if not isinstance(mp_res, dict) or mp_res.get("success") is not True:
-                msg = (
-                    str(mp_res.get("message") or "MoviePilot 返回未明确成功状态")
-                    if isinstance(mp_res, dict)
-                    else f"MoviePilot 返回未知结构 ({type(mp_res).__name__})"
-                )
+            if not isinstance(mp_res, dict) or not isinstance(mp_res.get("success"), bool):
+                item.status = "verifying"
+                item.main_block_reason = "MoviePilot 未返回明确的提交回执，等待核验目标文件"
+                results.append({"id": item.id, "ok": False, "status": "verifying", "reason": item.main_block_reason})
+                continue
+            if mp_res["success"] is False:
+                msg = str(mp_res.get("message") or "MoviePilot 拒绝了整理请求")
                 item.retry_count += 1
                 if item.retry_count >= baseline.retry_budget:
                     item.status = "exhausted"
@@ -1203,13 +1227,15 @@ async def get_repair_summary(
     baseline = await get_or_create_baseline(db, mp_client)
 
     mp_queue_tasks: list[dict[str, Any]] = []
+    queue_status = "unconfigured"
     mp_version = baseline.mp_version or ""
     if mp_client:
         try:
             raw_q = await mp_client.get_transfer_queue()
             mp_queue_tasks = MoviePilotClient.flatten_transfer_queue(raw_q)
+            queue_status = "ready"
         except Exception:
-            pass
+            queue_status = "unavailable"
         if not mp_version and hasattr(mp_client, "get_system_version"):
             try:
                 mp_version = await mp_client.get_system_version()
@@ -1221,66 +1247,34 @@ async def get_repair_summary(
 
     today_start = _today_start_utc()
 
+    status = TransferRepairItem.status
+    code = TransferRepairItem.resolution_code
+    when = func.coalesce(TransferRepairItem.resolved_at, TransferRepairItem.updated_at)
     res = await db.execute(
-        select(
-            TransferRepairItem.status,
-            TransferRepairItem.resolution_code,
-            TransferRepairItem.resolved_at,
-            TransferRepairItem.updated_at,
-        )
+        select(status, code, func.count(), func.sum(case((when >= today_start, 1), else_=0)))
+        .group_by(status, code)
     )
-    rows = res.all()
-
-    counts: dict[str, int] = {
-        "pending": 0,
-        "ready": 0,
-        "waiting_env": 0,
-        "needs_confirmation": 0,
-        "conflict": 0,
-        "executing": 0,
-        "resolved_today": 0,
-        "resolved_total": 0,
-        "already_present_verified": 0,
-        "repaired_today": 0,
-        "skipped": 0,
-        "protected": 0,
-        "exhausted": 0,
-    }
-
-    for st, res_code, resolved_at, updated_at in rows:
-        if st in PENDING_STATUSES:
-            counts["pending"] += 1
-        if st == "ready":
-            counts["ready"] += 1
+    counts = dict.fromkeys((
+        "pending", "ready", "waiting_env", "needs_confirmation", "conflict", "executing",
+        "resolved_today", "resolved_total", "already_present_verified", "repaired_today",
+        "skipped", "protected", "exhausted",
+    ), 0)
+    for st, res_code, total, today in res:
+        if st in PENDING_STATUSES or st == "exhausted":
+            counts["pending"] += total
+        if st in ("ready", "needs_confirmation", "conflict", "skipped", "protected", "exhausted"):
+            counts[st] += total
         elif st == "waiting_environment":
-            counts["waiting_env"] += 1
-        elif st == "needs_confirmation":
-            counts["needs_confirmation"] += 1
-        elif st == "conflict":
-            counts["conflict"] += 1
+            counts["waiting_env"] += total
         elif st in ("submitted", "verifying"):
-            counts["executing"] += 1
+            counts["executing"] += total
         elif st == "resolved":
-            counts["resolved_total"] += 1
-            ts = resolved_at or updated_at
-            if ts is not None:
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone.utc)
-                is_today = ts >= today_start
-            else:
-                is_today = False
-            if is_today:
-                counts["resolved_today"] += 1
-                if res_code in ("already_present_verified", "superseded_by_success"):
-                    counts["already_present_verified"] += 1
-                elif res_code == "repaired":
-                    counts["repaired_today"] += 1
-        elif st == "skipped":
-            counts["skipped"] += 1
-        elif st == "protected":
-            counts["protected"] += 1
-        elif st == "exhausted":
-            counts["exhausted"] += 1
+            counts["resolved_total"] += total
+            counts["resolved_today"] += today
+            if res_code in ("already_present_verified", "superseded_by_success"):
+                counts["already_present_verified"] += today
+            elif res_code == "repaired":
+                counts["repaired_today"] += today
 
     return {
         "baseline_status": baseline.baseline_status,
@@ -1297,7 +1291,8 @@ async def get_repair_summary(
         "batch_quota": baseline.batch_quota,
         "retry_budget": baseline.retry_budget,
         "scan_interval_minutes": baseline.scan_interval_minutes,
-        "mp_queue_count": len(mp_queue_tasks),
+        "mp_queue_status": queue_status,
+        "mp_queue_count": len(mp_queue_tasks) if queue_status == "ready" else None,
         "mp_queue_tasks": mp_queue_tasks[:20],
         "counts": counts,
     }
@@ -1535,10 +1530,14 @@ async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient
 
     # 1. 恢复并核验所有 submitted / verifying 项（R19）
     ver_res = await db.execute(
-        select(TransferRepairItem.id).where(TransferRepairItem.status.in_(["submitted", "verifying"])).limit(20)
+        select(TransferRepairItem.id)
+        .where(TransferRepairItem.status.in_(["submitted", "verifying"]))
+        .order_by(TransferRepairItem.updated_at, TransferRepairItem.id)
+        .limit(20)
     )
+    probe_cache = _StorageProbeCache(mp_client)
     for (item_id,) in ver_res.all():
-        await verify_repair_item(db, mp_client, item_id)
+        await verify_repair_item(db, mp_client, item_id, probe_cache=probe_cache)
         tick_info["verified"] += 1
 
     # 2. 达到扫描周期则执行增量扫描
@@ -1558,7 +1557,7 @@ async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient
         now = _utc_now()
         quota = max(1, min(int(baseline.batch_quota or 20), 20))
         ready_res = await db.execute(
-            select(TransferRepairItem.id)
+            select(TransferRepairItem)
             .where(
                 TransferRepairItem.is_protected == False,  # noqa: E712
                 (
@@ -1571,12 +1570,21 @@ async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient
                     )
                 ),
             )
+            .order_by(TransferRepairItem.updated_at, TransferRepairItem.id)
             .limit(quota)
         )
-        ids = [row[0] for row in ready_res.all()]
+        ids = []
+        for item in ready_res.scalars().all():
+            if item.status == "waiting_environment":
+                item.next_retry_at = now + timedelta(minutes=_RETRY_BACKOFF_MINUTES[0])
+                await recheck_single_item(db, mp_client, item.id)
+            if item.status == "ready":
+                ids.append(item.id)
         if ids:
-            exec_res = await execute_repair_plans(db, mp_client, ids)
-            tick_info["auto_executed"] = len(exec_res.get("results", []))
+            exec_res = await execute_repair_plans(db, mp_client, ids, automatic=True)
+            tick_info["auto_executed"] = sum(
+                result.get("status") in ("verifying", "resolved") for result in exec_res["results"]
+            )
 
     return tick_info
 
