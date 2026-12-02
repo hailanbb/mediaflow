@@ -2,13 +2,14 @@
 
 职责：
 - 创建/查询/删除任务
-- 驱动初检引擎
-- 将初检结果写入 SeasonRecord
-- 更新任务状态和汇总统计
+- 驱动初检引擎（支持全量扫描与按失败目录范围局部重试）
+- 按已核实目录范围安全更新 SeasonRecord，保护读取失败或未扫描范围的历史记录
+- 更新任务状态、核实完整性摘要和汇总统计
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from datetime import datetime, timezone
@@ -16,23 +17,30 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.operation import OperationLog
-from app.models.task import Task
-from app.models.season import SeasonRecord
+from app.core.directory_governance import normalize_dir_path
 from app.core.inspector import InspectionResult, SeasonDiagnosis, run_inspection
+from app.models.operation import OperationLog
+from app.models.season import SeasonRecord
+from app.models.task import Task
 from app.services.gap_fill_tracker import (
     build_identity_key,
     refresh_task_summary,
     supersede_changed_identity_records,
 )
 
-import asyncio
-
 TASK_PROGRESS: dict[str, dict] = {}
 TASK_EVENTS: dict[str, asyncio.Event] = {}
 TASK_CANCELLED: set[str] = set()
 TASK_STOP_EVENTS: dict[str, asyncio.Event] = {}
 TASK_RUNNING_WORKERS: dict[str, asyncio.Task] = {}
+
+
+def _is_path_under(path: str | None, prefix: str | None) -> bool:
+    np = normalize_dir_path(path or "")
+    pf = normalize_dir_path(prefix or "")
+    if not np or not pf:
+        return False
+    return np == pf or np.startswith(pf + "/")
 
 
 def get_task_control_event(task_id: str) -> asyncio.Event:
@@ -103,27 +111,62 @@ async def start_background_inspection(task_id: str) -> None:
         TASK_RUNNING_WORKERS.pop(task_id, None)
 
 
-async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult:
-    """执行指定任务的初检流程。
+async def retry_task_directory_inspection(
+    task_id: str,
+    directory_path: str,
+    db: AsyncSession,
+    *,
+    cd2_client=None,
+    mp_client=None,
+    tmdb_client=None,
+) -> InspectionResult:
+    """仅重试指定失败目录范围的初检，成功则更新该目录并清除其失败标记，不影响任务其他目录记录。"""
+    return await execute_inspection(
+        task_id,
+        db,
+        retry_scope_path=directory_path,
+        cd2_client=cd2_client,
+        mp_client=mp_client,
+        tmdb_client=tmdb_client,
+    )
 
-    流程：
-    1. 从数据库获取任务
-    2. 将任务状态设为 running
-    3. 调用初检引擎
-    4. 将诊断结果写入 SeasonRecord
-    5. 更新任务汇总和状态
 
-    Args:
-        task_id: 任务 ID
-        db: 数据库会话
-
-    Returns:
-        InspectionResult
-    """
-    # 1. 获取任务
+async def execute_inspection(
+    task_id: str,
+    db: AsyncSession,
+    *,
+    retry_scope_path: str | None = None,
+    cd2_client=None,
+    mp_client=None,
+    tmdb_client=None,
+) -> InspectionResult:
+    """执行指定任务的初检流程（支持全量扫描与局部目录重试，严格按已核实范围落库）。"""
+    # 1. 获取任务并校验扫描范围
     task = await db.get(Task, task_id)
     if not task:
         raise ValueError(f"任务 {task_id} 不存在")
+
+    norm_task_root = normalize_dir_path(task.source_path)
+    scan_entry_path = normalize_dir_path(retry_scope_path) if retry_scope_path else norm_task_root
+    if not scan_entry_path:
+        raise ValueError("初检目录路径不能为空")
+    if retry_scope_path and not _is_path_under(scan_entry_path, norm_task_root):
+        raise ValueError(f"重试目录 ({scan_entry_path}) 必须位于当前任务初检根路径 ({norm_task_root}) 范围内")
+
+    is_scoped_retry = bool(retry_scope_path and scan_entry_path != norm_task_root)
+
+    # 预先读取历史摘要快照，避免运行期状态更新丢失既有对账与失败目录账本
+    try:
+        prev_summary = json.loads(task.summary_json or "{}")
+        if not isinstance(prev_summary, dict):
+            prev_summary = {}
+    except Exception:
+        prev_summary = {}
+    prev_integrity = (
+        prev_summary.get("inspection_integrity")
+        if isinstance(prev_summary.get("inspection_integrity"), dict)
+        else {}
+    )
 
     # 2. 标记为执行中
     task.status = "running"  # type: ignore[assignment]
@@ -136,7 +179,7 @@ async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult
         "total": 0,
         "current_show": "",
         "percent": 0,
-        "message": "正在初始化初检...",
+        "message": f"正在重试扫描目录: {scan_entry_path}..." if is_scoped_retry else "正在初始化初检...",
         "error": None,
     }
 
@@ -161,16 +204,19 @@ async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult
         }
 
     try:
-        # 3. 调用初检引擎 — 注入真实客户端
+        # 3. 调用初检引擎 — 支持外部注入 Mock 客户端以便离线测试验收
         from app.clients.clouddrive2 import CloudDrive2Client
         from app.clients.moviepilot import MoviePilotClient
         from app.clients.tmdb import TMDBClient
         from app.config import get_settings
 
         settings = get_settings()
-        cd2 = CloudDrive2Client()
-        mp = MoviePilotClient()
-        tmdb = TMDBClient()
+        own_cd2 = cd2_client is None
+        own_mp = mp_client is None
+        own_tmdb = tmdb_client is None
+        cd2 = cd2_client if cd2_client is not None else CloudDrive2Client()
+        mp = mp_client if mp_client is not None else MoviePilotClient()
+        tmdb = tmdb_client if tmdb_client is not None else TMDBClient()
         stop_event = asyncio.Event()
         TASK_STOP_EVENTS[task_id] = stop_event
         if task_id in TASK_CANCELLED:
@@ -181,7 +227,7 @@ async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult
         try:
             result = await run_inspection(
                 task_id=task_id,
-                source_path=task.source_path,
+                source_path=scan_entry_path,
                 cd2_client=cd2,
                 mp_client=mp,
                 tmdb_client=tmdb,
@@ -195,27 +241,38 @@ async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult
                 db=db,
             )
         finally:
-            await cd2.close()
-            await mp.close()
-            await tmdb.close()
+            if own_cd2 and hasattr(cd2, "close"):
+                await cd2.close()
+            if own_mp and hasattr(mp, "close"):
+                await mp.close()
+            if own_tmdb and hasattr(tmdb, "close"):
+                await tmdb.close()
 
         if task_id in TASK_CANCELLED:
-            TASK_PROGRESS[task_id].update(status="stopping", current_show="",
-                                          message=f"扫描已结束，正在保存 {len(result.seasons)} 季")
+            TASK_PROGRESS[task_id].update(
+                status="stopping",
+                current_show="",
+                message=f"扫描已结束，正在保存 {len(result.seasons)} 季",
+            )
+
         # 人工完成标记按任务和源季路径保留，重扫生成新记录 ID 后仍然有效。
-        handled_logs = await db.scalars(select(OperationLog.detail_json).where(
-            OperationLog.task_id == task_id, OperationLog.action == "manually_handled"))
+        handled_logs = await db.scalars(
+            select(OperationLog.detail_json).where(
+                OperationLog.task_id == task_id,
+                OperationLog.action == "manually_handled",
+            )
+        )
         handled_paths = {json.loads(detail)["season_path"] for detail in handled_logs if detail}
         for diag in result.seasons:
             if diag.season_path in handled_paths:
                 diag.status = "manually_handled"
         result.compute_summary()
 
-        # 4. 结果安全落库与历史保护（重检中止时不覆盖未扫描范围）
+        # 4. 结果按已核实范围安全落库（区分“成功且为空”“读取失败”“尚未扫描”）
         is_stopped = task_id in TASK_CANCELLED
 
-        if is_stopped and len(result.seasons) == 0:
-            # 零产出中止保护：严禁删除旧记录！完整保留上次发布的季记录与汇总
+        if is_stopped and len(result.seasons) == 0 and not result.failed_directories:
+            # 零产出手动中止保护：严禁删除旧记录，完整保留上次发布的季记录与汇总
             task.status = "stopped"  # type: ignore[assignment]
             await db.commit()
 
@@ -234,193 +291,285 @@ async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult
             return result
 
         now_checked = datetime.now(timezone.utc)
-        scanned_show_paths = {diag.show_path for diag in result.seasons}
+        norm_scanned_show_paths = {normalize_dir_path(diag.show_path) for diag in result.seasons if diag.show_path}
 
-        # 快照上一轮记录以支持连载季上游请求失败保护与季终转出追踪 (Section 4, L10, L11)
         from app.core.season_classifier import build_work_key, consolidate_seasons_to_work_records
         prev_all_rows = list(
             (await db.scalars(select(SeasonRecord).where(SeasonRecord.task_id == task_id))).all()
         )
-        prev_by_season_path = {r.season_path: r for r in prev_all_rows if r.season_path}
+        prev_by_season_path = {normalize_dir_path(r.season_path): r for r in prev_all_rows if r.season_path}
         prev_work_recs, _ = consolidate_seasons_to_work_records(prev_all_rows)
         prev_airing_by_wkey = {
             build_work_key(w): w for w in prev_work_recs if w.get("main_category") == "airing"
         }
 
+        # 合并构建当前任务的活跃失败目录账本与未扫描目录账本
+        curr_failed_dirs: list[dict] = []
+        seen_curr_fp: set[str] = set()
+        for fd in (result.failed_directories or []):
+            if not isinstance(fd, dict):
+                continue
+            fp = normalize_dir_path(fd.get("path") or "")
+            if not fp or fp in seen_curr_fp:
+                continue
+            seen_curr_fp.add(fp)
+            curr_failed_dirs.append({
+                "path": fp,
+                "name": str(fd.get("name") or fp.rsplit("/", 1)[-1] or fp),
+                "error": str(fd.get("error") or "目录读取失败"),
+                "error_kind": str(fd.get("error_kind") or "read_error"),
+                "is_root": bool(fd.get("is_root") and not is_scoped_retry),
+            })
+
+        curr_unscanned_dirs = [
+            normalize_dir_path(p)
+            for p in (result.unscanned_directories or [])
+            if normalize_dir_path(p) and normalize_dir_path(p) not in seen_curr_fp
+        ]
+
+        if is_scoped_retry:
+            # 局部重试某目录：仅替换 scan_entry_path 范围内的失败/未扫描状态，保留其他兄弟目录原有的失败记录
+            merged_failed_dirs: list[dict] = []
+            for pfd in (prev_integrity.get("failed_directories") or []):
+                if not isinstance(pfd, dict):
+                    continue
+                pfp = normalize_dir_path(pfd.get("path") or "")
+                if pfp and not _is_path_under(pfp, scan_entry_path):
+                    merged_failed_dirs.append(pfd)
+            merged_failed_dirs.extend(curr_failed_dirs)
+
+            merged_unscanned_dirs = [
+                normalize_dir_path(p)
+                for p in (prev_integrity.get("unscanned_directories") or [])
+                if normalize_dir_path(p) and not _is_path_under(p, scan_entry_path)
+            ]
+            for up in curr_unscanned_dirs:
+                if up not in merged_unscanned_dirs:
+                    merged_unscanned_dirs.append(up)
+        else:
+            merged_failed_dirs = curr_failed_dirs
+            merged_unscanned_dirs = curr_unscanned_dirs
+
+        protected_unverified_prefixes = {
+            normalize_dir_path(d.get("path") or "")
+            for d in merged_failed_dirs
+            if d.get("path")
+        } | set(merged_unscanned_dirs)
+
         today_iso = datetime.now().strftime("%Y-%m-%d")
         from app.core.inspector import unverified_metadata_candidates
         from app.core.manual_confirmation import compute_asset_fingerprint
 
-        for diag in result.seasons:
-            ev_d = dict(diag.evidence or {})
-            if diag.season_path in prev_by_season_path:
-                prev_r = prev_by_season_path[diag.season_path]
-                try:
-                    prev_ev = json.loads(prev_r.evidence_json or "{}")
-                except Exception:
-                    prev_ev = {}
-                if not isinstance(prev_ev, dict):
-                    prev_ev = {}
-                prev_b_ev = dict((prev_ev.get("broadcast_evidence") or {}) if isinstance(prev_ev, dict) else {})
-                if ev_d.get("meta_status") == "fetch_failed" and (prev_r.status == "airing" or prev_b_ev.get("status") in ("airing", "upcoming")):
-                    upc_sched = list(prev_b_ev.get("upcoming_schedule") or [])
-                    all_expired = bool(upc_sched) and all(
-                        str(x.get("air_date") or "9999-99-99")[:10] <= today_iso for x in upc_sched
-                    )
-                    if all_expired:
-                        diag.status = "period_review"
-                        diag.season_finished = False
-                        diag.total_episodes = prev_r.total_episodes
-                        diag.status_detail = "证据待决 · 安全保留：本次核查未完成且上次排期已失效，需重新初检核实最新播期。"
-                        prev_b_ev["status"] = "evidence_pending"
-                        prev_b_ev["last_check_incomplete"] = True
-                        ev_d["meta_status"] = "ok"
-                        ev_d["broadcast_evidence"] = prev_b_ev
-                        diag.evidence = ev_d
-                    else:
-                        diag.status = "airing"
-                        diag.season_finished = False
-                        diag.total_episodes = prev_r.total_episodes
-                        prev_b_ev["last_check_incomplete"] = True
-                        prev_b_ev["last_check_error"] = diag.status_detail
-                        base_prev_detail = re.sub(r"（本次核查未完成.*?）", "", str(prev_r.status_detail or "连载留源中"))
-                        diag.status_detail = f"{base_prev_detail}（本次核查未完成，保留上次有效结论）"
-                        ev_d["meta_status"] = "ok"
-                        ev_d["broadcast_evidence"] = prev_b_ev
-                        diag.evidence = ev_d
-
-                # 跨轮资产指纹差分智能 (Delta Intelligence)
-                prev_fp = str(prev_ev.get("asset_fingerprint") or "")
-                if not prev_fp:
+        diags_to_insert: list[SeasonDiagnosis] = []
+        if not result.root_read_failed:
+            for diag in result.seasons:
+                norm_diag_sp = normalize_dir_path(diag.season_path)
+                norm_diag_sh = normalize_dir_path(diag.show_path)
+                if any(
+                    _is_path_under(norm_diag_sp, pf) or _is_path_under(norm_diag_sh, pf)
+                    for pf in protected_unverified_prefixes
+                ):
+                    continue
+                ev_d = dict(diag.evidence or {})
+                if norm_diag_sp in prev_by_season_path:
+                    prev_r = prev_by_season_path[norm_diag_sp]
                     try:
-                        p_rec_eps = json.loads(prev_r.recognized_episodes_json or "[]")
+                        prev_ev = json.loads(prev_r.evidence_json or "{}")
                     except Exception:
-                        p_rec_eps = []
-                    try:
-                        p_dup_eps = json.loads(prev_r.duplicate_episodes_json or "[]")
-                    except Exception:
-                        p_dup_eps = []
-                    p_arc_eps = ((prev_ev.get("dual_archive_info") or {}).get("archived_episodes") or [])
-                    prev_fp = compute_asset_fingerprint(
-                        recognized_episodes=p_rec_eps,
-                        duplicate_episodes=p_dup_eps,
-                        local_episode_count=prev_r.local_episode_count or 0,
-                        archived_episodes=p_arc_eps,
-                        total_episodes=prev_r.total_episodes,
-                        season_finished=prev_r.season_finished,
-                        meta_status=str(prev_ev.get("meta_status") or ""),
-                        broadcast_status=str(prev_b_ev.get("status") or ""),
-                    )
-                curr_fp = str(ev_d.get("asset_fingerprint") or "")
-                if not curr_fp:
-                    c_arc_eps = ((ev_d.get("dual_archive_info") or {}).get("archived_episodes") or [])
-                    curr_fp = compute_asset_fingerprint(
-                        recognized_episodes=diag.recognized_episodes,
-                        duplicate_episodes=diag.duplicate_episodes,
-                        local_episode_count=diag.local_episode_count or 0,
-                        archived_episodes=c_arc_eps,
-                        total_episodes=diag.total_episodes,
-                        season_finished=diag.season_finished,
-                        meta_status=str(ev_d.get("meta_status") or ""),
-                        broadcast_status=str((ev_d.get("broadcast_evidence") or {}).get("status") or ""),
-                    )
-                    ev_d["asset_fingerprint"] = curr_fp
+                        prev_ev = {}
+                    if not isinstance(prev_ev, dict):
+                        prev_ev = {}
+                    prev_b_ev = dict((prev_ev.get("broadcast_evidence") or {}) if isinstance(prev_ev, dict) else {})
+                    if ev_d.get("meta_status") == "fetch_failed" and (
+                        prev_r.status == "airing" or prev_b_ev.get("status") in ("airing", "upcoming")
+                    ):
+                        upc_sched = list(prev_b_ev.get("upcoming_schedule") or [])
+                        all_expired = bool(upc_sched) and all(
+                            str(x.get("air_date") or "9999-99-99")[:10] <= today_iso for x in upc_sched
+                        )
+                        if all_expired:
+                            diag.status = "period_review"
+                            diag.season_finished = False
+                            diag.total_episodes = prev_r.total_episodes
+                            diag.status_detail = "证据待决 · 安全保留：本次核查未完成且上次排期已失效，需重新初检核实最新播期。"
+                            prev_b_ev["status"] = "evidence_pending"
+                            prev_b_ev["last_check_incomplete"] = True
+                            ev_d["meta_status"] = "ok"
+                            ev_d["broadcast_evidence"] = prev_b_ev
+                            diag.evidence = ev_d
+                        else:
+                            diag.status = "airing"
+                            diag.season_finished = False
+                            diag.total_episodes = prev_r.total_episodes
+                            prev_b_ev["last_check_incomplete"] = True
+                            prev_b_ev["last_check_error"] = diag.status_detail
+                            base_prev_detail = re.sub(
+                                r"（本次核查未完成.*?）", "", str(prev_r.status_detail or "连载留源中")
+                            )
+                            diag.status_detail = f"{base_prev_detail}（本次核查未完成，保留上次有效结论）"
+                            ev_d["meta_status"] = "ok"
+                            ev_d["broadcast_evidence"] = prev_b_ev
+                            diag.evidence = ev_d
 
-                had_legacy_candidate_pollution = bool(
-                    unverified_metadata_candidates(prev_ev, prev_r.tmdb_id, prev_r.season_number)
-                    and prev_r.total_episodes is not None
-                )
-                if prev_r.status in ("unknown", "period_review", "archive_check", "identity_review") and not had_legacy_candidate_pollution:
-                    if curr_fp == prev_fp and diag.status in ("unknown", "period_review", "archive_check"):
-                        ev_d["delta_state"] = "unchanged_shelved"
-                        ev_d["delta_note"] = "跨轮资产与元数据指纹未变，已自动静默折叠"
-                    elif curr_fp != prev_fp:
-                        ev_d["delta_state"] = "progressed"
-                        ev_d["delta_note"] = "检测到物理文件或官方元数据较上轮发生实质变化"
-                diag.evidence = ev_d
+                    # 跨轮资产指纹差分智能 (Delta Intelligence)
+                    prev_fp = str(prev_ev.get("asset_fingerprint") or "")
+                    if not prev_fp:
+                        try:
+                            p_rec_eps = json.loads(prev_r.recognized_episodes_json or "[]")
+                        except Exception:
+                            p_rec_eps = []
+                        try:
+                            p_dup_eps = json.loads(prev_r.duplicate_episodes_json or "[]")
+                        except Exception:
+                            p_dup_eps = []
+                        p_arc_eps = (prev_ev.get("dual_archive_info") or {}).get("archived_episodes") or []
+                        prev_fp = compute_asset_fingerprint(
+                            recognized_episodes=p_rec_eps,
+                            duplicate_episodes=p_dup_eps,
+                            local_episode_count=prev_r.local_episode_count or 0,
+                            archived_episodes=p_arc_eps,
+                            total_episodes=prev_r.total_episodes,
+                            season_finished=prev_r.season_finished,
+                            meta_status=str(prev_ev.get("meta_status") or ""),
+                            broadcast_status=str(prev_b_ev.get("status") or ""),
+                        )
+                    curr_fp = str(ev_d.get("asset_fingerprint") or "")
+                    if not curr_fp:
+                        c_arc_eps = (ev_d.get("dual_archive_info") or {}).get("archived_episodes") or []
+                        curr_fp = compute_asset_fingerprint(
+                            recognized_episodes=diag.recognized_episodes,
+                            duplicate_episodes=diag.duplicate_episodes,
+                            local_episode_count=diag.local_episode_count or 0,
+                            archived_episodes=c_arc_eps,
+                            total_episodes=diag.total_episodes,
+                            season_finished=diag.season_finished,
+                            meta_status=str(ev_d.get("meta_status") or ""),
+                            broadcast_status=str((ev_d.get("broadcast_evidence") or {}).get("status") or ""),
+                        )
+                        ev_d["asset_fingerprint"] = curr_fp
+
+                    had_legacy_candidate_pollution = bool(
+                        unverified_metadata_candidates(prev_ev, prev_r.tmdb_id, prev_r.season_number)
+                        and prev_r.total_episodes is not None
+                    )
+                    if (
+                        prev_r.status in ("unknown", "period_review", "archive_check", "identity_review")
+                        and not had_legacy_candidate_pollution
+                    ):
+                        if curr_fp == prev_fp and diag.status in ("unknown", "period_review", "archive_check"):
+                            ev_d["delta_state"] = "unchanged_shelved"
+                            ev_d["delta_note"] = "跨轮资产与元数据指纹未变，已自动静默折叠"
+                        elif curr_fp != prev_fp:
+                            ev_d["delta_state"] = "progressed"
+                            ev_d["delta_note"] = "检测到物理文件或官方元数据较上轮发生实质变化"
+                    diag.evidence = ev_d
+                diags_to_insert.append(diag)
         result.compute_summary()
 
-        if is_stopped:
-            # 部分完成中止：仅删除本轮已完整扫描的剧目旧记录，保留其余未扫描剧目的历史记录
-            old_records_to_del = await db.scalars(
-                select(SeasonRecord).where(
-                    SeasonRecord.task_id == task_id,
-                    SeasonRecord.show_path.in_(scanned_show_paths),
-                )
-            )
-            for old in old_records_to_del.all():
-                await db.delete(old)
-            await db.flush()
-        else:
-            # 完整扫描成功：全量替换该任务旧记录
+        # 仅当本次入口目录成功读取时，才替换 scan_entry_path 内已核实范围的旧记录；
+        # 入口读取失败、落入失败子目录或未扫描子目录范围的旧记录 100% 保留上次核实结果与核实时间。
+        if not result.root_read_failed:
             for old in prev_all_rows:
+                old_sp = normalize_dir_path(old.season_path or "")
+                old_sh = normalize_dir_path(old.show_path or "")
+                in_scan_scope = _is_path_under(old_sp, scan_entry_path) or _is_path_under(old_sh, scan_entry_path)
+                if not in_scan_scope:
+                    continue
+                if any(
+                    _is_path_under(old_sp, pf) or _is_path_under(old_sh, pf)
+                    for pf in protected_unverified_prefixes
+                ):
+                    continue
+                if is_stopped and old_sh not in norm_scanned_show_paths:
+                    continue
                 await db.delete(old)
             await db.flush()
 
-        for diag in result.seasons:
-            ev_diag = diag.evidence or {}
-            b_ev_diag = (ev_diag.get("broadcast_evidence") or {}) if isinstance(ev_diag, dict) else {}
-            prev_r = prev_by_season_path.get(diag.season_path)
-            rec_checked_at = (
-                prev_r.last_checked_at
-                if (b_ev_diag.get("last_check_incomplete") and prev_r and prev_r.last_checked_at)
-                else now_checked
-            )
-            record = SeasonRecord(
-                task_id=task_id,
-                show_name=diag.show_name,
-                show_path=diag.show_path,
-                tmdb_id=diag.tmdb_id,
-                season_number=diag.season_number,
-                season_path=diag.season_path,
-                total_episodes=diag.total_episodes,
-                local_episode_count=diag.local_episode_count,
-                recognized_episodes_json=json.dumps(diag.recognized_episodes),
-                missing_episodes_json=json.dumps(diag.missing_episodes),
-                duplicate_episodes_json=json.dumps(diag.duplicate_episodes),
-                status=diag.status,
-                status_detail=diag.status_detail,
-                archive_target_path=diag.archive_target_path,
-                season_finished=diag.season_finished,
-                evidence_json=json.dumps(ev_diag, ensure_ascii=False),
-                conflict_json=json.dumps(diag.conflict or {}, ensure_ascii=False),
-                mapping_json=json.dumps(diag.mapping or {}, ensure_ascii=False),
-                last_checked_at=rec_checked_at,
-            )
-            db.add(record)
-            await db.flush()
-            active_id_key = build_identity_key(
-                diag.show_name,
-                diag.tmdb_id,
-                diag.season_number,
-                diag.mapping or None,
-            )
-            await supersede_changed_identity_records(
-                db=db,
-                task_id=task_id,
-                season_path=diag.season_path,
-                active_identity_key=active_id_key,
-                new_season_record_id=record.id,
-            )
+            for diag in diags_to_insert:
+                ev_diag = diag.evidence or {}
+                b_ev_diag = (ev_diag.get("broadcast_evidence") or {}) if isinstance(ev_diag, dict) else {}
+                prev_r = prev_by_season_path.get(normalize_dir_path(diag.season_path))
+                rec_checked_at = (
+                    prev_r.last_checked_at
+                    if (b_ev_diag.get("last_check_incomplete") and prev_r and prev_r.last_checked_at)
+                    else now_checked
+                )
+                record = SeasonRecord(
+                    task_id=task_id,
+                    show_name=diag.show_name,
+                    show_path=diag.show_path,
+                    tmdb_id=diag.tmdb_id,
+                    season_number=diag.season_number,
+                    season_path=diag.season_path,
+                    total_episodes=diag.total_episodes,
+                    local_episode_count=diag.local_episode_count,
+                    recognized_episodes_json=json.dumps(diag.recognized_episodes),
+                    missing_episodes_json=json.dumps(diag.missing_episodes),
+                    duplicate_episodes_json=json.dumps(diag.duplicate_episodes),
+                    status=diag.status,
+                    status_detail=diag.status_detail,
+                    archive_target_path=diag.archive_target_path,
+                    season_finished=diag.season_finished,
+                    evidence_json=json.dumps(ev_diag, ensure_ascii=False),
+                    conflict_json=json.dumps(diag.conflict or {}, ensure_ascii=False),
+                    mapping_json=json.dumps(diag.mapping or {}, ensure_ascii=False),
+                    last_checked_at=rec_checked_at,
+                )
+                db.add(record)
+                await db.flush()
+                active_id_key = build_identity_key(
+                    diag.show_name,
+                    diag.tmdb_id,
+                    diag.season_number,
+                    diag.mapping or None,
+                )
+                await supersede_changed_identity_records(
+                    db=db,
+                    task_id=task_id,
+                    season_path=diag.season_path,
+                    active_identity_key=active_id_key,
+                    new_season_record_id=record.id,
+                )
 
-        # 5. 更新任务汇总（扣除已推送全涵盖，保留真实待补清单）与连载季转出记录
-        final_status = "stopped" if is_stopped else "completed"
+        # 5. 更新任务状态、核实完整性摘要与五模块统计
+        is_full_root_fail = bool(result.root_read_failed and not is_scoped_retry)
+        has_any_failure = len(merged_failed_dirs) > 0
+        has_unscanned = len(merged_unscanned_dirs) > 0
+
+        if is_stopped:
+            final_status = "stopped"
+        elif is_full_root_fail:
+            final_status = "failed"
+        elif has_any_failure or has_unscanned:
+            final_status = "partial"
+        else:
+            final_status = "completed"
 
         task.status = final_status  # type: ignore[assignment]
-        if not is_stopped:
-            try:
-                seed_summary = json.loads(task.summary_json or "{}")
-                if not isinstance(seed_summary, dict):
-                    seed_summary = {}
-            except Exception:
-                seed_summary = {}
-            seed_summary["discovered_show_dirs"] = int(getattr(result, "discovered_show_dirs", 0) or 0)
-            seed_summary["skipped_empty_dirs"] = int(getattr(result, "skipped_empty_dirs", 0) or 0)
-            task.summary_json = json.dumps(seed_summary, ensure_ascii=False)  # type: ignore[assignment]
+        seed_summary = dict(prev_summary)
+        if not is_stopped and not is_scoped_retry and not result.root_read_failed:
+            if not has_any_failure and not has_unscanned:
+                seed_summary["discovered_show_dirs"] = int(getattr(result, "discovered_show_dirs", 0) or 0)
+                seed_summary["skipped_empty_dirs"] = int(getattr(result, "skipped_empty_dirs", 0) or 0)
+            else:
+                seed_summary["discovered_show_dirs"] = max(
+                    int(prev_summary.get("discovered_show_dirs") or 0),
+                    int(getattr(result, "discovered_show_dirs", 0) or 0),
+                )
+                seed_summary["skipped_empty_dirs"] = int(getattr(result, "skipped_empty_dirs", 0) or 0)
+
+        seed_summary["inspection_integrity"] = {
+            "complete": final_status == "completed",
+            "root_read_failed": is_full_root_fail,
+            "failed_directories": merged_failed_dirs,
+            "unscanned_directories": merged_unscanned_dirs,
+            "checked_at": now_checked.isoformat(),
+        }
+        task.summary_json = json.dumps(seed_summary, ensure_ascii=False)  # type: ignore[assignment]
         summary_dict = await refresh_task_summary(task_id, db)
 
         airing_transitions: list[dict] = []
-        if prev_airing_by_wkey:
+        if prev_airing_by_wkey and not is_full_root_fail:
             curr_rows = await get_task_seasons(task_id, None, db)
             curr_work_recs, _ = consolidate_seasons_to_work_records(curr_rows)
             curr_by_wkey = {build_work_key(w): w for w in curr_work_recs}
@@ -453,6 +602,22 @@ async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult
         await db.commit()
 
         total_db_seasons = len(await get_task_seasons(task_id, None, db))
+        integrity_out = (summary_dict.get("inspection_integrity") or {}) if isinstance(summary_dict, dict) else {}
+        banner_msg = str(integrity_out.get("banner_message") or "")
+
+        if is_stopped:
+            prog_msg = f"初检已停止：已保存已分析的 {len(diags_to_insert)} 季（当前任务共保留 {total_db_seasons} 季）"
+            prog_err = None
+        elif banner_msg:
+            prog_msg = banner_msg
+            prog_err = "; ".join(result.errors) if result.errors else banner_msg
+        else:
+            prog_msg = (
+                f"目录重试完成：已更新 {len(diags_to_insert)} 季（全任务共 {total_db_seasons} 季）"
+                if is_scoped_retry
+                else f"初检完成：已分析 {len(diags_to_insert)} 季"
+            )
+            prog_err = None
 
         TASK_PROGRESS[task_id] = {
             "task_id": task_id,
@@ -461,8 +626,8 @@ async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult
             "total": total_db_seasons,
             "current_show": "",
             "percent": 100 if not is_stopped else TASK_PROGRESS.get(task_id, {}).get("percent", 50),
-            "message": f"初检已停止：已保存已分析的 {len(result.seasons)} 季（当前任务共保留 {total_db_seasons} 季）" if is_stopped else f"初检完成：已分析 {len(result.seasons)} 季",
-            "error": None,
+            "message": prog_msg,
+            "error": prog_err,
         }
 
         TASK_EVENTS.pop(task_id, None)
@@ -495,16 +660,7 @@ async def execute_inspection(task_id: str, db: AsyncSession) -> InspectionResult
 async def get_task_seasons(
     task_id: str, status: str | None, db: AsyncSession
 ) -> list[SeasonRecord]:
-    """获取任务关联的剧季记录，可按状态过滤。
-
-    Args:
-        task_id: 任务 ID
-        status: 可选状态过滤（archive_ready / review_needed / download_needed / airing）
-        db: 数据库会话
-
-    Returns:
-        SeasonRecord 列表
-    """
+    """获取任务关联的剧季记录，可按状态过滤。"""
     stmt = select(SeasonRecord).where(
         SeasonRecord.task_id == task_id,
         SeasonRecord.status.not_in(("manually_handled", "verified_complete", "cleaned_redundant", "source_absent", "archived")),

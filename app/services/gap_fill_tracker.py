@@ -1335,6 +1335,146 @@ def compute_directory_reconciliation(
     }
 
 
+def _path_under_prefix(target_path: str | None, prefix: str) -> bool:
+    tp = _norm_path(target_path)
+    pf = _norm_path(prefix)
+    if not tp or not pf:
+        return False
+    return tp == pf or tp.startswith(pf + "/")
+
+
+def compute_inspection_integrity_summary(
+    work_records: list[dict[str, Any]],
+    raw_integrity: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """计算初检核实范围完整性摘要：标明失败目录、保留季数以及哪些分类数字沿用上次结果。"""
+    base = raw_integrity if isinstance(raw_integrity, dict) else {}
+    raw_failed = list(base.get("failed_directories") or [])
+    raw_unscanned = [str(p) for p in (base.get("unscanned_directories") or []) if p]
+    root_read_failed = bool(base.get("root_read_failed"))
+    checked_at = str(base.get("checked_at") or "")
+
+    failed_dirs: list[dict[str, Any]] = []
+    seen_fp: set[str] = set()
+    for fd in raw_failed:
+        if not isinstance(fd, dict):
+            continue
+        fp = _norm_path(fd.get("path"))
+        if not fp or fp in seen_fp:
+            continue
+        seen_fp.add(fp)
+        failed_dirs.append({
+            "path": fp,
+            "name": str(fd.get("name") or fp.rsplit("/", 1)[-1] or fp),
+            "error": str(fd.get("error") or "目录读取失败"),
+            "error_kind": str(fd.get("error_kind") or "read_error"),
+            "is_root": bool(fd.get("is_root")),
+            "retained_season_count": 0,
+        })
+
+    unscanned_dirs = sorted({_norm_path(p) for p in raw_unscanned if _norm_path(p)} - seen_fp)
+    unverified_prefixes = set(seen_fp) | set(unscanned_dirs)
+    is_complete = bool(base.get("complete", True)) and not failed_dirs and not unscanned_dirs and not root_read_failed
+
+    if is_complete:
+        return {
+            "complete": True,
+            "root_read_failed": False,
+            "failed_directories": [],
+            "unscanned_directories": [],
+            "retained_season_count": 0,
+            "verified_season_count": len(work_records),
+            "retained_category_counts": {},
+            "retained_summary_labels": [],
+            "banner_message": "",
+            "checked_at": checked_at,
+        }
+
+    cat_names = {
+        "review": "待复核清理",
+        "anomaly": "异常剧集",
+        "download": "缺集待补",
+        "archive": "齐全可归档",
+        "airing": "连载留源",
+        "held": "暂不处理",
+    }
+    retained_cat_counts: dict[str, int] = {}
+    retained_total = 0
+
+    for w in work_records:
+        cand_paths: list[str] = []
+        for k in ("season_path", "show_path"):
+            if w.get(k):
+                cand_paths.append(str(w[k]))
+        for ar in (w.get("associated_records") or []):
+            if isinstance(ar, dict):
+                for k in ("season_path", "show_path"):
+                    if ar.get(k):
+                        cand_paths.append(str(ar[k]))
+        matched_unverified = False
+        for fd in failed_dirs:
+            f_pref = fd["path"]
+            # 若失败路径精确到 Season 子目录，仅匹配 season_path；若失败路径为剧目录或父目录，则匹配 show_path/season_path
+            if any(_path_under_prefix(cp, f_pref) for cp in cand_paths):
+                fd["retained_season_count"] = int(fd.get("retained_season_count") or 0) + 1
+                matched_unverified = True
+        if not matched_unverified and unscanned_dirs:
+            if any(_path_under_prefix(cp, up) for cp in cand_paths for up in unscanned_dirs):
+                matched_unverified = True
+        if matched_unverified:
+            w["retained_from_previous"] = True
+            retained_total += 1
+            mcat = str(w.get("main_category") or "")
+            if mcat:
+                retained_cat_counts[mcat] = retained_cat_counts.get(mcat, 0) + 1
+
+    verified_total = max(0, len(work_records) - retained_total)
+    retained_labels = [
+        f"{cat_names.get(cat, cat)} {cnt} 季"
+        for cat in ("review", "anomaly", "download", "archive", "airing", "held")
+        if (cnt := retained_cat_counts.get(cat, 0)) > 0
+    ]
+
+    timeout_cnt = sum(1 for fd in failed_dirs if fd.get("error_kind") == "timeout")
+    other_err_cnt = len(failed_dirs) - timeout_cnt
+    if failed_dirs:
+        if timeout_cnt > 0 and other_err_cnt == 0:
+            err_desc = f"{timeout_cnt} 个目录读取超时"
+        elif timeout_cnt == 0:
+            err_desc = f"{other_err_cnt} 个目录读取失败"
+        else:
+            err_desc = f"{timeout_cnt} 个目录读取超时、{other_err_cnt} 个目录读取失败"
+
+        if verified_total == 0 and retained_total > 0:
+            banner_msg = f"本次初检未完成。{err_desc}，已保留上次核实的 {retained_total} 季。"
+        elif verified_total > 0 and retained_total > 0:
+            banner_msg = f"本次初检未完成。{err_desc}，本次已更新 {verified_total} 季，已保留上次核实的 {retained_total} 季。"
+        elif verified_total > 0:
+            banner_msg = f"本次初检未完成。{err_desc}，本次已更新 {verified_total} 季。"
+        else:
+            banner_msg = f"本次初检未完成。{err_desc}。"
+    elif unscanned_dirs:
+        if retained_total > 0:
+            banner_msg = f"本次初检未完成。尚有 {len(unscanned_dirs)} 个目录未扫描，已保留上次核实的 {retained_total} 季。"
+        else:
+            banner_msg = f"本次初检未完成。尚有 {len(unscanned_dirs)} 个目录未扫描。"
+    else:
+        banner_msg = "本次初检未完成，部分范围待重新核实。"
+
+    return {
+        "complete": False,
+        "root_read_failed": root_read_failed,
+        "failed_directories": failed_dirs,
+        "unscanned_directories": unscanned_dirs,
+        "retained_season_count": retained_total,
+        "verified_season_count": verified_total,
+        "retained_category_counts": retained_cat_counts,
+        "retained_summary_labels": retained_labels,
+        "banner_message": banner_msg,
+        "checked_at": checked_at,
+    }
+
+
 async def refresh_task_summary(task_id: str, db: AsyncSession) -> dict[str, Any]:
     """统一重算 Task.summary_json（按作品季互斥分流与唯一主待办归并）。"""
     task = await db.get(Task, task_id)
@@ -1410,6 +1550,8 @@ async def refresh_task_summary(task_id: str, db: AsyncSession) -> dict[str, Any]
     work_records, counts = consolidate_seasons_to_work_records(records_with_gap_view, pending_dir_group_ids)
 
     prev_summary = _parse_json_safe(getattr(task, "summary_json", None), {}) if task else {}
+    raw_integrity = prev_summary.get("inspection_integrity") if isinstance(prev_summary, dict) else None
+    integrity_summary = compute_inspection_integrity_summary(work_records, raw_integrity)
     reconcile_stats = compute_directory_reconciliation(
         summary_records=summary_records,
         active_seasons=all_seasons,
@@ -1434,6 +1576,7 @@ async def refresh_task_summary(task_id: str, db: AsyncSession) -> dict[str, Any]
         "anomaly_cleanable": counts.get("anomaly_cleanable", 0),
         "anomaly_pending_evidence": counts.get("anomaly_pending_evidence", 0),
         **reconcile_stats,
+        "inspection_integrity": integrity_summary,
     }
     if isinstance(prev_summary, dict) and prev_summary.get("last_airing_transitions"):
         summary["last_airing_transitions"] = prev_summary["last_airing_transitions"]

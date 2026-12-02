@@ -20,6 +20,9 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.2 第一批：初检已核实范围增量更新、单目录重试与订阅补缺单种回执验收", "cmd": [sys.executable, "tests/test_v262_batch1_inspection_and_sub_gap.py"], "type": "python"},
+    {"name": "v2.6.2 第二批：整理失败历史断点续扫与存储格式异常待核实验收", "cmd": [sys.executable, "tests/test_v262_batch2_transfer_backfill_and_storage.py"], "type": "python"},
+    {"name": "v2.6.2 第三批：大任务先分类再按需生成页签明细与全页签一致性基准", "cmd": [sys.executable, "tests/test_v262_batch3_large_task_tab_perf.py"], "type": "python"},
     {"name": "v2.6.1 MoviePilot 运维页与手动下载回执", "cmd": ["node", "tests/test_v261_moviepilot_ui.js"], "type": "node"},
     {"name": "v2.6.0 归档和清理计划、连载与回执恢复", "cmd": [sys.executable, "tests/test_v260_archive_plans.py"], "type": "python"},
     {"name": "v2.6.0 季清单预取和整季包取证", "cmd": [sys.executable, "tests/test_season_query_and_pack_evidence.py"], "type": "python"},

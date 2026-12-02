@@ -361,47 +361,8 @@ def build_work_key(rec: Any) -> str:
     return f"show:{show_name}:S{season_number}"
 
 
-def consolidate_seasons_to_work_records(
-    records: Sequence[Any],
-    pending_dir_group_ids: set[str] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """对给定的物理剧季记录列表，按作品季执行唯一主待办归并与优先级互斥分流.
-
-    返回: (work_records, counts)
-    每个 work_record 均包含:
-      - main_category: 'anomaly' | 'airing' | 'download' | 'review' | 'archive'
-      - is_primary_work_record: True
-      - associated_records: list[dict] (组内其他物理目录的记录摘要)
-      - total_dir_count: 物理目录总数
-      - 原始记录的其他字段
-    """
-    if not records:
-        return [], {
-            "archive": 0,
-            "review": 0,
-            "review_clean": 0,
-            "download": 0,
-            "download_pushed": 0,
-            "download_no_resource": 0,
-            "airing": 0,
-            "anomaly": 0,
-            "anomaly_decision": 0,
-            "anomaly_cleanable": 0,
-            "anomaly_pending_evidence": 0,
-            "held": 0,
-            "system_tracking": 0,
-            "total_work_seasons": 0,
-        }
-
-    # 1. 分组
-    groups: dict[str, list[tuple[Any, str, str]]] = {}
-    for r in records:
-        key = build_work_key(r)
-        cat, act = classify_single_record(r, pending_dir_group_ids)
-        groups.setdefault(key, []).append((r, cat, act))
-
-    work_records: list[dict[str, Any]] = []
-    counts = {
+def _empty_work_counts() -> dict[str, int]:
+    return {
         "archive": 0,
         "review": 0,
         "review_clean": 0,
@@ -418,25 +379,50 @@ def consolidate_seasons_to_work_records(
         "total_work_seasons": 0,
     }
 
-    # 2. 逐组裁定唯一主待办
+
+def plan_work_season_groups(
+    records: Sequence[Any],
+    pending_dir_group_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """阶段 1（轻量分类与跨目录全局归并）：仅基于分类所需字段确定作品季分组、主分类、代表记录及跳过状态，不生成卡片重明细。"""
+    if not records:
+        return []
+
+    groups: dict[str, list[tuple[Any, str, str]]] = {}
+    for r in records:
+        key = build_work_key(r)
+        cat, act = classify_single_record(r, pending_dir_group_ids)
+        groups.setdefault(key, []).append((r, cat, act))
+
+    plans: list[dict[str, Any]] = []
     for work_key, items in groups.items():
-        # 过滤已终态/无待办分类的物理记录
         active_items = [item for item in items if item[1] in CATEGORY_PRIORITY]
         if not active_items:
             continue
 
-        # 取组内最优先的分类 (priority 数值最小)
         best_cat = min(active_items, key=lambda x: CATEGORY_PRIORITY.get(x[1], 99))[1]
-        pending_review_items = [item for item in active_items if (
-            _safe_json(get_record_field(item[0], "evidence_json") or get_record_field(item[0], "evidence"), {})
-            .get("post_download_review") or {}).get("state") == "pending"]
+        pending_review_items = [
+            item
+            for item in active_items
+            if (
+                _safe_json(get_record_field(item[0], "evidence_json") or get_record_field(item[0], "evidence"), {})
+                .get("post_download_review")
+                or {}
+            ).get("state")
+            == "pending"
+        ]
         if pending_review_items:
             best_cat = "download"
 
         # 检查是否为同一已确认目标下的互补多源目录组 (A06)
         is_complementary_group = False
         union_pos_eps: set[int] = set()
-        if not pending_review_items and len(active_items) > 1 and work_key.startswith("tmdb:") and best_cat not in ("anomaly", "airing"):
+        if (
+            not pending_review_items
+            and len(active_items) > 1
+            and work_key.startswith("tmdb:")
+            and best_cat not in ("anomaly", "airing")
+        ):
             tot_vals = {
                 int(get_record_field(it[0], "total_episodes") or 0)
                 for it in active_items
@@ -479,13 +465,12 @@ def consolidate_seasons_to_work_records(
                     is_complementary_group = True
                     best_cat = "archive"
 
-        # 从该分类中选出最具有代表性的记录作为主记录
         candidates = (
             active_items
             if is_complementary_group
             else [item for item in active_items if item[1] == best_cat]
         )
-        # 优先选本地正片数更多、或有路径更明确的记录
+
         def _rank_candidate(cand: tuple[Any, str, str]) -> int:
             rec = cand[0]
             rec_eps = _safe_json(
@@ -498,245 +483,6 @@ def consolidate_seasons_to_work_records(
         if is_complementary_group:
             primary_act = "archive"
 
-        # 整理关联记录摘要
-        associated: list[dict[str, Any]] = []
-        for other_rec, other_cat, other_act in items:
-            if other_rec is primary_rec:
-                continue
-            rec_id = get_record_field(other_rec, "id")
-            s_path = get_record_field(other_rec, "season_path")
-            sh_path = get_record_field(other_rec, "show_path")
-            s_name = get_record_field(other_rec, "show_name")
-            status = get_record_field(other_rec, "status")
-            status_detail = get_record_field(other_rec, "status_detail")
-            rec_eps = _safe_json(
-                get_record_field(other_rec, "recognized_episodes_json")
-                or get_record_field(other_rec, "recognized_episodes"),
-                [],
-            )
-            associated.append({
-                "id": rec_id,
-                "season_path": s_path,
-                "show_path": sh_path,
-                "show_name": s_name,
-                "status": status,
-                "status_detail": status_detail,
-                "category": other_cat,
-                "action_type": other_act,
-                "recognized_episodes": rec_eps,
-            })
-
-        # 构造主记录包装字典
-        base_dict: dict[str, Any]
-        if isinstance(primary_rec, dict):
-            base_dict = dict(primary_rec)
-        else:
-            # SQLAlchemy 模型或对象，转成基础 dict
-            base_dict = {
-                "id": getattr(primary_rec, "id", None),
-                "task_id": getattr(primary_rec, "task_id", None),
-                "show_name": getattr(primary_rec, "show_name", None),
-                "show_path": getattr(primary_rec, "show_path", None),
-                "tmdb_id": getattr(primary_rec, "tmdb_id", None),
-                "season_number": getattr(primary_rec, "season_number", 1),
-                "season_path": getattr(primary_rec, "season_path", None),
-                "total_episodes": getattr(primary_rec, "total_episodes", None),
-                "local_episode_count": getattr(primary_rec, "local_episode_count", 0),
-                "recognized_episodes": _safe_json(
-                    getattr(primary_rec, "recognized_episodes_json", None)
-                    or getattr(primary_rec, "recognized_episodes", None),
-                    [],
-                ),
-                "missing_episodes": _safe_json(
-                    getattr(primary_rec, "missing_episodes_json", None)
-                    or getattr(primary_rec, "missing_episodes", None),
-                    [],
-                ),
-                "duplicate_episodes": _safe_json(
-                    getattr(primary_rec, "duplicate_episodes_json", None)
-                    or getattr(primary_rec, "duplicate_episodes", None),
-                    [],
-                ),
-                "status": getattr(primary_rec, "status", None),
-                "status_detail": getattr(primary_rec, "status_detail", None),
-                "archive_target_path": getattr(primary_rec, "archive_target_path", None),
-                "season_finished": getattr(primary_rec, "season_finished", None),
-                "evidence": _safe_json(
-                    getattr(primary_rec, "evidence_json", None) or getattr(primary_rec, "evidence", None), {}
-                ),
-                "conflict": _safe_json(
-                    getattr(primary_rec, "conflict_json", None) or getattr(primary_rec, "conflict", None), {}
-                ),
-                "mapping": _safe_json(
-                    getattr(primary_rec, "mapping_json", None) or getattr(primary_rec, "mapping", None), {}
-                ),
-                "last_checked_at": (
-                    primary_rec.last_checked_at.isoformat() if getattr(primary_rec, "last_checked_at", None) else None
-                ),
-            }
-
-        base_dict["main_category"] = best_cat
-        base_dict["airing_protected"] = best_cat == "airing" or any(is_airing_protected(it[0]) for it in active_items)
-        base_dict["can_mark_handled"] = best_cat == "anomaly" and not base_dict["airing_protected"]
-        base_dict["action_type"] = primary_act
-        base_dict["is_primary_work_record"] = True
-        base_dict["associated_records"] = associated
-        base_dict["total_dir_count"] = len(items)
-        base_dict["is_complementary_group"] = is_complementary_group
-        base_dict["participating_record_ids"] = [
-            get_record_field(it[0], "id") for it in active_items if get_record_field(it[0], "id")
-        ]
-        if is_complementary_group:
-            base_dict["status"] = "archive_ready"
-            base_dict["recognized_episodes"] = sorted(union_pos_eps)
-            base_dict["missing_episodes"] = []
-            base_dict["status_detail"] = (
-                f"多源互补目录合计全 {len(union_pos_eps)} 集已齐（涉及 {len(active_items)} 个源目录），可归档"
-            )
-        elif best_cat == "airing":
-            airing_view = _build_airing_view(active_items, base_dict)
-            base_dict["airing_view"] = airing_view
-            base_dict["action_type"] = "skip"
-            base_dict["recognized_episodes"] = airing_view["covered_episodes"]
-            base_dict["missing_episodes"] = []
-            if airing_view.get("card_summary"):
-                base_dict["status_detail"] = airing_view["card_summary"]
-            ev_dict = dict(base_dict.get("evidence") or {})
-            ev_dict["broadcast_evidence"] = {
-                **(ev_dict.get("broadcast_evidence") or {}),
-                **airing_view,
-            }
-            base_dict["evidence"] = ev_dict
-        elif base_dict["airing_protected"]:
-            # 多目录等异常仍留在异常模块，但展示合并后的播出覆盖并保护连载文件。
-            base_dict["airing_view"] = _build_airing_view(active_items, base_dict)
-
-        # 检查是否全部已推送待入库
-        gap_state = base_dict.get("gap_fill_state") or {}
-        if pending_review_items:
-            gap_state = {**gap_state, "view_bucket": "pushed_pending", "review_pending": True,
-                         "actionable_missing_episodes": [], "todo_count": 0}
-            base_dict["gap_fill_state"] = gap_state
-        if best_cat == "download" and gap_state.get("view_bucket") in (None, "none"):
-            # 历史状态可能仅凭已核实的物理缺口归入补缺，统一归到可搜索页。
-            gap_state = {**gap_state, "view_bucket": "todo"}
-            base_dict["gap_fill_state"] = gap_state
-        if best_cat == "download" and gap_state.get("view_bucket") == "no_resource":
-            if any((get_record_field(it[0], "gap_fill_state") or {}).get("view_bucket") != "no_resource"
-                   for it in active_items):
-                gap_state = {**gap_state, "view_bucket": "todo"}
-                base_dict["gap_fill_state"] = gap_state
-        if best_cat == "download" and gap_state.get("view_bucket") == "pushed_pending" and not pending_review_items:
-            if any((get_record_field(it[0], "gap_fill_state") or {}).get("view_bucket") == "todo"
-                   for it in active_items):
-                gap_state = {**gap_state, "view_bucket": "todo", "partial_exhausted": False}
-                base_dict["gap_fill_state"] = gap_state
-        is_pushed_pending = (best_cat == "download" and gap_state.get("view_bucket") == "pushed_pending")
-
-        # 计算待复核清理子动作与完成后预测去向 + 异常剧集具体问题分类 (v2.5.45)
-        ev_b = dict(base_dict.get("evidence") or {})
-        conf_b = dict(base_dict.get("conflict") or {})
-        dir_grp_b = dict(ev_b.get("directory_group") or {})
-        dir_grp_req = bool(dir_grp_b.get("requires_confirm"))
-        if pending_dir_group_ids and str(dir_grp_b.get("id") or "") in pending_dir_group_ids:
-            dir_grp_req = True
-        m_conf_b = dict(ev_b.get("manual_confirmation") or {})
-        m_contradiction = bool((m_conf_b.get("contradiction") or {}).get("has_contradiction"))
-        meta_st_b = str(ev_b.get("meta_status") or ev_b.get("metadata_status") or "")
-        rec_eps_b = [int(x) for x in (base_dict.get("recognized_episodes") or []) if str(x).isdigit() and int(x) > 0]
-        dups_b = [int(x) for x in (base_dict.get("duplicate_episodes") or []) if str(x).isdigit() and int(x) > 0]
-        tot_eps_b = base_dict.get("total_episodes")
-        st_b = str(base_dict.get("status") or "")
-        is_overflow_b = bool(tot_eps_b and rec_eps_b and max(rec_eps_b) > int(tot_eps_b) and st_b not in ("archive_ready", "airing") and not supplemental_coverage_preserved(primary_rec, ev_b))
-        rp_prev_b = (ev_b.get("review_plan_preview") or {}) if isinstance(ev_b.get("review_plan_preview"), dict) else {}
-
-        review_actions: list[str] = []
-        review_action_kind = ""
-        predicted_next_category = ""
-        predicted_next_category_label = ""
-        if best_cat == "review":
-            if dir_grp_req or primary_act == "merge_directory":
-                review_actions.append("merge_directory")
-            if st_b == "already_archived" or primary_act == "clean_redundant":
-                review_actions.append("clean_redundant_source")
-            if bool(rp_prev_b.get("can_clean")) or (dups_b and not _is_distinct_retained_valid(ev_b)) or primary_act == "clean":
-                review_actions.append("clean_duplicates")
-            if not review_actions:
-                review_actions.append("clean_duplicates")
-            review_action_kind = review_actions[0]
-            predicted_next_category = _predict_post_review_category(primary_rec, ev_b)
-            pred_label_map = {
-                "archive": "完成后进入齐全可归档",
-                "download": "完成后进入缺集待补",
-                "airing": "完成后返回连载留源",
-                "anomaly": "完成后进入异常剧集继续核对",
-                "completed_source_cleaned": "源端已清理，归档已保留",
-            }
-            predicted_next_category_label = pred_label_map.get(predicted_next_category, "")
-            base_dict["primary_action_kind"] = review_action_kind
-
-        anomaly_sub = ""
-        anomaly_problem_kind = ""
-        anomaly_problem_label = ""
-        primary_action_kind = base_dict.get("primary_action_kind") or ""
-        if best_cat == "anomaly":
-            if st_b == "correction_incomplete":
-                anomaly_sub = "decision"
-                anomaly_problem_kind = "correction_incomplete"
-                anomaly_problem_label = "修正未完成"
-                primary_action_kind = "resume_correction"
-            elif st_b == "read_failed":
-                anomaly_sub = "pending_evidence"
-                anomaly_problem_kind = "directory_read_failed"
-                anomaly_problem_label = "目录读取失败"
-                primary_action_kind = "retry_failed"
-            elif conf_b.get("blocking") or st_b == "identity_review" or m_contradiction:
-                anomaly_sub = "decision"
-                anomaly_problem_kind = "season_work_mismatch"
-                anomaly_problem_label = "季号与作品不符" if (meta_st_b == "not_listed" or "季" in str(conf_b.get("message") or "")) else "作品归属待核对"
-                primary_action_kind = "verify_identity"
-            elif is_overflow_b:
-                anomaly_sub = "decision"
-                anomaly_problem_kind = "episode_basis_mismatch"
-                anomaly_problem_label = "集数口径待核对"
-                primary_action_kind = "verify_basis"
-            elif meta_st_b in ("fetch_failed", "query_failed") or ev_b.get("last_remote_recheck_error"):
-                anomaly_sub = "pending_evidence"
-                anomaly_problem_kind = "metadata_read_failed"
-                anomaly_problem_label = "资料读取失败"
-                primary_action_kind = "retry_failed"
-            elif meta_st_b == "not_listed":
-                anomaly_sub = "decision"
-                anomaly_problem_kind = "season_work_mismatch"
-                anomaly_problem_label = "季号与作品不符"
-                primary_action_kind = "manual_confirm"
-            elif st_b == "archive_check":
-                anomaly_sub = "pending_evidence"
-                anomaly_problem_kind = "content_unrecognized"
-                anomaly_problem_label = "文件内容待识别"
-                primary_action_kind = "manual_confirm"
-            elif st_b == "period_review":
-                anomaly_sub = "pending_evidence"
-                is_seg_b = bool((ev_b.get("period_evidence") or {}).get("is_segmented"))
-                anomaly_problem_kind = "episode_basis_mismatch" if is_seg_b else "broadcast_unknown"
-                anomaly_problem_label = "集数口径待核对" if is_seg_b else "播期资料待核实"
-                primary_action_kind = "manual_confirm"
-            else:
-                anomaly_sub = "pending_evidence"
-                anomaly_problem_kind = "broadcast_unknown" if (ev_b.get("broadcast_evidence") or {}).get("status") == "evidence_pending" else "episode_basis_mismatch"
-                anomaly_problem_label = "播期资料待核实" if anomaly_problem_kind == "broadcast_unknown" else "集数口径待核对"
-                primary_action_kind = "manual_confirm"
-
-        base_dict["review_actions"] = review_actions
-        base_dict["review_action_kind"] = review_action_kind
-        base_dict["predicted_next_category"] = predicted_next_category
-        base_dict["predicted_next_category_label"] = predicted_next_category_label
-        base_dict["anomaly_sub_category"] = anomaly_sub
-        base_dict["anomaly_problem_kind"] = anomaly_problem_kind
-        base_dict["anomaly_problem_label"] = anomaly_problem_label
-        base_dict["primary_action_kind"] = primary_action_kind
-
-        # 检查任务级「跳过本轮」标记
         hold_info = None
         for it_r, _, _ in active_items:
             it_ev = _safe_json(get_record_field(it_r, "evidence_json") or get_record_field(it_r, "evidence"), {})
@@ -745,26 +491,403 @@ def consolidate_seasons_to_work_records(
                 hold_info = h_obj
                 break
 
-        base_dict["is_held_for_task"] = bool(hold_info)
-        base_dict["hold_info"] = hold_info
-        if hold_info:
-            base_dict["original_main_category"] = best_cat
-            base_dict["main_category"] = "held"
+        airing_protected = best_cat == "airing" or any(is_airing_protected(it[0]) for it in active_items)
+        effective_main_category = "held" if hold_info else best_cat
+        effective_status = (
+            "archive_ready"
+            if is_complementary_group
+            else str(get_record_field(primary_rec, "status") or "")
+        )
+
+        plans.append(
+            {
+                "work_key": work_key,
+                "items": items,
+                "active_items": active_items,
+                "pending_review_items": pending_review_items,
+                "best_cat": best_cat,
+                "effective_main_category": effective_main_category,
+                "effective_status": effective_status,
+                "is_complementary_group": is_complementary_group,
+                "union_pos_eps": union_pos_eps,
+                "primary_rec": primary_rec,
+                "primary_act": primary_act,
+                "hold_info": hold_info,
+                "airing_protected": airing_protected,
+                "show_name": str(get_record_field(primary_rec, "show_name") or ""),
+                "season_number": int(get_record_field(primary_rec, "season_number") or 1),
+            }
+        )
+
+    plans.sort(key=lambda p: (p["show_name"], p["season_number"]))
+    return plans
+
+
+def resolve_group_download_gap_state(
+    plan: dict[str, Any],
+    gap_views_by_id: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """合并计算单个作品季分组的补缺子页签状态（保持多目录同季与 post_download_review 归并口径完全一致）。"""
+    primary_rec = plan["primary_rec"]
+    primary_id = str(get_record_field(primary_rec, "id") or "")
+    best_cat = plan["best_cat"]
+    pending_review_items = plan["pending_review_items"]
+    active_items = plan["active_items"]
+
+    def _item_gap(rec_obj: Any) -> dict[str, Any]:
+        rid = str(get_record_field(rec_obj, "id") or "")
+        if gap_views_by_id is not None and rid in gap_views_by_id:
+            return gap_views_by_id[rid] or {}
+        return get_record_field(rec_obj, "gap_fill_state") or {}
+
+    gap_state = _item_gap(primary_rec)
+    if pending_review_items:
+        gap_state = {
+            **gap_state,
+            "view_bucket": "pushed_pending",
+            "review_pending": True,
+            "actionable_missing_episodes": [],
+            "todo_count": 0,
+        }
+    if best_cat == "download" and gap_state.get("view_bucket") in (None, "none"):
+        gap_state = {**gap_state, "view_bucket": "todo"}
+    if best_cat == "download" and gap_state.get("view_bucket") == "no_resource":
+        if any(_item_gap(it[0]).get("view_bucket") != "no_resource" for it in active_items):
+            gap_state = {**gap_state, "view_bucket": "todo"}
+    if best_cat == "download" and gap_state.get("view_bucket") == "pushed_pending" and not pending_review_items:
+        if any(_item_gap(it[0]).get("view_bucket") == "todo" for it in active_items):
+            gap_state = {**gap_state, "view_bucket": "todo", "partial_exhausted": False}
+    return gap_state
+
+
+def materialize_work_season_group(
+    plan: dict[str, Any],
+    pending_dir_group_ids: set[str] | None = None,
+    *,
+    primary_serialized: dict[str, Any] | None = None,
+    gap_views_by_id: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """阶段 2（按需生成卡片完整明细）：仅对命中的作品季分组构造完整卡片字典、关联目录摘要及播期/异常详情。"""
+    items = plan["items"]
+    active_items = plan["active_items"]
+    pending_review_items = plan["pending_review_items"]
+    best_cat = plan["best_cat"]
+    is_complementary_group = plan["is_complementary_group"]
+    union_pos_eps = plan["union_pos_eps"]
+    primary_rec = plan["primary_rec"]
+    primary_act = plan["primary_act"]
+    hold_info = plan["hold_info"]
+    airing_protected = plan["airing_protected"]
+
+    def _resolve_item_action(rec_obj: Any, cat: str, act: str) -> str:
+        if cat != "download" or act == "inspect_gap_detail":
+            return act
+        rid = str(get_record_field(rec_obj, "id") or "")
+        gs = (
+            gap_views_by_id.get(rid)
+            if (gap_views_by_id is not None and rid in gap_views_by_id)
+            else get_record_field(rec_obj, "gap_fill_state")
+        ) or {}
+        if gs.get("view_bucket") == "pushed_pending":
+            return "inspect_gap_detail"
+        return act
+
+    if not is_complementary_group:
+        primary_act = _resolve_item_action(primary_rec, best_cat, primary_act)
+
+    associated: list[dict[str, Any]] = []
+    for other_rec, other_cat, other_act in items:
+        if other_rec is primary_rec:
+            continue
+        rec_id = get_record_field(other_rec, "id")
+        s_path = get_record_field(other_rec, "season_path")
+        sh_path = get_record_field(other_rec, "show_path")
+        s_name = get_record_field(other_rec, "show_name")
+        status = get_record_field(other_rec, "status")
+        status_detail = get_record_field(other_rec, "status_detail")
+        rec_eps = _safe_json(
+            get_record_field(other_rec, "recognized_episodes_json")
+            or get_record_field(other_rec, "recognized_episodes"),
+            [],
+        )
+        associated.append({
+            "id": rec_id,
+            "season_path": s_path,
+            "show_path": sh_path,
+            "show_name": s_name,
+            "status": status,
+            "status_detail": status_detail,
+            "category": other_cat,
+            "action_type": _resolve_item_action(other_rec, other_cat, other_act),
+            "recognized_episodes": rec_eps,
+        })
+
+    base_dict: dict[str, Any]
+    if primary_serialized is not None:
+        base_dict = dict(primary_serialized)
+    elif isinstance(primary_rec, dict):
+        base_dict = dict(primary_rec)
+    else:
+        base_dict = {
+            "id": getattr(primary_rec, "id", None),
+            "task_id": getattr(primary_rec, "task_id", None),
+            "show_name": getattr(primary_rec, "show_name", None),
+            "show_path": getattr(primary_rec, "show_path", None),
+            "tmdb_id": getattr(primary_rec, "tmdb_id", None),
+            "season_number": getattr(primary_rec, "season_number", 1),
+            "season_path": getattr(primary_rec, "season_path", None),
+            "total_episodes": getattr(primary_rec, "total_episodes", None),
+            "local_episode_count": getattr(primary_rec, "local_episode_count", 0),
+            "recognized_episodes": _safe_json(
+                getattr(primary_rec, "recognized_episodes_json", None)
+                or getattr(primary_rec, "recognized_episodes", None),
+                [],
+            ),
+            "missing_episodes": _safe_json(
+                getattr(primary_rec, "missing_episodes_json", None)
+                or getattr(primary_rec, "missing_episodes", None),
+                [],
+            ),
+            "duplicate_episodes": _safe_json(
+                getattr(primary_rec, "duplicate_episodes_json", None)
+                or getattr(primary_rec, "duplicate_episodes", None),
+                [],
+            ),
+            "status": getattr(primary_rec, "status", None),
+            "status_detail": getattr(primary_rec, "status_detail", None),
+            "archive_target_path": getattr(primary_rec, "archive_target_path", None),
+            "season_finished": getattr(primary_rec, "season_finished", None),
+            "evidence": _safe_json(
+                getattr(primary_rec, "evidence_json", None) or getattr(primary_rec, "evidence", None), {}
+            ),
+            "conflict": _safe_json(
+                getattr(primary_rec, "conflict_json", None) or getattr(primary_rec, "conflict", None), {}
+            ),
+            "mapping": _safe_json(
+                getattr(primary_rec, "mapping_json", None) or getattr(primary_rec, "mapping", None), {}
+            ),
+            "last_checked_at": (
+                primary_rec.last_checked_at.isoformat() if getattr(primary_rec, "last_checked_at", None) else None
+            ),
+        }
+
+    # 若外部传入按需预取的 gap_views_by_id，确保基础字典及连载视图能读到各目录在途集号
+    primary_id_str = str(base_dict.get("id") or "")
+    if gap_views_by_id is not None and primary_id_str in gap_views_by_id and base_dict.get("gap_fill_state") is None:
+        base_dict["gap_fill_state"] = gap_views_by_id[primary_id_str]
+
+    if gap_views_by_id is not None and (best_cat == "airing" or airing_protected):
+        enriched_active = []
+        for it_rec, it_cat, it_act in active_items:
+            rid = str(get_record_field(it_rec, "id") or "")
+            if rid in gap_views_by_id and get_record_field(it_rec, "gap_fill_state") is None:
+                if isinstance(it_rec, dict):
+                    it_copy = {**it_rec, "gap_fill_state": gap_views_by_id[rid]}
+                else:
+                    it_copy = {
+                        "id": getattr(it_rec, "id", None),
+                        "season_path": getattr(it_rec, "season_path", None),
+                        "show_path": getattr(it_rec, "show_path", None),
+                        "status": getattr(it_rec, "status", None),
+                        "evidence_json": getattr(it_rec, "evidence_json", None),
+                        "recognized_episodes_json": getattr(it_rec, "recognized_episodes_json", None),
+                        "duplicate_episodes_json": getattr(it_rec, "duplicate_episodes_json", None),
+                        "gap_fill_state": gap_views_by_id[rid],
+                    }
+                enriched_active.append((it_copy, it_cat, it_act))
+            else:
+                enriched_active.append((it_rec, it_cat, it_act))
+    else:
+        enriched_active = active_items
+
+    base_dict["main_category"] = best_cat
+    base_dict["airing_protected"] = airing_protected
+    base_dict["can_mark_handled"] = best_cat == "anomaly" and not airing_protected
+    base_dict["action_type"] = primary_act
+    base_dict["is_primary_work_record"] = True
+    base_dict["associated_records"] = associated
+    base_dict["total_dir_count"] = len(items)
+    base_dict["is_complementary_group"] = is_complementary_group
+    base_dict["participating_record_ids"] = [
+        get_record_field(it[0], "id") for it in active_items if get_record_field(it[0], "id")
+    ]
+    if is_complementary_group:
+        base_dict["status"] = "archive_ready"
+        base_dict["recognized_episodes"] = sorted(union_pos_eps)
+        base_dict["missing_episodes"] = []
+        base_dict["status_detail"] = (
+            f"多源互补目录合计全 {len(union_pos_eps)} 集已齐（涉及 {len(active_items)} 个源目录），可归档"
+        )
+    elif best_cat == "airing":
+        airing_view = _build_airing_view(enriched_active, base_dict)
+        base_dict["airing_view"] = airing_view
+        base_dict["action_type"] = "skip"
+        base_dict["recognized_episodes"] = airing_view["covered_episodes"]
+        base_dict["missing_episodes"] = []
+        if airing_view.get("card_summary"):
+            base_dict["status_detail"] = airing_view["card_summary"]
+        ev_dict = dict(base_dict.get("evidence") or {})
+        ev_dict["broadcast_evidence"] = {
+            **(ev_dict.get("broadcast_evidence") or {}),
+            **airing_view,
+        }
+        base_dict["evidence"] = ev_dict
+    elif airing_protected:
+        base_dict["airing_view"] = _build_airing_view(enriched_active, base_dict)
+
+    gap_state = resolve_group_download_gap_state(plan, gap_views_by_id)
+    if pending_review_items or best_cat == "download":
+        base_dict["gap_fill_state"] = gap_state
+
+    ev_b = dict(base_dict.get("evidence") or {})
+    conf_b = dict(base_dict.get("conflict") or {})
+    dir_grp_b = dict(ev_b.get("directory_group") or {})
+    dir_grp_req = bool(dir_grp_b.get("requires_confirm"))
+    if pending_dir_group_ids and str(dir_grp_b.get("id") or "") in pending_dir_group_ids:
+        dir_grp_req = True
+    m_conf_b = dict(ev_b.get("manual_confirmation") or {})
+    m_contradiction = bool((m_conf_b.get("contradiction") or {}).get("has_contradiction"))
+    meta_st_b = str(ev_b.get("meta_status") or ev_b.get("metadata_status") or "")
+    rec_eps_b = [int(x) for x in (base_dict.get("recognized_episodes") or []) if str(x).isdigit() and int(x) > 0]
+    dups_b = [int(x) for x in (base_dict.get("duplicate_episodes") or []) if str(x).isdigit() and int(x) > 0]
+    tot_eps_b = base_dict.get("total_episodes")
+    st_b = str(base_dict.get("status") or "")
+    is_overflow_b = bool(
+        tot_eps_b
+        and rec_eps_b
+        and max(rec_eps_b) > int(tot_eps_b)
+        and st_b not in ("archive_ready", "airing")
+        and not supplemental_coverage_preserved(primary_rec, ev_b)
+    )
+    rp_prev_b = (ev_b.get("review_plan_preview") or {}) if isinstance(ev_b.get("review_plan_preview"), dict) else {}
+
+    review_actions: list[str] = []
+    review_action_kind = ""
+    predicted_next_category = ""
+    predicted_next_category_label = ""
+    if best_cat == "review":
+        if dir_grp_req or primary_act == "merge_directory":
+            review_actions.append("merge_directory")
+        if st_b == "already_archived" or primary_act == "clean_redundant":
+            review_actions.append("clean_redundant_source")
+        if bool(rp_prev_b.get("can_clean")) or (dups_b and not _is_distinct_retained_valid(ev_b)) or primary_act == "clean":
+            review_actions.append("clean_duplicates")
+        if not review_actions:
+            review_actions.append("clean_duplicates")
+        review_action_kind = review_actions[0]
+        predicted_next_category = _predict_post_review_category(primary_rec, ev_b)
+        pred_label_map = {
+            "archive": "完成后进入齐全可归档",
+            "download": "完成后进入缺集待补",
+            "airing": "完成后返回连载留源",
+            "anomaly": "完成后进入异常剧集继续核对",
+            "completed_source_cleaned": "源端已清理，归档已保留",
+        }
+        predicted_next_category_label = pred_label_map.get(predicted_next_category, "")
+        base_dict["primary_action_kind"] = review_action_kind
+
+    anomaly_sub = ""
+    anomaly_problem_kind = ""
+    anomaly_problem_label = ""
+    primary_action_kind = base_dict.get("primary_action_kind") or ""
+    if best_cat == "anomaly":
+        if st_b == "correction_incomplete":
+            anomaly_sub = "decision"
+            anomaly_problem_kind = "correction_incomplete"
+            anomaly_problem_label = "修正未完成"
+            primary_action_kind = "resume_correction"
+        elif st_b == "read_failed":
+            anomaly_sub = "pending_evidence"
+            anomaly_problem_kind = "directory_read_failed"
+            anomaly_problem_label = "目录读取失败"
+            primary_action_kind = "retry_failed"
+        elif conf_b.get("blocking") or st_b == "identity_review" or m_contradiction:
+            anomaly_sub = "decision"
+            anomaly_problem_kind = "season_work_mismatch"
+            anomaly_problem_label = "季号与作品不符" if (meta_st_b == "not_listed" or "季" in str(conf_b.get("message") or "")) else "作品归属待核对"
+            primary_action_kind = "verify_identity"
+        elif is_overflow_b:
+            anomaly_sub = "decision"
+            anomaly_problem_kind = "episode_basis_mismatch"
+            anomaly_problem_label = "集数口径待核对"
+            primary_action_kind = "verify_basis"
+        elif meta_st_b in ("fetch_failed", "query_failed") or ev_b.get("last_remote_recheck_error"):
+            anomaly_sub = "pending_evidence"
+            anomaly_problem_kind = "metadata_read_failed"
+            anomaly_problem_label = "资料读取失败"
+            primary_action_kind = "retry_failed"
+        elif meta_st_b == "not_listed":
+            anomaly_sub = "decision"
+            anomaly_problem_kind = "season_work_mismatch"
+            anomaly_problem_label = "季号与作品不符"
+            primary_action_kind = "manual_confirm"
+        elif st_b == "archive_check":
+            anomaly_sub = "pending_evidence"
+            anomaly_problem_kind = "content_unrecognized"
+            anomaly_problem_label = "文件内容待识别"
+            primary_action_kind = "manual_confirm"
+        elif st_b == "period_review":
+            anomaly_sub = "pending_evidence"
+            is_seg_b = bool((ev_b.get("period_evidence") or {}).get("is_segmented"))
+            anomaly_problem_kind = "episode_basis_mismatch" if is_seg_b else "broadcast_unknown"
+            anomaly_problem_label = "集数口径待核对" if is_seg_b else "播期资料待核实"
+            primary_action_kind = "manual_confirm"
+        else:
+            anomaly_sub = "pending_evidence"
+            anomaly_problem_kind = "broadcast_unknown" if (ev_b.get("broadcast_evidence") or {}).get("status") == "evidence_pending" else "episode_basis_mismatch"
+            anomaly_problem_label = "播期资料待核实" if anomaly_problem_kind == "broadcast_unknown" else "集数口径待核对"
+            primary_action_kind = "manual_confirm"
+
+    base_dict["review_actions"] = review_actions
+    base_dict["review_action_kind"] = review_action_kind
+    base_dict["predicted_next_category"] = predicted_next_category
+    base_dict["predicted_next_category_label"] = predicted_next_category_label
+    base_dict["anomaly_sub_category"] = anomaly_sub
+    base_dict["anomaly_problem_kind"] = anomaly_problem_kind
+    base_dict["anomaly_problem_label"] = anomaly_problem_label
+    base_dict["primary_action_kind"] = primary_action_kind
+
+    base_dict["is_held_for_task"] = bool(hold_info)
+    base_dict["hold_info"] = hold_info
+    if hold_info:
+        base_dict["original_main_category"] = best_cat
+        base_dict["main_category"] = "held"
+
+    return base_dict
+
+
+def consolidate_seasons_to_work_records(
+    records: Sequence[Any],
+    pending_dir_group_ids: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """对给定的物理剧季记录列表，按作品季执行唯一主待办归并与优先级互斥分流."""
+    counts = _empty_work_counts()
+    if not records:
+        return [], counts
+
+    plans = plan_work_season_groups(records, pending_dir_group_ids)
+    work_records: list[dict[str, Any]] = []
+
+    for plan in plans:
+        base_dict = materialize_work_season_group(plan, pending_dir_group_ids)
+        work_records.append(base_dict)
+
+        if base_dict.get("is_held_for_task"):
             counts["held"] += 1
             counts["total_work_seasons"] += 1
-            work_records.append(base_dict)
             continue
 
-        # 计入统计
+        best_cat = plan["best_cat"]
+        gap_state = base_dict.get("gap_fill_state") or {}
+        review_actions = base_dict.get("review_actions") or []
+        anomaly_sub = base_dict.get("anomaly_sub_category") or ""
+        is_pushed_pending = (best_cat == "download" and gap_state.get("view_bucket") == "pushed_pending")
+
         counts[best_cat] += 1
         if best_cat == "review" and any(act != "merge_directory" for act in review_actions):
             counts["review_clean"] += 1
         if is_pushed_pending:
             counts["download_pushed"] += 1
-        if best_cat == "download" and gap_state.get("view_bucket") in (None, "none"):
-            # 历史状态可能仅凭已核实的物理缺口归入补缺，统一归到可搜索页。
-            gap_state = {**gap_state, "view_bucket": "todo"}
-            base_dict["gap_fill_state"] = gap_state
         if best_cat == "download" and gap_state.get("view_bucket") == "no_resource":
             counts["download_no_resource"] += 1
         if best_cat == "anomaly":
@@ -775,16 +898,6 @@ def consolidate_seasons_to_work_records(
             else:
                 counts["anomaly_pending_evidence"] += 1
         counts["total_work_seasons"] += 1
-
-        work_records.append(base_dict)
-
-    # 排序：按 show_name, season_number
-    work_records.sort(
-        key=lambda w: (
-            str(w.get("show_name") or ""),
-            int(w.get("season_number") or 1),
-        )
-    )
 
     return work_records, counts
 

@@ -127,6 +127,10 @@ class InspectionResult:
     discovered_show_dirs: int = 0
     skipped_empty_dirs: int = 0
     directory_groups: list[dict[str, Any]] = field(default_factory=list)
+    root_read_failed: bool = False
+    directory_states: dict[str, dict[str, Any]] = field(default_factory=dict)
+    failed_directories: list[dict[str, Any]] = field(default_factory=list)
+    unscanned_directories: list[str] = field(default_factory=list)
 
     def compute_summary(self) -> None:
         """根据 seasons 计算汇总统计。"""
@@ -136,6 +140,21 @@ class InspectionResult:
         self.airing_count = sum(1 for s in self.seasons if s.status == "airing")
         self.archive_check_count = sum(s.status == "archive_check" for s in self.seasons)
         self.already_archived_count = sum(1 for s in self.seasons if s.status == "already_archived")
+
+
+def _classify_dir_read_error(exc: BaseException) -> str:
+    cls_name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    if (
+        isinstance(exc, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException))
+        or "timeout" in cls_name
+        or "timeout" in msg
+        or "timed out" in msg
+        or "deadline exceeded" in msg
+        or "超时" in msg
+    ):
+        return "timeout"
+    return "read_error"
 
 
 def compute_archive_target(show_path: str, season_path: str, archive_root: str, global_source_root: str = "") -> str:
@@ -831,12 +850,22 @@ async def run_inspection(
     archive_show_cache: dict[str, list[dict]] = {}  # 跨库感知：归档目录内容缓存
     if progress_callback:
         await progress_callback(0, 0, "", "正在扫描目录结构...")
+    norm_source_path = normalize_dir_path(source_path)
     entry = PurePosixPath(source_path)
     entry_label = re.sub(r"\s*[（(]\d{4}[)）]$", "", entry.name)
     single_season = any(pattern.fullmatch(entry_label) for pattern in _SEASON_PATTERNS)
     scan_stats: dict[str, int] = {"skipped_empty_dirs": 0}
     if single_season and entry.parent.name:
-        show_list.append({"name": entry.parent.name, "path": str(entry.parent)})
+        parent_norm = normalize_dir_path(str(entry.parent))
+        result.directory_states[norm_source_path] = {
+            "path": norm_source_path,
+            "name": entry.name,
+            "state": "unscanned",
+            "error": "",
+            "error_kind": "",
+            "is_root": True,
+        }
+        show_list.append({"name": entry.parent.name, "path": parent_norm})
     else:
         await _discover_shows(
             cd2_client,
@@ -849,7 +878,15 @@ async def run_inspection(
             task_id=task_id,
             is_root=True,
             scan_stats=scan_stats,
+            dir_states=result.directory_states,
+            failed_dirs_out=result.failed_directories,
         )
+        for fd in result.failed_directories:
+            if fd.get("is_root"):
+                result.root_read_failed = True
+            err_line = f"扫描目录 {fd.get('path')} 失败: {fd.get('error')}"
+            if err_line not in result.errors:
+                result.errors.append(err_line)
 
     total_shows = len(show_list)
     result.discovered_show_dirs = total_shows
@@ -891,22 +928,77 @@ async def run_inspection(
         except Exception:
             confirmed_targets_by_key = {}
 
+    def _mark_show_unscanned(sp: str, sname: str) -> None:
+        nsp = normalize_dir_path(sp)
+        if nsp:
+            result.directory_states[nsp] = {
+                "path": nsp,
+                "name": sname,
+                "state": "unscanned",
+                "error": "",
+                "error_kind": "",
+                "is_root": nsp == norm_source_path,
+            }
+
+    def _record_dir_failure(dp: str, dname: str, exc: BaseException, *, is_root_dir: bool = False) -> None:
+        ndp = normalize_dir_path(dp)
+        if not ndp:
+            return
+        ek = _classify_dir_read_error(exc)
+        rec_state = {
+            "path": ndp,
+            "name": dname or posixpath.basename(ndp),
+            "state": "read_failed",
+            "error": str(exc),
+            "error_kind": ek,
+            "is_root": bool(is_root_dir or ndp == norm_source_path),
+        }
+        result.directory_states[ndp] = rec_state
+        if rec_state["is_root"]:
+            result.root_read_failed = True
+        if not any(normalize_dir_path(x.get("path") or "") == ndp for x in result.failed_directories):
+            result.failed_directories.append({
+                "path": ndp,
+                "name": rec_state["name"],
+                "error": str(exc),
+                "error_kind": ek,
+                "is_root": rec_state["is_root"],
+            })
+
     async def _inspect_single_show(show_item: dict) -> list[SeasonDiagnosis]:
-        if cancelled_tasks and task_id and task_id in cancelled_tasks:
-            return []
         show_name = show_item["name"]
         show_path = show_item["path"]
+        norm_show = normalize_dir_path(show_path)
+        if cancelled_tasks and task_id and task_id in cancelled_tasks:
+            _mark_show_unscanned(show_path, show_name)
+            return []
         diagnosed_seasons: list[SeasonDiagnosis] = []
 
+        has_cached_entries = "entries" in show_item and isinstance(show_item.get("entries"), list)
         cached_entries = show_item.pop("entries", None)
-        if isinstance(cached_entries, list) and cached_entries:
+        if has_cached_entries:
             all_items = cached_entries
         else:
             try:
                 all_items = await cd2_client.list_files(show_path)
+                result.directory_states[norm_show] = {
+                    "path": norm_show,
+                    "name": show_name,
+                    "state": "verified_non_empty" if all_items else "verified_empty",
+                    "error": "",
+                    "error_kind": "",
+                    "is_root": norm_show == norm_source_path,
+                }
             except Exception as e:
                 result.errors.append(f"扫描 {show_name} 失败: {e}")
                 log.error("扫描 %s 失败: %s", show_path, e)
+                async with lock:
+                    _record_dir_failure(
+                        norm_source_path if single_season else show_path,
+                        entry.name if single_season else show_name,
+                        e,
+                        is_root_dir=bool(single_season or norm_show == norm_source_path),
+                    )
                 return []
 
         season_dirs: list[tuple[int, dict]] = []
@@ -1050,6 +1142,8 @@ async def run_inspection(
             try:
                 await asyncio.wait((lookup, stopped), return_when=asyncio.FIRST_COMPLETED)
                 if stop_event.is_set():
+                    async with lock:
+                        _mark_show_unscanned(show_path, show_name)
                     return []
                 resolved_tmdb_id, tmdb_seasons_data = lookup.result()
             finally:
@@ -1059,6 +1153,8 @@ async def run_inspection(
                 await asyncio.gather(lookup, stopped, return_exceptions=True)
 
         if cancelled_tasks and task_id and task_id in cancelled_tasks:
+            async with lock:
+                _mark_show_unscanned(show_path, show_name)
             return []
 
         if db is not None and resolved_tmdb_id:
@@ -1152,10 +1248,25 @@ async def run_inspection(
         show_src_ep_map: dict[str, list[int]] = {}
         show_src_seasons: list[int] = []
 
-        for season_num, season_item in sorted(season_dirs, key=lambda x: x[0]):
+        sorted_season_dirs = sorted(season_dirs, key=lambda x: x[0])
+        async with lock:
+            for _, pre_sitem in sorted_season_dirs:
+                pre_sp = normalize_dir_path(pre_sitem["path"])
+                if pre_sp and pre_sp != norm_show and not pre_sitem.get("_virtual_missing_season"):
+                    result.directory_states.setdefault(pre_sp, {
+                        "path": pre_sp,
+                        "name": pre_sitem.get("name") or posixpath.basename(pre_sp),
+                        "state": "unscanned",
+                        "error": "",
+                        "error_kind": "",
+                        "is_root": pre_sp == norm_source_path,
+                    })
+
+        for season_num, season_item in sorted_season_dirs:
             if cancelled_tasks and task_id in cancelled_tasks:
                 break
             season_path = season_item["path"]
+            norm_season = normalize_dir_path(season_path)
             is_virtual_missing_season = bool(season_item.get("_virtual_missing_season"))
             try:
                 if is_virtual_missing_season:
@@ -1168,8 +1279,25 @@ async def run_inspection(
                 if season_files:
                     season_files = await mark_verified_auxiliary_folders(season_files, cd2_client)
                 video_items = [f for f in season_files if not f["isDirectory"] and is_video_file(f["name"])]
+                if norm_season and not is_virtual_missing_season:
+                    async with lock:
+                        result.directory_states[norm_season] = {
+                            "path": norm_season,
+                            "name": season_item.get("name") or posixpath.basename(norm_season),
+                            "state": "verified_non_empty" if season_files else "verified_empty",
+                            "error": "",
+                            "error_kind": "",
+                            "is_root": norm_season == norm_source_path,
+                        }
             except Exception as e:
                 result.errors.append(f"扫描 {show_name}/S{season_num:02d} 失败: {e}")
+                async with lock:
+                    _record_dir_failure(
+                        season_path,
+                        f"{show_name}/S{season_num:02d}",
+                        e,
+                        is_root_dir=bool(norm_season == norm_source_path),
+                    )
                 continue
 
             parsed_episodes: list[ParsedEpisode] = []
@@ -2489,10 +2617,14 @@ async def run_inspection(
             await control_event.wait()
 
         if cancelled_tasks and task_id in cancelled_tasks:
+            async with lock:
+                _mark_show_unscanned(show_item["path"], show_item["name"])
             return
 
         async with sem:
             if cancelled_tasks and task_id in cancelled_tasks:
+                async with lock:
+                    _mark_show_unscanned(show_item["path"], show_item["name"])
                 return
 
             seasons = await _inspect_single_show(show_item)
@@ -2539,7 +2671,12 @@ async def run_inspection(
                     for s in result.seasons
                     if str(s.tmdb_id or extract_dir_tmdb_id(s.show_name) or "").isdigit()
                 }
-                if (only_season_path is not None or is_cancelled)
+                if (
+                    only_season_path is not None
+                    or is_cancelled
+                    or bool(result.failed_directories)
+                    or any(v.get("state") == "unscanned" for v in result.directory_states.values())
+                )
                 else None
             )
             synced = await sync_directory_groups_for_task(
@@ -2593,6 +2730,9 @@ async def run_inspection(
             }
 
         result.compute_summary()
+    result.unscanned_directories = sorted(
+        k for k, v in result.directory_states.items() if isinstance(v, dict) and v.get("state") == "unscanned"
+    )
     log.info(
         "初检完成: %d季 (归档=%d, 复核=%d, 补集=%d, 连载=%d, 已归档=%d)",
         len(result.seasons),
@@ -2637,6 +2777,8 @@ async def _discover_shows(
     task_id: str | None = None,
     is_root: bool = True,
     scan_stats: dict[str, int] | None = None,
+    dir_states: dict[str, dict[str, Any]] | None = None,
+    failed_dirs_out: list[dict[str, Any]] | None = None,
 ) -> None:
     """递归发现剧集目录。
 
@@ -2651,12 +2793,22 @@ async def _discover_shows(
         log: 日志记录器
         progress_callback: 进度回调
     """
+    norm_dir = normalize_dir_path(dir_path)
+    dir_basename = norm_dir.rsplit("/", 1)[-1] if "/" in norm_dir else norm_dir
     if max_depth <= 0:
         return
     if cancelled_tasks and task_id and task_id in cancelled_tasks:
+        if dir_states is not None and norm_dir:
+            dir_states.setdefault(norm_dir, {
+                "path": norm_dir,
+                "name": dir_basename,
+                "state": "unscanned",
+                "error": "",
+                "error_kind": "",
+                "is_root": is_root,
+            })
         return
 
-    dir_basename = dir_path.rstrip("/").rsplit("/", 1)[-1] if "/" in dir_path else dir_path
     if progress_callback:
         try:
             await progress_callback(0, 0, dir_basename, f"正在递归探测目录: {dir_basename}")
@@ -2668,6 +2820,25 @@ async def _discover_shows(
     except Exception as e:
         if log:
             log.warning("递归扫描 %s 失败: %s", dir_path, e)
+        err_kind = _classify_dir_read_error(e)
+        if dir_states is not None and norm_dir:
+            dir_states[norm_dir] = {
+                "path": norm_dir,
+                "name": dir_basename,
+                "state": "read_failed",
+                "error": str(e),
+                "error_kind": err_kind,
+                "is_root": is_root,
+            }
+        if failed_dirs_out is not None and norm_dir:
+            if not any(normalize_dir_path(x.get("path") or "") == norm_dir for x in failed_dirs_out):
+                failed_dirs_out.append({
+                    "path": norm_dir,
+                    "name": dir_basename,
+                    "error": str(e),
+                    "error_kind": err_kind,
+                    "is_root": is_root,
+                })
         return
 
     if cancelled_tasks and task_id and task_id in cancelled_tasks:
@@ -2713,6 +2884,15 @@ async def _discover_shows(
         and (has_show_name_tag or has_show_scrape_marker)
     )
     if has_season_dir or (has_video and not labelled_children) or is_shell_show_dir:
+        if dir_states is not None and norm_dir:
+            dir_states[norm_dir] = {
+                "path": norm_dir,
+                "name": dir_name,
+                "state": "verified_non_empty" if items else "verified_empty",
+                "error": "",
+                "error_kind": "",
+                "is_root": is_root,
+            }
         # 这是一个剧集目录，携带已列出的目录项供本剧直接消费，避免进入分析后重复 list_files
         item_rec: dict[str, Any] = {"name": dir_name, "path": dir_path, "entries": items}
         if is_shell_show_dir:
@@ -2721,6 +2901,26 @@ async def _discover_shows(
             item_rec["stable_id"] = stable_id
         results.append(item_rec)
     else:
+        if dir_states is not None and norm_dir:
+            dir_states[norm_dir] = {
+                "path": norm_dir,
+                "name": dir_name,
+                "state": "verified_non_empty" if (subdirs or has_video) else "verified_empty",
+                "error": "",
+                "error_kind": "",
+                "is_root": is_root,
+            }
+            for sub in subdirs:
+                norm_sub = normalize_dir_path(sub.get("path") or "")
+                if norm_sub:
+                    dir_states.setdefault(norm_sub, {
+                        "path": norm_sub,
+                        "name": sub.get("name") or posixpath.basename(norm_sub),
+                        "state": "unscanned",
+                        "error": "",
+                        "error_kind": "",
+                        "is_root": False,
+                    })
         if not is_root and not subdirs and not has_video and scan_stats is not None:
             scan_stats["skipped_empty_dirs"] = int(scan_stats.get("skipped_empty_dirs", 0)) + 1
         # 这是分类目录，继续递归
@@ -2740,6 +2940,8 @@ async def _discover_shows(
                 task_id=task_id,
                 is_root=False,
                 scan_stats=scan_stats,
+                dir_states=dir_states,
+                failed_dirs_out=failed_dirs_out,
             )
 
 

@@ -228,6 +228,50 @@ async def delete_task(
     return StatusResponse(ok=True, message="任务已删除")
 
 
+class RetryDirectoryRequest(BaseModel):
+    path: str
+
+
+@router.post("/{task_id}/retry-directory")
+async def retry_task_directory(
+    task_id: str,
+    body: RetryDirectoryRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """仅重试指定失败目录范围的初检，成功则更新该范围并保留任务其他目录已核实结果。"""
+    task = await db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    from app.services.task_service import TASK_RUNNING_WORKERS, retry_task_directory_inspection
+    if task.status in ("running", "paused", "stopping") or task_id in TASK_RUNNING_WORKERS:
+        raise HTTPException(status_code=409, detail="初检正在运行中，请等待当前扫描结束后再重试")
+    target_path = normalize_dir_path(body.path or "")
+    if not target_path:
+        raise HTTPException(status_code=400, detail="请指定需要重试的目录路径")
+    try:
+        res = await retry_task_directory_inspection(task_id, target_path, db)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    await db.refresh(task)
+    task_out = _task_to_out(task)
+    summary_obj = task_out.summary.model_dump() if task_out.summary else {}
+    integrity = summary_obj.get("inspection_integrity") or {}
+    still_failed = any(
+        normalize_dir_path(fd.get("path") or "") == target_path
+        for fd in (integrity.get("failed_directories") or [])
+        if isinstance(fd, dict)
+    )
+    return {
+        "ok": not still_failed and not res.root_read_failed,
+        "retried_path": target_path,
+        "updated_seasons": 0 if res.root_read_failed else len(res.seasons),
+        "failed_directories": integrity.get("failed_directories") or [],
+        "banner_message": integrity.get("banner_message") or "",
+        "errors": res.errors,
+        "task": task_out.model_dump(mode="json"),
+    }
+
+
 @router.post("/{task_id}/reinspect", response_model=TaskOut)
 async def reinspect_task(
     task_id: str, db: AsyncSession = Depends(get_db)
@@ -253,12 +297,93 @@ def _safe_json(raw: str | None, default: Any) -> Any:
         return default
 
 
+class _PendingRootSeasonView:
+    """只读轻量分类视图：按需单次解析并缓存 JSON 字段，覆盖剧根收尾状态且不污染底层 ORM 实例。"""
+
+    __slots__ = (
+        "raw",
+        "status",
+        "status_detail",
+        "_force_root",
+        "_evidence",
+        "_conflict",
+        "_rec_eps",
+        "_miss_eps",
+        "_dup_eps",
+    )
+
+    def __init__(self, raw: SeasonRecord, *, force_pending_root: bool = False) -> None:
+        self.raw = raw
+        self._force_root = force_pending_root
+        self.status = "already_archived" if force_pending_root else raw.status
+        self.status_detail = (
+            "本季已清理，旧回执显示剧集外层未清完；可继续核验并收尾"
+            if force_pending_root
+            else raw.status_detail
+        )
+        self._evidence: dict[str, Any] | None = None
+        self._conflict: dict[str, Any] | None = None
+        self._rec_eps: list[Any] | None = None
+        self._miss_eps: list[Any] | None = None
+        self._dup_eps: list[Any] | None = None
+
+    @property
+    def evidence_json(self) -> dict[str, Any]:
+        if self._evidence is None:
+            ev = _safe_json(getattr(self.raw, "evidence_json", None), {})
+            ev_dict = dict(ev) if isinstance(ev, dict) else {}
+            if self._force_root:
+                ev_dict["source_root_followup"] = True
+            self._evidence = ev_dict
+        return self._evidence
+
+    @property
+    def evidence(self) -> dict[str, Any]:
+        return self.evidence_json
+
+    @property
+    def conflict_json(self) -> dict[str, Any]:
+        if self._conflict is None:
+            c = _safe_json(getattr(self.raw, "conflict_json", None), {})
+            self._conflict = c if isinstance(c, dict) else {}
+        return self._conflict
+
+    @property
+    def recognized_episodes_json(self) -> list[Any]:
+        if self._rec_eps is None:
+            v = _safe_json(getattr(self.raw, "recognized_episodes_json", None), [])
+            self._rec_eps = v if isinstance(v, list) else []
+        return self._rec_eps
+
+    @property
+    def missing_episodes_json(self) -> list[Any]:
+        if self._miss_eps is None:
+            v = _safe_json(getattr(self.raw, "missing_episodes_json", None), [])
+            self._miss_eps = v if isinstance(v, list) else []
+        return self._miss_eps
+
+    @property
+    def duplicate_episodes_json(self) -> list[Any]:
+        if self._dup_eps is None:
+            v = _safe_json(getattr(self.raw, "duplicate_episodes_json", None), [])
+            self._dup_eps = v if isinstance(v, list) else []
+        return self._dup_eps
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.raw, name)
+
+
 async def _serialize_season_record(
     db: AsyncSession, r: SeasonRecord, *, ledger: dict | None = None,
     preferences: dict[str, str] | None = None, task: Task | None = None,
+    precomputed_gap_view: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from app.core.season_classifier import resolve_record_gap_category
-    gap_view = await compute_season_gap_fill_view(db, r, prefetched=ledger)
+    gap_view = (
+        precomputed_gap_view
+        if precomputed_gap_view is not None
+        else await compute_season_gap_fill_view(db, r, prefetched=ledger)
+    )
     gap_cat_info = await resolve_record_gap_category(db, r, preferences=preferences, task=task)
     return {
         "id": r.id,
@@ -295,7 +420,7 @@ async def get_task_seasons(
     *,
     gap_view: Literal["todo", "no_resource", "pushed_pending"] | None = None,
 ) -> list[dict]:
-    """返回作品季清单；提供 gap_view 时只返回缺集模块对应页签的作品季。"""
+    """返回作品季清单：先执行轻量跨目录归并与分类筛选，确定命中页签成员后再按需生成完整卡片明细。"""
     task = await db.get(Task, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
@@ -310,25 +435,23 @@ async def get_task_seasons(
     )
     stmt = stmt.order_by(SeasonRecord.show_name, SeasonRecord.season_number)
     result = await db.execute(stmt)
-    records = result.scalars().all()
+    records = list(result.scalars().all())
+    if not records:
+        return []
+
     from app.services.source_cleanup_state import pending_root_cleanup_ids
     pending_roots = await pending_root_cleanup_ids(db, records)
     records = [r for r in records if r.status != "cleaned_redundant" or r.id in pending_roots]
-    from app.core.season_classifier import prefetch_gap_preferences
-    ledger = await prefetch_gap_fill_state(db, task_id, records)
-    preferences = await prefetch_gap_preferences(db, records)
-    serialized = [
-        await _serialize_season_record(db, r, ledger=ledger, preferences=preferences, task=task)
-        for r in records
-    ]
-    for item in serialized:
-        if item["id"] in pending_roots:
-            item["status"] = "already_archived"
-            item["status_detail"] = "本季已清理，旧回执显示剧集外层未清完；可继续核验并收尾"
-            item["evidence"]["source_root_followup"] = True
+    if not records:
+        return []
 
     from app.models.directory_group import DirectoryGroup
-    from app.core.season_classifier import consolidate_seasons_to_work_records
+    from app.core.season_classifier import (
+        materialize_work_season_group,
+        plan_work_season_groups,
+        prefetch_gap_preferences,
+        resolve_group_download_gap_state,
+    )
 
     pending_dg = (
         await db.execute(
@@ -340,7 +463,12 @@ async def get_task_seasons(
     ).scalars().all()
     pending_dir_group_ids = set(pending_dg)
 
-    work_records, _ = consolidate_seasons_to_work_records(serialized, pending_dir_group_ids)
+    # ── 阶段 1：轻量分类与跨目录全局归并（不执行 _serialize_season_record 重明细生成） ──
+    light_records = [
+        _PendingRootSeasonView(r, force_pending_root=(r.id in pending_roots))
+        for r in records
+    ]
+    matched_plans = plan_work_season_groups(light_records, pending_dir_group_ids)
 
     if status:
         status_to_cat = {
@@ -362,21 +490,100 @@ async def get_task_seasons(
         }
         if status in status_to_cat:
             target_cat = status_to_cat[status]
-            work_records = [w for w in work_records if w.get("main_category") == target_cat]
+            matched_plans = [p for p in matched_plans if p["effective_main_category"] == target_cat]
         else:
             allowed_st = groups.get(status, (status,))
-            work_records = [
-                w for w in work_records
-                if w.get("status") in allowed_st and w.get("main_category") != "airing"
+            matched_plans = [
+                p for p in matched_plans
+                if p["effective_status"] in allowed_st and p["effective_main_category"] != "airing"
             ]
 
+    gap_views_by_id: dict[str, dict[str, Any]] = {}
+    ledger: dict[str, Any] | None = None
+
     if gap_view is not None:
-        work_records = [
-            item
-            for item in work_records
-            if item.get("main_category") == "download"
-            and (item.get("gap_fill_state") or {}).get("view_bucket") == gap_view
+        matched_plans = [p for p in matched_plans if p["effective_main_category"] == "download"]
+        if not matched_plans:
+            return []
+        dl_raw_by_id: dict[str, SeasonRecord] = {}
+        for p in matched_plans:
+            for it_rec, _, _ in p["active_items"]:
+                raw_r = getattr(it_rec, "raw", it_rec)
+                dl_raw_by_id[raw_r.id] = raw_r
+        dl_raw_list = list(dl_raw_by_id.values())
+        ledger = await prefetch_gap_fill_state(db, task_id, dl_raw_list)
+        for raw_r in dl_raw_list:
+            gap_views_by_id[raw_r.id] = await compute_season_gap_fill_view(db, raw_r, prefetched=ledger)
+        matched_plans = [
+            p
+            for p in matched_plans
+            if resolve_group_download_gap_state(p, gap_views_by_id).get("view_bucket") == gap_view
         ]
+
+    if not matched_plans:
+        return []
+
+    # ── 阶段 2：仅对页签命中作品季预取台账/偏好并生成完整卡片明细 ──
+    need_gap_by_id: dict[str, SeasonRecord] = {}
+    primary_raw_list: list[SeasonRecord] = []
+    seen_primary_ids: set[str] = set()
+
+    for p in matched_plans:
+        raw_primary = getattr(p["primary_rec"], "raw", p["primary_rec"])
+        if raw_primary.id not in seen_primary_ids:
+            seen_primary_ids.add(raw_primary.id)
+            primary_raw_list.append(raw_primary)
+        if raw_primary.id not in gap_views_by_id:
+            need_gap_by_id[raw_primary.id] = raw_primary
+        if p["best_cat"] in ("download", "airing") or p["airing_protected"]:
+            for it_rec, _, _ in p["active_items"]:
+                raw_it = getattr(it_rec, "raw", it_rec)
+                if raw_it.id not in gap_views_by_id:
+                    need_gap_by_id[raw_it.id] = raw_it
+        else:
+            for it_rec, it_cat, _ in p["items"]:
+                if it_cat == "download":
+                    raw_it = getattr(it_rec, "raw", it_rec)
+                    if raw_it.id not in gap_views_by_id:
+                        need_gap_by_id[raw_it.id] = raw_it
+
+    if need_gap_by_id:
+        missing_gap_list = list(need_gap_by_id.values())
+        ledger = await prefetch_gap_fill_state(db, task_id, missing_gap_list)
+        for raw_r in missing_gap_list:
+            gap_views_by_id[raw_r.id] = await compute_season_gap_fill_view(db, raw_r, prefetched=ledger)
+
+    preferences = await prefetch_gap_preferences(db, primary_raw_list)
+
+    work_records: list[dict[str, Any]] = []
+    for p in matched_plans:
+        raw_primary = getattr(p["primary_rec"], "raw", p["primary_rec"])
+        ser = await _serialize_season_record(
+            db,
+            raw_primary,
+            ledger=ledger,
+            preferences=preferences,
+            task=task,
+            precomputed_gap_view=gap_views_by_id.get(raw_primary.id),
+        )
+        if raw_primary.id in pending_roots:
+            ser["status"] = "already_archived"
+            ser["status_detail"] = "本季已清理，旧回执显示剧集外层未清完；可继续核验并收尾"
+            ser["evidence"]["source_root_followup"] = True
+        work_records.append(
+            materialize_work_season_group(
+                p,
+                pending_dir_group_ids,
+                primary_serialized=ser,
+                gap_views_by_id=gap_views_by_id,
+            )
+        )
+
+    from app.services.gap_fill_tracker import compute_inspection_integrity_summary
+    raw_summary = _safe_json(task.summary_json, {})
+    if isinstance(raw_summary, dict) and isinstance(raw_summary.get("inspection_integrity"), dict):
+        compute_inspection_integrity_summary(work_records, raw_summary.get("inspection_integrity"))
+
     return work_records
 
 

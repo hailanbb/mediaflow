@@ -1,6 +1,6 @@
 """媒体整理智能修复核心引擎 — 真实证据诊断、参数推导、破坏性副作用拦截、契约构造与预览核验。
 
-严格遵循《MediaFlow媒体整理智能修复需求与交互方案-v2.6.1.md》：
+严格遵循《MediaFlow媒体整理智能修复需求与交互方案-v2.6.2.md》：
 - R01/R29/R30/R32: 接管基线隔离，仅接管启用后新失败，旧历史不导入、不自动重试；
 - R03: 标准 S02E03 且身份明确时自动预览并准备整理；
 - R04: 仅含 E03 且季号无法确定时，绝不盲目套 S01，提示补充一次季选择；
@@ -494,6 +494,8 @@ def diagnose_failure_record(
     dest_dir_sample: str | None = None,
     subsequent_success: dict[str, Any] | None = None,
     companion_subtitles: list[dict[str, Any]] | None = None,
+    failed_storage: str = "",
+    failed_dir: str = "",
 ) -> dict[str, Any]:
     """对单条失败历史记录执行全流程智能诊断，生成真实证据快照与文件修复计划。"""
     raw_error = extract_raw_error(history_record)
@@ -607,12 +609,18 @@ def diagnose_failure_record(
     main_reason = ""
     failure_group_key = ""
 
-    # 1. 存储/环境不可达（R23, R31：绝不误判为源不存在跳过）
+    # 1. 存储/环境不可达或响应结构异常（R23, R31：标记待核实，绝不误判为源不存在跳过）
     if not storage_healthy:
         status = "waiting_environment"
+        probe_st = failed_storage or src_storage
+        probe_dir = failed_dir or parent_dir or "/"
+        reason_detail = storage_error or "离线/超时"
         err_sig = (storage_error or error_cat or "storage_unavailable")[:48]
-        failure_group_key = f"env:{src_storage}:{err_sig}"
-        main_reason = f"存储 [{src_storage}] 暂时不可达或查询失败 ({storage_error or '离线/超时'})，等待环境恢复后自动重查"
+        failure_group_key = f"env:{probe_st}:{err_sig}"
+        main_reason = (
+            f"待核实：存储 [{probe_st}] 目录 [{probe_dir}] 读取异常 ({reason_detail})，"
+            "暂不判定源文件缺失，恢复后将重新读取核实"
+        )
 
     # 2. 后续成功记录已核实（R14）
     elif subsequent_success and subsequent_success.get("verified"):
@@ -709,6 +717,8 @@ def diagnose_failure_record(
         "storage_probe": {
             "storage_healthy": storage_healthy,
             "storage_error": storage_error,
+            "checked_storage": (failed_storage or src_storage) if not storage_healthy else src_storage,
+            "checked_dir": (failed_dir or parent_dir or "/") if not storage_healthy else (parent_dir or "/"),
             "source_exists": source_exists,
             "source_file_size": effective_src_size,
             "target_exists": target_exists,

@@ -36,6 +36,7 @@ class TaskSummary(BaseModel):
     legacy_sidecar_season_count: int = 0
     legacy_sidecar_dir_count: int = 0
     skipped_empty_dirs: int = 0
+    inspection_integrity: dict[str, Any] | None = None
 
 
 class TaskCreate(BaseModel):

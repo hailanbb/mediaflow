@@ -623,6 +623,7 @@
                 <span id="currentTaskBinding"></span>
                 <span id="currentTaskCheckTime"></span>
               </div>
+              <div id="taskInspectionIntegrityCard" class="hidden mt-2"></div>
               <div id="taskDirectoryReconcileBar" class="hidden mt-2"></div>
             </div>
 
@@ -912,7 +913,15 @@
               <i class="fa-solid fa-triangle-exclamation text-amber-500 mt-0.5 flex-shrink-0"></i>
               <span id="transferRepairBaselineAlertText">接管范围待确认</span>
             </div>
-            <button onclick="resetTransferRepairBaseline()" class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold flex-shrink-0">立即锚定基线</button>
+            <button id="transferRepairBaselineAlertBtn" onclick="resetTransferRepairBaseline()" class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold flex-shrink-0">立即锚定基线</button>
+          </div>
+
+          <!-- 本轮新发现数与历史回补状态实时横幅 -->
+          <div id="transferRepairScanStatusCard" class="hidden px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-800 text-xs flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="px-2 py-0.5 rounded-md bg-indigo-100/80 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-semibold" id="transferRepairLastFoundBadge">本轮新发现 0 条</span>
+              <span class="text-slate-600 dark:text-slate-300" id="transferRepairBackfillBadge">历史回补状态：待检查</span>
+            </div>
           </div>
 
           <!-- 提示横幅：接管范围明确说明 (第 9.1 节) -->
@@ -939,7 +948,7 @@
               <div class="text-lg font-bold text-amber-600 dark:text-amber-400 mt-0.5" id="trStatNeedsConfirm">-</div>
             </div>
             <div class="p-3 rounded-xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200/60 dark:border-blue-900/40">
-              <div class="text-[11px] text-blue-700 dark:text-blue-300 font-medium">等待环境恢复</div>
+              <div class="text-[11px] text-blue-700 dark:text-blue-300 font-medium">待核实 / 环境恢复</div>
               <div class="text-lg font-bold text-blue-600 dark:text-blue-400 mt-0.5" id="trStatWaitingEnv">-</div>
             </div>
             <div class="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200/60 dark:border-indigo-900/40">
@@ -2831,6 +2840,7 @@
         stopping: 'bg-indigo-500',
         paused: 'bg-orange-500',
         stopped: 'bg-slate-500',
+        partial: 'bg-amber-500',
         completed: 'bg-emerald-500',
         failed: 'bg-red-500'
       };
@@ -2842,9 +2852,13 @@
       if (task.status === 'running') return '⚡ 多任务加速初检中...';
       if (task.status === 'stopping') return '⏳ 正在保存已分析数据...';
       if (task.status === 'paused') return '⏸️ 初检已暂停';
+      const s = task.summary || (task.raw && task.raw.summary) || null;
+      const integrity = s && s.inspection_integrity ? s.inspection_integrity : null;
+      if (integrity && integrity.complete === false && integrity.banner_message) {
+        return integrity.banner_message;
+      }
       if (task.status === 'stopped') return '⏹️ 初检已手动停止';
       if (task.status === 'failed') return '初检失败';
-      const s = task.summary;
       if (!s) return '初检完成';
       const parts = [];
       if (s.archive_ready) parts.push(`可归档 ${s.archive_ready}`);
@@ -2875,7 +2889,98 @@
       });
     }
 
+    function renderTaskInspectionIntegrityCard(task) {
+      const cardEl = document.getElementById('taskInspectionIntegrityCard');
+      if (!cardEl) return;
+      const s = (task && ((task.raw && task.raw.summary) || task.summary)) || null;
+      const integrity = s && s.inspection_integrity ? s.inspection_integrity : null;
+      if (!task || !integrity || integrity.complete !== false) {
+        cardEl.classList.add('hidden');
+        cardEl.innerHTML = '';
+        return;
+      }
+      const bannerMsg = integrity.banner_message || '本次初检未完成，部分目录尚未核实。';
+      const failedDirs = Array.isArray(integrity.failed_directories) ? integrity.failed_directories : [];
+      const retainedLabels = Array.isArray(integrity.retained_summary_labels) ? integrity.retained_summary_labels : [];
+      const isBusy = ['running', 'paused', 'stopping'].includes(task.status);
+
+      const retainedHintHtml = retainedLabels.length > 0
+        ? `<div class="text-[11px] text-amber-800/90 dark:text-amber-300/90 mt-1">沿用上次结果分布：<b>${escapeHtml(retainedLabels.join(' · '))}</b></div>`
+        : '';
+
+      const dirRowsHtml = failedDirs.map(fd => {
+        const dPath = String(fd.path || '');
+        const dErr = String(fd.error || '目录读取失败');
+        const retainedCnt = Number(fd.retained_season_count) || 0;
+        const retainedBadge = retainedCnt > 0
+          ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/60 text-amber-800 dark:text-amber-200 font-medium">已保留上次核实的 ${retainedCnt} 季</span>`
+          : '';
+        return `
+          <div class="mt-2 pt-2 border-t border-amber-200/70 dark:border-amber-800/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+            <div class="min-w-0 space-y-0.5">
+              <div class="flex items-center gap-2 flex-wrap">
+                <code class="font-mono text-amber-950 dark:text-amber-100 break-all">${escapeHtml(dPath)}</code>
+                ${retainedBadge}
+              </div>
+              <div class="text-[11px] text-amber-700 dark:text-amber-400 break-all">原因：${escapeHtml(dErr)}</div>
+            </div>
+            <button type="button" onclick="retryTaskDirectory('${escapeJsAttr(task.id)}', '${escapeJsAttr(dPath)}', this)" class="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shadow-sm transition flex items-center gap-1.5 shrink-0 disabled:opacity-50" ${isBusy ? 'disabled' : ''}>
+              <i class="fa-solid fa-rotate-right text-[11px]"></i>
+              <span>重试此目录</span>
+            </button>
+          </div>
+        `;
+      }).join('');
+
+      cardEl.className = 'mt-2 px-3.5 py-2.5 rounded-xl bg-amber-50/95 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-100';
+      cardEl.innerHTML = `
+        <div class="flex items-start gap-2 text-xs font-semibold">
+          <i class="fa-solid fa-triangle-exclamation text-amber-600 dark:text-amber-400 mt-0.5"></i>
+          <div class="flex-1 min-w-0">
+            <div>${escapeHtml(bannerMsg)}</div>
+            ${retainedHintHtml}
+          </div>
+        </div>
+        ${dirRowsHtml}
+      `;
+    }
+
+    async function retryTaskDirectory(taskId, dirPath, btnEl) {
+      if (!taskId || !dirPath) return;
+      const origHtml = btnEl ? btnEl.innerHTML : '';
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-[11px]"></i><span>正在重试...</span>';
+      }
+      try {
+        const res = await api(`/api/tasks/${encodeURIComponent(taskId)}/retry-directory`, {
+          method: 'POST',
+          body: JSON.stringify({ path: dirPath })
+        });
+        const cur = taskList.find(t => t.id === taskId);
+        if (cur) cur._seasonsLoaded = false;
+        await loadTasks();
+        if (currentTaskId === taskId) {
+          await selectTask(taskId);
+        }
+        if (res && !res.ok && res.banner_message) {
+          showToast(res.banner_message, 'warning');
+        } else if (typeof showToast === 'function') {
+          showToast(`目录重试完成，已更新 ${Number(res?.updated_seasons || 0)} 季`, 'success');
+        }
+      } catch (e) {
+        alert(`重试目录失败: ${e.message}`);
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.innerHTML = origHtml;
+        }
+      }
+    }
+
     function renderTaskDirectoryReconcileBar(task) {
+      if (typeof renderTaskInspectionIntegrityCard === 'function') {
+        renderTaskInspectionIntegrityCard(task);
+      }
       const barEl = document.getElementById('taskDirectoryReconcileBar');
       if (!barEl) return;
       const s = (task && ((task.raw && task.raw.summary) || task.summary)) || null;
@@ -3457,6 +3562,8 @@
               lastCheckedAt: s.last_checked_at || null,
               associatedRecords: s.associated_records || [],
               totalDirCount: s.total_dir_count || 1,
+              retainedFromPrevious: Boolean(s.retained_from_previous),
+              lastCheckedAt: s.last_checked_at || '',
               raw: s,
             });
           }
@@ -3823,15 +3930,26 @@
                 }
               }, 500);
 
-            } else if (p.status === 'failed') {
+            } else if (p.status === 'partial' || p.status === 'failed') {
+              completedHandled = true;
               clearInterval(inspectTimer);
               inspectTimer = null;
               activeInspectTaskId = null;
 
-              setInspectionProgressText('inspectProgressShow', `初检中断: ${p.message || p.error}`);
-              setInspectionProgressText('inspectProgressStep', '初检执行失败');
+              setInspectionProgressText('inspectProgressShow', p.message || p.error || '本次初检未完成，已保留上次有效结果');
+              setInspectionProgressText('inspectProgressStep', p.status === 'partial' ? '部分目录读取失败 · 已保护旧结果' : '初检未完成 · 已保护旧结果');
               if (ctrlGroup) ctrlGroup.classList.add('hidden');
               if (closeBtn) closeBtn.classList.remove('hidden');
+
+              setTimeout(async () => {
+                if (p.status === 'partial') closeInspectProgressModal();
+                const cur = taskList.find(t => t.id === taskId);
+                if (cur) cur._seasonsLoaded = false;
+                await loadTasks();
+                if (currentTaskId === taskId) {
+                  await selectTask(taskId);
+                }
+              }, 500);
             }
           } catch (pollErr) {
             console.warn('轮询初检进度异常:', pollErr);
@@ -5234,6 +5352,7 @@
                   ${conflictBadgeHtml}
                   ${dirGroupBadgeHtml}
                   ${mappingBadgeHtml}
+                  ${item.retainedFromPrevious ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 font-semibold border border-amber-300 dark:border-amber-800" title="本目录本次读取未完成，当前展示上次已核实结果${item.lastCheckedAt ? ' (' + escapeHtml(item.lastCheckedAt) + ')' : ''}">沿用上次核实</span>` : ''}
                   ${item.tmdbId ? `<span class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">TMDB: ${escapeHtml(item.tmdbId)}</span>` : ''}
                 </div>
                 <div class="text-xs text-slate-500 dark:text-slate-400 font-mono flex flex-col gap-1">
@@ -10648,16 +10767,25 @@
     function _formatGapFillPushAlert(res, fallbackMsg) {
       const baseMsg = (res && res.message) || fallbackMsg || '推送完成';
       const details = Array.isArray(res && res.details) ? res.details : [];
-      const failed = details.filter(d => d && d.ok === false);
-      if (failed.length === 0) return baseMsg;
-      const lines = failed.slice(0, 10).map(d => {
+      const notable = details.filter(d => d && (d.ok === false || d.status === 'partial' || d.status === 'unverified'));
+      if (notable.length === 0) return baseMsg;
+      const lines = notable.slice(0, 10).map(d => {
         const siteTag = (Array.isArray(d.sites) && d.sites.length > 0) ? `[${d.sites.join('/')}] ` : '';
+        const receipts = Array.isArray(d.torrent_receipts) ? d.torrent_receipts : [];
+        if (receipts.length > 1 || d.status === 'partial' || d.status === 'unverified') {
+          const rSummary = receipts.map(r => {
+            const epTxt = Array.isArray(r.covered_episodes) && r.covered_episodes.length > 0 ? `E${r.covered_episodes.join(',')}` : '';
+            const stMap = { accepted: '已接收', rejected: '被拒绝', unverified: '待确认', already_queued: '已在队列' };
+            return `${epTxt ? epTxt + ' ' : ''}${stMap[r.status] || r.status}${r.message ? '(' + r.message + ')' : ''}`;
+          }).join('；');
+          return `• ${d.name || ('#' + d.sub_id)} ${siteTag}：${rSummary || d.error || '存在待核实项'}`;
+        }
         return `• ${d.name || ('#' + d.sub_id)} ${siteTag}：${d.error || 'MP 拒绝提交'}`;
       });
-      if (failed.length > 10) {
-        lines.push(`... 另有 ${failed.length - 10} 部失败`);
+      if (notable.length > 10) {
+        lines.push(`... 另有 ${notable.length - 10} 部需关注`);
       }
-      return `${baseMsg}\n\n失败明细：\n${lines.join('\n')}`;
+      return `${baseMsg}\n\n逐项回执明细：\n${lines.join('\n')}`;
     }
 
     async function pushSingleSubGapFill(subId) {
@@ -11893,7 +12021,7 @@
         return;
       }
       const ids = Array.from(auditSelectedDownloadIds);
-      if (!confirm(`确认将已勾选的 ${ids.length} 部作品的优选种子一键批量推送至 MoviePilot 下载？\n\n说明：电视剧补缺推送成功后，将自动清理 MoviePilot「媒体整理」中对应季的旧转移记录（仅删记录，绝不删实体文件），防止下载完成后被跳过整理。`)) return;
+      if (!confirm(`确认将已勾选的 ${ids.length} 部作品的优选种子一键批量推送至 MoviePilot 下载？\n\n说明：电视剧补缺仅对 MoviePilot 明确接收的补缺集号清理冲突整理记录（保护同季其他集记录，绝不删实体文件）；若遇提交超时将先核对队列并保留原请求防重复下载。`)) return;
 
       const btn = document.getElementById('subAuditPushGapFillBtn');
       const txt = document.getElementById('subAuditPushBtnText');
@@ -12035,18 +12163,54 @@
           subEl.textContent = `${mpVer} · ${queueInfo} · 接管起点 #${baseId}${baseDate} · ${lastScan} · ${autoTxt}`;
         }
 
-        // 基线异常 / 扫描截断告警条
+        // 本轮新发现数与历史回补状态卡片
+        const scanStatusCard = document.getElementById('transferRepairScanStatusCard');
+        const lastFoundBadge = document.getElementById('transferRepairLastFoundBadge');
+        const backfillBadge = document.getElementById('transferRepairBackfillBadge');
+        const scanSum = summary.last_scan_summary || {};
+        if (scanStatusCard && lastFoundBadge && backfillBadge) {
+          if (summary.last_scanned_at || summary.backfill_active) {
+            scanStatusCard.classList.remove('hidden');
+            const totalFound = Number(scanSum.new_failures_found || 0);
+            const headFound = Number(scanSum.new_head_failures_found ?? totalFound);
+            const backfillFound = Number(scanSum.backfill_failures_found || 0);
+            lastFoundBadge.textContent = backfillFound > 0
+              ? `本轮新发现 ${totalFound} 条（顶部新增 ${headFound} · 历史回补 ${backfillFound}）`
+              : `本轮新发现 ${totalFound} 条`;
+            backfillBadge.textContent = summary.backfill_status_text
+              || scanSum.backfill_status_text
+              || (summary.backfill_active
+                ? `历史回补进行中（最新检查至 #${summary.last_scanned_history_id || 0}，较早记录回补至 #${summary.backfill_cursor_id || 0}）`
+                : `历史回补已完成（最新检查至 #${summary.last_scanned_history_id || summary.baseline_history_id || 0}）`);
+          } else {
+            scanStatusCard.classList.add('hidden');
+          }
+        }
+
+        // 基线异常 / 断点回补续扫告警条
         const alertBox = document.getElementById('transferRepairBaselineAlert');
         const alertTxt = document.getElementById('transferRepairBaselineAlertText');
+        const alertBtn = document.getElementById('transferRepairBaselineAlertBtn');
         if (alertBox && alertTxt) {
           if (summary.baseline_status && summary.baseline_status !== 'active') {
             alertBox.classList.remove('hidden');
             alertTxt.textContent = summary.baseline_status === 'reset_required'
               ? '检测到接管基线异常（如历史 0 基线遗留或 MP 实例/历史 ID 重置），为防止导入大量旧历史，请点击右侧「立即锚定基线」。'
               : '接管范围待确认：首次连接 MoviePilot 锚定基线尚未完成，请确认 MP 连接后点击「立即锚定基线」。';
-          } else if (summary.last_scan_truncated) {
+            if (alertBtn) {
+              alertBtn.textContent = '立即锚定基线';
+              alertBtn.setAttribute('onclick', 'resetTransferRepairBaseline()');
+            }
+          } else if (summary.backfill_active || summary.last_scan_truncated) {
             alertBox.classList.remove('hidden');
-            alertTxt.textContent = '上次扫描触达单次页数上限，新增失败检查未完成；可再次点击「立即检查」继续增量核查。';
+            const latestId = summary.last_scanned_history_id || scanSum.latest_checked_id || 0;
+            const cursorId = summary.backfill_cursor_id || scanSum.backfill_cursor_id || 0;
+            const floorId = summary.backfill_floor_id ?? summary.baseline_history_id ?? 0;
+            alertTxt.textContent = `单轮页数达到上限，已保存回补断点（最新检查至 #${latestId}，较早记录回补至 #${cursorId}，目标基线 #${floorId}）。下轮将兼顾新失败与未扫完旧页。`;
+            if (alertBtn) {
+              alertBtn.textContent = '继续回补检查';
+              alertBtn.setAttribute('onclick', 'scanTransferRepair()');
+            }
           } else {
             alertBox.classList.add('hidden');
           }
@@ -12224,7 +12388,7 @@
         badgeText = '需补充选择';
       } else if (st === 'waiting_environment') {
         badgeBg = 'bg-blue-100 text-blue-800 dark:bg-blue-950/70 dark:text-blue-300';
-        badgeText = '等待环境恢复';
+        badgeText = '待核实 · 等待环境恢复';
       } else if (st === 'conflict') {
         badgeBg = 'bg-red-100 text-red-800 dark:bg-red-950/70 dark:text-red-300';
         badgeText = '冲突保护';
@@ -12294,6 +12458,11 @@
             ${st === 'ready' ? `
               <button onclick="executeSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition text-[11px] flex items-center gap-1 shadow-sm">
                 <i class="fa-solid fa-play text-[10px]"></i> 整理
+              </button>
+            ` : ''}
+            ${st === 'waiting_environment' ? `
+              <button onclick="recheckSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold transition text-[11px] flex items-center gap-1 shadow-sm">
+                <i class="fa-solid fa-rotate-right text-[10px]"></i> 重新核实
               </button>
             ` : ''}
             ${(st === 'submitted' || st === 'verifying') ? `
@@ -12385,14 +12554,21 @@
         } else if (res.status === 'error') {
           alert(res.message || '扫描异常');
         } else {
-          const truncTip = res.truncated ? '\n注意：本次触达页数上限，可再次点击继续检查。' : '';
+          const headCnt = res.new_head_failures_found ?? (res.new_failures_found || 0);
+          const backfillCnt = res.backfill_failures_found || 0;
+          const foundDetail = backfillCnt > 0
+            ? `${res.new_failures_found || 0} 条（顶部新增 ${headCnt} 条 · 历史回补 ${backfillCnt} 条）`
+            : `${res.new_failures_found || 0} 条`;
+          const backfillLine = res.backfill_status_text
+            || (res.backfill_active ? '历史回补进行中，可再次点击继续检查' : '历史回补已完成');
           alert(
             `扫描完成（基线 #${res.baseline_history_id || 0}）：\n` +
-            `• 发现基线后新失败事件：${res.new_failures_found || 0} 条\n` +
+            `• 本轮新发现失败事件：${foundDetail}\n` +
+            `• 历史回补状态：${backfillLine}\n` +
             `• 新增待处理：${res.pending_new || 0} 个\n` +
             `• 自动核实结案（已有合格目标）：${res.resolved_verified || 0} 个\n` +
             `• 源不存在跳过：${res.skipped_source_missing || 0} 个\n` +
-            `• 更新已有条目：${res.items_updated || 0} 个${truncTip}`
+            `• 更新已有条目：${res.items_updated || 0} 个`
           );
         }
         loadTransferRepairData();
@@ -12554,7 +12730,7 @@
             <div class="font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
               <span class="w-2 h-2 rounded-full bg-amber-500"></span> 3. 目标文件核验
             </div>
-            <div class="text-[11px] text-slate-600 dark:text-slate-400">• 源存储核查 (${escapeHtml(item.src_storage || 'local')}): ${sp.storage_healthy === false ? '<span class="text-red-500">存储异常: ' + escapeHtml(sp.storage_error || '') + '</span>' : (sp.source_exists ? '<span class="text-emerald-600">真实存在 (' + formatRepairBytes(sp.source_file_size || item.file_size) + ')</span>' : '<span class="text-slate-500">确认不存在</span>')}</div>
+            <div class="text-[11px] text-slate-600 dark:text-slate-400">• 源存储核查 (${escapeHtml(sp.checked_storage || item.src_storage || 'local')}): ${sp.storage_healthy === false ? '<span class="text-red-500">待核实（目录 ' + escapeHtml(sp.checked_dir || '-') + ' 读取异常: ' + escapeHtml(sp.storage_error || '') + '）</span>' : (sp.source_exists ? '<span class="text-emerald-600">真实存在 (' + formatRepairBytes(sp.source_file_size || item.file_size) + ')</span>' : '<span class="text-slate-500">确认不存在</span>')}</div>
             <div class="text-[11px] text-slate-600 dark:text-slate-400">• 目标实物核查: ${sp.target_exists ? '<span class="text-teal-600">已存在 (' + formatRepairBytes(sp.target_file_size) + ') — ' + escapeHtml(sp.target_check_reason || '') + '</span>' : '目标尚未存在'}</div>
             <div class="text-[11px] text-slate-600 dark:text-slate-400">• 伴随外挂字幕: ${subs.length > 0 ? escapeHtml(subs.map(s => s.name).join(', ')) : '无同基名外挂字幕'}</div>
             <div class="text-[11px] text-slate-600 dark:text-slate-400">• 安全门禁: from_history=false · reorganize=false · dest_fileitem风险=${ev.dest_cleanup_risk ? '<span class="text-red-500 font-bold">是（已拦截）</span>' : '否'}</div>

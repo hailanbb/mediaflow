@@ -364,14 +364,22 @@ class MoviePilotClient:
         try:
             res = await self._post("/api/v1/storage/list", json=payload)
             if isinstance(res, list):
-                return True, [x for x in res if isinstance(x, dict)], ""
+                if not all(isinstance(x, dict) for x in res):
+                    return False, [], f"storage/list 列表元素结构异常 ({storage or 'local'}:{norm_dir})"
+                return True, list(res), ""
             if isinstance(res, dict):
-                if res.get("success") is False:
-                    return False, [], str(res.get("message") or "storage/list 返回失败")
-                data = res.get("data")
-                if isinstance(data, list):
-                    return True, [x for x in data if isinstance(x, dict)], ""
-                return True, [], ""
+                if res.get("success") is False or res.get("status") is False or res.get("ok") is False:
+                    err_msg = str(
+                        res.get("message") or res.get("errmsg") or res.get("detail") or "storage/list 返回失败"
+                    )
+                    return False, [], err_msg
+                if "data" in res and isinstance(res["data"], list):
+                    data = res["data"]
+                    if not all(isinstance(x, dict) for x in data):
+                        return False, [], f"storage/list data 列表元素结构异常 ({storage or 'local'}:{norm_dir})"
+                    return True, list(data), ""
+                keys_preview = ",".join(sorted(str(k) for k in res.keys())[:5])
+                return False, [], f"storage/list 返回无法识别的字典结构 (keys=[{keys_preview}])"
             return False, [], f"storage/list 未知返回结构: {type(res).__name__}"
         except Exception as exc:
             return False, [], f"{type(exc).__name__}: {exc}"

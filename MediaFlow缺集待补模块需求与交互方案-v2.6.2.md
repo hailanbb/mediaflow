@@ -1,6 +1,6 @@
-# MediaFlow「缺集待补」模块需求与交互方案 v2.6.0
+# MediaFlow「缺集待补」模块需求与交互方案 v2.6.2
 
-> **当前基线**　MediaFlow v2.6.0，2026-12-02。既有验收编号延续使用，本次新增 D18–D20。
+> **当前基线**　MediaFlow v2.6.2，2026-12-02。既有验收编号延续使用，本次新增 D21–D22。
 
 全局导航展示顺序统一为：**待复核清理 → 异常剧集 → 缺集待补 → 齐全可归档 → 连载留源**。  
 分流短路计算遵循**“清理优先、播期先于补缺”**原则：存在同内容可替代副本、同 TMDB ID 多目录规范化归并或归档已齐待清源动作时，优先进入「待复核清理」；具体身份／口径／读取争议进入「异常剧集」；已确认连载或待播季进入「连载留源」；仅对**身份可信、确认已播毕且存在明确正片缺口**的作品季进入本模块。
@@ -8,10 +8,19 @@
 各模块共用作品身份、期／集／段、内容类别、剪辑版本和技术副本的统一识别结果。**CD2 源目录数、作品季数、目录组数、逐集台账数与实际下载任务数严格分开统计并实时透明对账，绝不混加。** 一次操作完成后自动核验、刷新并重算五模块去向，无需重新跑整任务初检。
 
 - **总体架构依据**：[五模块处理流程重构与智能清理方案 v2.5.44](MediaFlow五模块处理流程重构与智能清理方案-v2.5.44.md)
-- **五模块关联方案**：[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.0.md) · [异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.0.md) · [缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.0.md) · [齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.0.md) · [连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.0.md)
-- **跨模块联动方案**：[剧集订阅智能清理](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.1.md) · [电影订阅智能清理](MediaFlow电影订阅智能清理需求与交互方案-v2.6.1.md) · [媒体整理智能修复](MediaFlow媒体整理智能修复需求与交互方案-v2.6.1.md)
+- **五模块关联方案**：[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.2.md) · [异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.2.md) · [缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.2.md) · [齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.2.md) · [连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.2.md)
+- **跨模块联动方案**：[剧集订阅智能清理](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.2.md) · [电影订阅智能清理](MediaFlow电影订阅智能清理需求与交互方案-v2.6.2.md) · [媒体整理智能修复](MediaFlow媒体整理智能修复需求与交互方案-v2.6.2.md)
 
 ---
+
+## v2.6.2 · 两阶段页签按需明细与初检范围保护
+
+季列表接口先读取作品身份、季号、目录组及补缺分桶所需轻量字段，完成跨目录全局归并后再按 `status` 与 `gap_view` 筛选页签成员；确定命中作品后，再仅为命中季拉取偏好并生成完整卡片明细。初检遇到目录读取超时时，受影响范围的既有缺集记录与逐集补缺台账保持不变，任务顶栏标明沿用上次结果的缺集季数并提供单目录重试。
+
+| 验收 | 操作与预期 |
+|---|---|
+| D21 | 200 季连载隔离样本访问 `gap_view=no_resource` 空页签时，完整明细生成次数从 200 降为 0；混入跨目录同季、部分集已推送及确认无资源样本后，各页签的作品 ID、排序及补缺回执与改造前完全一致。 |
+| D22 | 初检子目录超时不清空该目录已核实的缺集季记录；点击「重试此目录」成功后仅刷新该目录记录与任务摘要。 |
 
 ## v2.6.0 · 三页签、对账与剧根删源范围
 
@@ -189,6 +198,7 @@ $$\text{① 硬条件门禁} \succ \text{② 策略阶段（整包 vs 散集）}
 
 - **核心实现落点**：[app/models/gap_fill_site_rule.py](app/models/gap_fill_site_rule.py) · [app/models/gap_fill.py](app/models/gap_fill.py) · [app/clients/moviepilot.py](app/clients/moviepilot.py) · [app/core/inspector.py](app/core/inspector.py) · [app/core/segments.py](app/core/segments.py) · [app/core/directory_merge.py](app/core/directory_merge.py) · [app/core/season_classifier.py](app/core/season_classifier.py) · [app/services/download_service.py](app/services/download_service.py) · [app/services/gap_fill_tracker.py](app/services/gap_fill_tracker.py) · [app/services/post_download_review.py](app/services/post_download_review.py) · [app/api/source_discard.py](app/api/source_discard.py) · [app/api/moviepilot.py](app/api/moviepilot.py) · [app/api/tasks.py](app/api/tasks.py) · [frontend/index.html](frontend/index.html)。
 - **关键自动化回归套件**：
+  - [tests/test_v262_batch3_large_task_tab_perf.py](tests/test_v262_batch3_large_task_tab_perf.py) · [tests/test_v262_batch1_inspection_and_sub_gap.py](tests/test_v262_batch1_inspection_and_sub_gap.py)（200 季空页签零明细生成、跨目录补缺分桶及部分推送回执一致性、初检范围保护回归）
   - [tests/test_v2599_partial_exhausted_gap_routing.py](tests/test_v2599_partial_exhausted_gap_routing.py)（部分在途余集无源自动归入 `pushed_pending`、阻断批量删源、核对入库后免重搜直转 `no_resource`、多目录未搜守卫、新增缺号子筛选与单卡「重搜余集」契约）
   - [tests/test_v2598_variety_anomalies_and_cd2_links.py](tests/test_v2598_variety_anomalies_and_cd2_links.py) · [tests/test_v2597_smart_segment_auto_archive.py](tests/test_v2597_smart_segment_auto_archive.py)（点分隔集号、MP 站点整季包完结探针、CD2 目录直达与孤立残缺单分段自动转缺集待补）
   - [tests/test_v2595_reconcile_batch_and_undated_tail.py](tests/test_v2595_reconcile_batch_and_undated_tail.py) · [tests/test_inspection.py](tests/test_inspection.py)（TMDB 无日期占位尾集双源收敛、多目录归并凑齐当场转 `archive_ready`、离线重算超界台账淘汰与源目录对账）
@@ -197,10 +207,12 @@ $$\text{① 硬条件门禁} \succ \text{② 策略阶段（整包 vs 散集）}
 
 ---
 
-## 附录：关键版本演进脉络（v2.5.27 ~ v2.5.99）
+## 附录：关键版本演进脉络（v2.5.27 ~ v2.6.2）
 
 | 版本 | 日期 | 本模块关键演进摘要 |
 | :---: | :---: | :--- |
+| **v2.6.2** | 2026-12-02 | **大任务先分类再生成页签明细与初检范围保护**：重构 `get_task_seasons` 与 `season_classifier` 两阶段流水线，200 季连载访问 `no_resource` 空页签完整明细生成从 200 降至 0（耗时缩短逾 55%）；初检目录读取超时保留既有缺集记录并支持单目录重试 |
+| **v2.6.0** | 2026-12-02 | **三页签服务端筛选对齐、剧根删源独立授权与台账分批预取** |
 | **v2.5.99** | 2026-12-02 | **部分在途且余集确认无源自动归入等待回执、入库后免重搜收口无资源与子筛选校准**：根治「综艺」等长篇任务部分分集已推在途、余集已搜过无源时仍卡在「缺集待补」虚增待搜计数并反复无效陪跑重搜的问题；新增 `partial_exhausted` 状态自动归入 `pushed_pending`（严格隔离批量删源并提供单卡「重搜余集」），待在途集核对入库后无需二次重搜直接收口至 `no_resource`；`未搜索` 子筛选自动覆盖新增单分段未搜缺号实现零黑盒孤儿项；本方案文档同步升级更名为 `v2.5.99` |
 | **v2.5.97–98** | 2026-12-01 | **孤立残缺单分段自动转待补、MP 站点整季包完结探针与详情 CD2 目录一键直达**：孤立残缺单分段（如仅存 `Part4`）全自动剔除伪齐全转入缺集待补；支持 `S03.E07` 点分隔解析与无排播日期综艺的 MP 整季包完结期数探针准入；详情弹窗新增源／归档目录脱敏 CD2 直达按钮 |
 | **v2.5.95** | 2026-12-01 | **TMDB 无日期占位尾集收敛、多目录归并即刻释放与源目录实时对账**：根治《律政节拍：逆转法庭》S01 因 TMDB 残留无日期 `[10, 11]` 空壳引发的伪缺集与 `9 集 vs 11 集` 整季包拒收；多目录归并凑齐分集后当场重算退出缺集转入归档；离线重算自动将超界旧 `GapFillEpisode` 置 `superseded`；补齐 `TaskSummary.download_no_resource` 与顶栏源目录对账条 |

@@ -1,10 +1,16 @@
 # MediaFlow「订阅清理」电影智能治理需求与交互方案
 
-现行版本 `v2.6.1` · 2026-12-02。此前实盘记录与环境版本见下文各期核查日期。
+现行版本 `v2.6.2` · 2026-12-02。此前实盘记录与环境版本见下文各期核查日期。
 
-本文对应「MoviePilot 运维 → 订阅清理（剧集 / 电影）→ 电影」。与《[剧集订阅智能清理需求与交互方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.1.md)》共用独立分轨三阶段采集引擎、CD2 实盘核验索引、诚实批量进度状态机、CD2 实盘路径一键复制与高性能页面交互框架，并独立定义电影专属的 CD2 入库核验、老片死种补缺、发行阶段保护与异常特征清理规则。本次变更见「v2.6.1 运维交互」，第 0 节记录此前已上线的基础行为；第 1 ~ 11 节保留 v2.5.40 原始实盘调研基线与长期自动治理远景作为参考。
+本文对应「MoviePilot 运维 → 订阅清理（剧集 / 电影）→ 电影」。与《[剧集订阅智能清理需求与交互方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.2.md)》共用独立分轨三阶段采集引擎、CD2 实盘核验索引、诚实批量进度状态机、CD2 实盘路径一键复制与高性能页面交互框架，并独立定义电影专属的 CD2 入库核验、老片死种补缺、发行阶段保护与异常特征清理规则。本次变更见「v2.6.2 运维交互」与「v2.6.1 运维交互」，第 0 节记录此前已上线的基础行为；第 1 ~ 11 节保留 v2.5.40 原始实盘调研基线与长期自动治理远景作为参考。
 
 ---
+
+## v2.6.2 运维交互
+
+### 补缺提交回执分级与超时防重复下载
+
+电影批量补缺与电视剧共用单种级回执状态机，逐项区分明确接收（`accepted`）、明确拒绝（`rejected`）与结果待确认（`unverified`）。提交超时后先核对 MoviePilot 活跃下载队列与下载记录，保留原请求待后续复查，不因响应超时立即换种重推；若后续在队列中命中原下载任务，直接确认在途并跳过重复提交。批次内部分成功时逐项展示真实回执。
 
 ## v2.6.1 运维交互
 
@@ -257,5 +263,5 @@ MP last_update 为空时不代填“无进展 60 天”。可用下载/整理历
 ## 11. 核查范围与依据
 
 - 本地代码与页面依据：[订阅诊断引擎](app/core/subscription_cleaner.py)、[CD2 实盘索引](app/services/subscription_cd2_index.py)、[订阅统一采集与补缺服务](app/services/subscription_governance_service.py)、[订阅操作服务](app/services/subscription_service.py)、[MP API](app/api/moviepilot.py)、[MP 客户端](app/clients/moviepilot.py)、[TMDB 客户端](app/clients/tmdb.py)、[前端页面](frontend/index.html)、[专项测试](tests/test_v2563_subscription_governance.py)、[基础测试](tests/test_moviepilot.py)。
-- 共用流程与既有需求：[剧集订阅智能清理方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.1.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.1.md)、[订阅清理历史改进](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)。
+- 共用流程与既有需求：[剧集订阅智能清理方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.2.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.2.md)、[订阅清理历史改进](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)。
 - 外部契约：[MP v2.15.6 媒体库接口](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/api/endpoints/mediaserver.py)、[订阅模型与状态](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/db/models/subscribe.py)、[订阅写入接口](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/api/endpoints/subscribe.py)、[TMDB 电影发行日期](https://developer.themoviedb.org/reference/movie-release-dates)。

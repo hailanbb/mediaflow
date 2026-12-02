@@ -1656,5 +1656,29 @@ console.log("===================================================================
     assert(recBarHtml.includes('五模块已分类 41 季（含待归并目录组内 8 季）'), '对账条必须展示五模块合计季数与待归并组内季数');
     assert(recBarHtml.includes('纳入待复核清理 (51 季)'), '存在存量纯附件残留目录时应提供一键纳入待复核清理按钮');
     console.log('✓ 源目录与五模块对账条及纯归并季数表达契约测试通过');
+
+    // 6. 验证初检不完整保留上次结果告警卡片与「重试此目录」操作按钮 (v2.6.2)
+    uxEls.taskInspectionIntegrityCard = mkNode();
+    vm.runInContext(extractFn('renderTaskInspectionIntegrityCard'), uxCtx);
+    uxCtx.renderTaskInspectionIntegrityCard({
+      id: 'task_partial_demo',
+      summary: {
+        inspection_integrity: {
+          complete: false,
+          root_read_failed: true,
+          banner_message: '本次初检未完成。1 个目录读取超时，已保留上次核实的 2 季。',
+          retained_season_count: 2,
+          retained_summary_labels: ['齐全可归档 1 季', '缺集待补 1 季'],
+          failed_directories: [
+            { path: '/src/tv', name: 'tv', error: 'CD2 gRPC deadline exceeded', error_kind: 'timeout', is_root: true, retained_season_count: 2 }
+          ],
+        }
+      }
+    });
+    const integHtml = uxEls.taskInspectionIntegrityCard.innerHTML;
+    assert(integHtml.includes('本次初检未完成。1 个目录读取超时，已保留上次核实的 2 季。'), '初检保护卡片必须展示明确保留季数文案');
+    assert(integHtml.includes('重试此目录'), '初检保护卡片必须提供「重试此目录」按钮');
+    assert(integHtml.includes('齐全可归档 1 季'), '初检保护卡片必须标明哪些分类统计数字沿用上次结果');
+    console.log('✓ v2.6.2 初检不完整结果保护卡片与重试按钮契约测试通过');
   }
 })().catch(error => {console.error(error); process.exitCode = 1;});
