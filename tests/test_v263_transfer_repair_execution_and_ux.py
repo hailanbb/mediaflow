@@ -164,7 +164,7 @@ class TestV263TransferRepair(unittest.IsolatedAsyncioTestCase):
 
     async def test_two_phase_batch_prevents_jobmanager_silent_drop_and_uses_background_query(self):
         """复刻《密室大逃脱 第7季》多集同季批量整理：全量先预览再入队，零静默丢单且提取真实 target 文件路径。"""
-        self.assertEqual(VERSION, "2.6.3")
+        self.assertGreaterEqual(tuple(int(x) for x in VERSION.split(".")), (2, 6, 3))
         src_dir = "/video/downloads/电视剧/Great.Escape.S07"
         files = [f"Great.Escape.S07.2025070{i}.mp4" for i in (2, 3, 4)]
         mp = JobManagerAwareMockMP(src_dir=src_dir, files=files)

@@ -12419,6 +12419,11 @@
                   <i class="fa-solid fa-play mr-1"></i>一键整理本组 (${readyIds.length})
                 </button>
               ` : ''}
+              ${items.length > 0 && currentTransferRepairTab === 'resolved' && items.some(it => it.resolution_code === 'repaired' || it.target_path) ? `
+                <button onclick="scrapeRepairTarget('${(items.find(it => it.resolution_code === 'repaired' || it.target_path) || items[0]).id}')" class="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium transition" title="调用 MoviePilot 对该季/作品目标目录补刮削 NFO 与缩略图">
+                  <i class="fa-solid fa-wand-magic-sparkles mr-1"></i>补刮削本组目录
+                </button>
+              ` : ''}
             </div>
           </div>
           <div class="divide-y divide-slate-100 dark:divide-slate-800/70">
@@ -12747,6 +12752,21 @@
         loadTransferRepairData();
       } catch (e) {
         alert(`核验失败: ${e.message}`);
+      }
+    }
+
+    async function scrapeRepairTarget(itemId) {
+      if (!itemId) return;
+      try {
+        const res = await api(`/api/moviepilot/transfer-repair/items/${itemId}/scrape`, { method: 'POST' });
+        if (res.ok) {
+          alert(res.message || '补刮削完成');
+        } else {
+          alert('补刮削未完成: ' + (res.message || '未知原因'));
+        }
+        loadTransferRepairData();
+      } catch (e) {
+        alert(`补刮削失败: ${e.message}`);
       }
     }
 

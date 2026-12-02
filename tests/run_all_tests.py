@@ -20,6 +20,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.4 媒体整理修复刮削配置自动透传与目标季目录补刮削验收", "cmd": [sys.executable, "tests/test_v264_transfer_repair_scrape.py"], "type": "python"},
     {"name": "v2.6.3 媒体整理修复两阶段异步投递、防丢单核验与搁置恢复验收", "cmd": [sys.executable, "tests/test_v263_transfer_repair_execution_and_ux.py"], "type": "python"},
     {"name": "v2.6.2 第一批：初检已核实范围增量更新、单目录重试与订阅补缺单种回执验收", "cmd": [sys.executable, "tests/test_v262_batch1_inspection_and_sub_gap.py"], "type": "python"},
     {"name": "v2.6.2 第二批：整理失败历史断点续扫与存储格式异常待核实验收", "cmd": [sys.executable, "tests/test_v262_batch2_transfer_backfill_and_storage.py"], "type": "python"},

@@ -1,14 +1,22 @@
 # MediaFlow「媒体整理修复」智能诊断、自动修复需求与交互方案
 
-现行版本 `v2.6.3` · 2026-12-02。此前实盘记录与环境版本见下文各期核查日期。
+现行版本 `v2.6.4` · 2026-12-02。此前实盘记录与环境版本见下文各期核查日期。
 
 本文对应「MoviePilot 运维 → 媒体整理修复」，重点解决电视剧整理失败时，需要人工寻找记录、选择作品、媒体类型、季号、集号并重新整理的问题；同时覆盖跨机部署（Windows 宿主机 + Linux/Docker NAS）下的真实存储核查、目标落地核验与经验复用闭环。电影共享诊断框架，使用独立的电影身份与版本规则。
 
-本次变更见「v2.6.3 运维交互」、「v2.6.2 运维交互」与「v2.6.1 运维交互」。第 0 节记录以往版本的实现与实盘验证，第 1 至 13 节保留模块设计和分阶段目标。
+本次变更见「v2.6.4 运维交互」、「v2.6.3 运维交互」、「v2.6.2 运维交互」与「v2.6.1 运维交互」。第 0 节记录以往版本的实现与实盘验证，第 1 至 13 节保留模块设计和分阶段目标。
 
 **范围约定：默认仅处理模块启用基线之后新发生的整理失败，启用前的存量失败历史暂不治理。** 旧记录保留在 MoviePilot，不导入默认待处理列表、不自动重试、不计入待修复数。下文 2026-11-18 的 670 条历史快照仅作为错误类型分析样本，不是待执行任务清单。
 
 ---
+
+## v2.6.4 运维交互
+
+### 刮削与目录策略自动透传、目标季目录免重拷补刮削与安全边界
+
+- **自动透传目录级 `scrape` 与子目录策略（覆盖上游 `ManualTransferItem.scrape=False` 默认值）**：复盘整理修复入库剧集未生成 `.nfo` 与缩略图的根因——MoviePilot `v2.15.6` 上游 `ManualTransferItem` 将 `scrape` 默认定义为 `False`（未传时强制跳过刮削，不会继承目标目录配置的 `scraping: true`）。现升级 `preview_repair_item`、`execute_repair_plans` 与 `build_mp_manual_transfer_payload`，在调用 `POST /api/v1/transfer/manual/target-path` 匹配目标目录时，同步提取并透传 `scrape`、`library_type_folder`、`library_category_folder`，使整理修复入库行为与 MoviePilot 原生自动整理完全一致。
+- **已落地目录免重拷一键补刮削与分类目录安全防线**：新增 `MoviePilotClient.scrape_media_path` 与 `POST /api/moviepilot/transfer-repair/items/{id}/scrape` 接口，并在「已解决」分组卡片头部提供 **「补刮削本组目录」** 按钮。对已落地于季目录（`Season X / Specials`）或作品专属目录（含 `[tmdbid=...]` 或同名剧/影目录）的记录，按 `dir` 调用 MoviePilot 原生 `POST /api/v1/media/scrape/{storage}` 一键补齐 `season.nfo`、单集 `.nfo` 与缩略图，并通过 `storage/list` 实盘清点回执 NFO 与图片数量；若目标文件直接位于无专属外层的公共分类目录，则严格退化为 `file` 单文件刮削，杜绝误扫整个分类根目录。
+- **队列失败态即时感知**：`verify_repair_item` 对 MoviePilot 整理队列中状态为 `failed / cancelled` 的任务立即标记 `in_mp_queue = False` 并展示「退回待处理」入口，无需等待同季其余排队集数全部结束。
 
 ## v2.6.3 运维交互
 
@@ -287,10 +295,11 @@ flowchart TD
 | `GET /api/v1/history/transfer` | 支持 `status=false/true`、`title`、`page`、`count`；返回 `data.total` 与 `data.list`；报错字段为 **`errmsg`** | `get_transfer_history_paginated`、`extract_raw_error` |
 | `POST /api/v1/storage/list` | 入参 `{"storage", "type": "dir", "path": ".../", "name"}`；返回目录 `FileItem[]`（含 `name`/`path`/`size`/`modify_time`/`storage`） | `list_storage_dir` + `_StorageProbeCache` |
 | `GET /api/v1/transfer/queue` | 返回嵌套 `[{media, season, tasks: [...]}]` | `get_transfer_queue` + `flatten_transfer_queue` |
-| `POST /api/v1/transfer/manual/target-path` | 入参必须为 **`{"fileitem": {...}}`**（非 `in_path`）；返回 `target_storage`/`target_path`/`transfer_type` | `get_manual_target_path` |
+| `POST /api/v1/transfer/manual/target-path` | 入参必须为 **`{"fileitem": {...}}`**（非 `in_path`）；返回 `target_storage`/`target_path`/`transfer_type`/`scrape`/`library_type_folder`/`library_category_folder` | `get_manual_target_path` |
 | `POST /api/v1/transfer/manual/history` | 入参 `{"logid": int}`；返回 `reorganize` 与 `history_count` | `get_manual_transfer_history` |
 | `POST /api/v1/transfer/episode-format/recommend` | 入参 `{"fileitem": {...}}` | `recommend_episode_format` |
-| `POST /api/v1/transfer/manual` | `ManualTransferItem` + Query `background=true`（非预览执行异步入队，预览返回 `items[].target`）：`fileitem`、`logid`、`type_name`、`tmdbid`、`season`、`episode_detail`(str)、`episode_part`、`episode_offset`、`target_storage/path`、`transfer_type`、`from_history=false`、`reorganize=false`、`preview` | `build_mp_manual_transfer_payload`、`manual_transfer_v2`、`parse_mp_preview_response` |
+| `POST /api/v1/transfer/manual` | `ManualTransferItem` + Query `background=true`（非预览执行异步入队，显式透传 `scrape` 与 `library_*_folder` 覆盖上游默认 `False`，预览返回 `items[].target`） | `build_mp_manual_transfer_payload`、`manual_transfer_v2`、`parse_mp_preview_response` |
+| `POST /api/v1/media/scrape/{storage}` | 入参为目标季目录或单文件 `FileItem`（`storage`/`type`/`path`/`name`）；同步补刮削 NFO 与缩略图 | `scrape_media_path`、`scrape_repair_target` |
 | `GET /api/v1/system/version` / `/env` | 读取 MP 运行版本号（如 `v2.15.6`） | `get_system_version` |
 
 ### 8.2 破坏性副作用防线
@@ -315,7 +324,7 @@ flowchart TD
 ### 9.2 列表聚合与批量操作
 
 - 支持下拉切换三种视图：**按作品/季分组**（默认）、**按故障根因分组**、**按单文件平铺**。
-- 分组卡片头部汇总文件数与可自动整理数，支持组级「一键整理本组」及单文件勾选「批量整理所选」。
+- 分组卡片头部汇总文件数与可自动整理数，支持组级「一键整理本组」、单文件勾选「批量整理所选」，以及在「已解决」分组头一键「补刮削本组目录」。
 - 单文件行展示 MP 原报错（`errmsg`）、当前诊断结论、存储与真实体积，并按状态精准展示操作按钮：`整理`（`ready`）、`核验落地` 与队列空闲时的 `退回待处理`（`submitted/verifying`）、`补充选择`、`详情`（已移除行尾易误触的盾牌图标，在「规则与记录 → 跳过与搁置记录」提供一键 `恢复待处理`）。
 
 ### 9.3 真实 5 段式修复详情抽屉（`repairDetailModal`）
@@ -374,6 +383,7 @@ flowchart TD
 | `POST /api/moviepilot/transfer-repair/execute` | 两阶段批量或单项执行（阶段 A 全量预检与预览 → 阶段 B `background=true` 异步入队 → 共享初检） |
 | `POST /api/moviepilot/transfer-repair/verify-inflight` | 单轮共享缓存批量推进当前在途（`submitted/verifying`）条目的队列与目标落地核验 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/restore` | 将已搁置保护、源缺失跳过或脱离 MP 队列的卡滞项恢复至待处理（保留用户已确认季集） |
+| `POST /api/moviepilot/transfer-repair/items/{id}/scrape` | 对已落地条目的所属季/专属目录（或平铺单文件）调用 MP 免重拷补刮削并实盘清点 NFO/图片 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/protect` | 兼容接口：搁置或委派 `restore_repair_item` 恢复待处理（禁止对在途/已结案项加锁） |
 | `GET/PUT /api/moviepilot/transfer-repair/settings` | 读取与保存自动化设置（始终携带 `mp_client` 防 0 基线） |
 | `GET/POST /api/moviepilot/transfer-repair/rules`、`DELETE .../rules/{rule_id}` | 经验复用规则查询、创建与删除 |

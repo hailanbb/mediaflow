@@ -1096,6 +1096,24 @@ async def verify_inflight_transfer_repairs(
         await mp.close()
 
 
+@router.post("/transfer-repair/items/{item_id}/scrape")
+async def scrape_transfer_repair_item_endpoint(
+    item_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """对已落地结案条目所属季目录（或电影目录/单文件）调用 MoviePilot 补刮削元数据与图片。"""
+    from app.services.transfer_repair_service import scrape_repair_target
+    _check_mp_configured()
+    mp = MoviePilotClient()
+    try:
+        res = await scrape_repair_target(db, mp, item_id)
+    finally:
+        await mp.close()
+    if not res.get("ok") and res.get("message") == "修复项不存在":
+        raise HTTPException(404, "修复项不存在")
+    return res
+
+
 @router.post("/transfer-repair/items/{item_id}/restore")
 async def restore_transfer_repair_item_endpoint(
     item_id: str,

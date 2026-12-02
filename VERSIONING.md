@@ -1,5 +1,11 @@
 # MediaFlow 版本管理
 
+## v2.6.4（2026-12-02）
+
+- **媒体整理修复自动透传目录级刮削与分类子目录策略**　定位手动整理修复入库剧集未生成 `.nfo` 与缩略图的根因：MoviePilot `v2.15.6` 上游 `ManualTransferItem` 将 `scrape` 默认定义为 `False`（未传时强制跳过刮削，不会继承目录设置中的 `scraping: true`）。现升级 `preview_repair_item`、`execute_repair_plans` 与 `build_mp_manual_transfer_payload`，从 `/api/v1/transfer/manual/target-path` 返回值中同步提取并透传 `scrape`、`library_type_folder`、`library_category_folder`，使修复整理入库的元数据刮削与原生自动整理保持完全一致。
+- **已入库目录免重拷一键补刮削与目录安全边界**　新增 `MoviePilotClient.scrape_media_path`、`scrape_repair_target` 与 `POST /api/moviepilot/transfer-repair/items/{id}/scrape` 接口，并在「已解决」分组头提供「补刮削本组目录」按钮。对季目录（`Season X / Specials`）或含 `[tmdbid=...]` 的作品专属目录按 `dir` 触发 MoviePilot 原生补刮削并经 `storage/list` 实盘清点回执 NFO 与图片数量；对无专属外层的公共平铺分类目录严格退化为 `file` 单文件刮削，防止误扫整库。同时优化 `verify_repair_item` 对 MP 队列中 `failed / cancelled` 任务的即时退回提示。
+- **验收与方案同步**　新增 `tests/test_v264_transfer_repair_scrape.py` 并注册至 `tests/run_all_tests.py`，6 套前后端关联测试套件全量通过；同步升级《MediaFlow媒体整理智能修复需求与交互方案》至 `v2.6.4`。
+
 ## v2.6.3（2026-12-02）
 
 - **媒体整理修复两阶段批量预览与异步入队（规避 MoviePilot 同季作业锁静默丢单）**　复盘实盘《密室大逃脱 第7季》12 集（单集 `5.1 GB`、`copy` 物理复制耗时 ~108s）仅首集落盘、其余 9 集卡在核验态的根因：MoviePilot `v2.15.6` `JobManager._job_view` 按 `(media, season)` 聚合，同季已有任务运行或排队时再调用 `preview=true` 会导致预览文件残留于 `_job_view`，使紧随其后的正式提交被 `put_to_queue` 静默跳过却返回 `{"success": true}`。现重构 `execute_repair_plans` 为严格两阶段执行——**阶段 A** 共享单轮目录与 `target-path` 缓存先完成本批次全部条目的 `preview=true` 校验（若检测到 MP 实时队列中同季已有在途作业则跳过远程预览仅做本地存储与参数核验），**阶段 B** 通过 `POST /api/v1/transfer/manual?background=true` 异步投递至 MP 整理队列，彻底消除大体积复制下的 `60s` HTTP 同步阻塞超时与同季丢单。

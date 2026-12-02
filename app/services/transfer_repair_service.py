@@ -1169,10 +1169,18 @@ async def preview_repair_item(
         item.src_fileitem_json = json.dumps(fresh_fi, ensure_ascii=False)
     item.file_size = int(src_probe["size"] or item.file_size or 0)
 
-    # 调用 MP target-path 匹配推荐目标配置
+    # 调用 MP target-path 匹配推荐目标配置（含目录级 scrape / library_*_folder 策略透传）
+    plan = json.loads(item.plan_json or "{}")
     target_storage = item.target_storage or item.dest_storage or src_storage
     target_dir = ""
     transfer_type = item.mp_mode or None
+    scrape_flag: bool | None = plan.get("scrape") if isinstance(plan.get("scrape"), bool) else None
+    lib_type_folder: bool | None = (
+        plan.get("library_type_folder") if isinstance(plan.get("library_type_folder"), bool) else None
+    )
+    lib_cat_folder: bool | None = (
+        plan.get("library_category_folder") if isinstance(plan.get("library_category_folder"), bool) else None
+    )
     if hasattr(mp_client, "get_manual_target_path"):
         tp_res = await mp_client.get_manual_target_path(fresh_fi or item.source_path, storage=src_storage)
         tp_data = tp_res.get("data") if isinstance(tp_res, dict) else None
@@ -1180,8 +1188,13 @@ async def preview_repair_item(
             target_storage = tp_data.get("target_storage") or target_storage
             target_dir = tp_data.get("target_path") or ""
             transfer_type = tp_data.get("transfer_type") or transfer_type
+            if isinstance(tp_data.get("scrape"), bool):
+                scrape_flag = tp_data["scrape"]
+            if isinstance(tp_data.get("library_type_folder"), bool):
+                lib_type_folder = tp_data["library_type_folder"]
+            if isinstance(tp_data.get("library_category_folder"), bool):
+                lib_cat_folder = tp_data["library_category_folder"]
 
-    plan = json.loads(item.plan_json or "{}")
     episodes = json.loads(item.episode_numbers_json or "[]")
     dest_risk = bool(plan.get("dest_cleanup_risk") or json.loads(item.dest_fileitem_json or "{}"))
 
@@ -1199,6 +1212,9 @@ async def preview_repair_item(
         target_storage=target_storage,
         target_path=target_dir or None,
         transfer_type=transfer_type,
+        scrape=scrape_flag,
+        library_type_folder=lib_type_folder,
+        library_category_folder=lib_cat_folder,
         preview=True,
         allow_logid=not dest_risk,
     )
@@ -1216,6 +1232,9 @@ async def preview_repair_item(
         "target_path": parsed["target_path"] or target_dir,
         "target_storage": target_storage,
         "transfer_type": transfer_type or "",
+        "scrape": scrape_flag,
+        "library_type_folder": lib_type_folder,
+        "library_category_folder": lib_cat_folder,
         "items": parsed["items"][:5],
         "source_size_snapshot": item.file_size,
         "plan_hash": item.plan_hash,
@@ -1227,6 +1246,12 @@ async def preview_repair_item(
         plan["target_path"] = parsed["target_path"]
         plan["target_storage"] = target_storage
         plan["transfer_type"] = transfer_type or ""
+        if scrape_flag is not None:
+            plan["scrape"] = scrape_flag
+        if lib_type_folder is not None:
+            plan["library_type_folder"] = lib_type_folder
+        if lib_cat_folder is not None:
+            plan["library_category_folder"] = lib_cat_folder
         item.plan_json = json.dumps(plan, ensure_ascii=False)
         item.plan_hash = calculate_plan_hash(plan)
     item.updated_at = _utc_now()
@@ -1366,8 +1391,14 @@ async def verify_repair_item(
         (t for t in q_tasks if normalize_file_path(t.get("source_path") or "") == norm_src),
         None,
     )
-    in_mp_queue = bool(matched_q) if q_ok else None
-    mp_task_state = str(matched_q.get("state") or "running") if matched_q else ""
+    in_mp_queue: bool | None = None
+    mp_task_state = ""
+    if q_ok:
+        if matched_q:
+            mp_task_state = str(matched_q.get("state") or "running").lower()
+            in_mp_queue = mp_task_state not in ("failed", "cancelled", "canceled")
+        else:
+            in_mp_queue = False
     ver["mp_queue_checked"] = q_ok
     ver["in_mp_queue"] = in_mp_queue
     if mp_task_state:
@@ -1381,9 +1412,11 @@ async def verify_repair_item(
         submitted = submitted.replace(tzinfo=timezone.utc)
     elapsed = (_utc_now() - submitted).total_seconds() if submitted else 0
     item.status = "verifying"
-    if elapsed > 900 and not matched_q:
+    if elapsed > 900 and not in_mp_queue:
         item.main_block_reason = "已提交超过 15 分钟仍未核实目标落地（结果待确认），队列已空闲，请人工核查、点核验落地或退回待处理，暂不自动重复提交"
-    elif matched_q:
+    elif matched_q and mp_task_state in ("failed", "cancelled", "canceled"):
+        item.main_block_reason = f"MoviePilot 队列标记该文件处理异常 ({mp_task_state}) 且目标未落地，可点「退回待处理」修正后重提"
+    elif in_mp_queue:
         if mp_task_state == "running":
             item.main_block_reason = "MoviePilot 正在拷贝/整理该文件（队列运行中），完成后将自动核验结案"
         else:
@@ -1428,7 +1461,7 @@ async def execute_repair_plans(
 
     results_map: dict[str, dict[str, Any]] = {}
     probe_cache = _StorageProbeCache(mp_client)
-    target_cfg_cache: dict[tuple[str, str], tuple[str, str, str | None]] = {}
+    target_cfg_cache: dict[tuple[str, str], dict[str, Any]] = {}
 
     q_ok, q_tasks = await probe_cache.get_mp_queue_tasks()
     queued_src_paths = {
@@ -1543,19 +1576,50 @@ async def execute_repair_plans(
             target_storage = item.target_storage or item.dest_storage or src_storage
             target_dir = plan.get("target_dir") or ""
             transfer_type = plan.get("transfer_type") or item.mp_mode or None
+            scrape_flag: bool | None = plan.get("scrape") if isinstance(plan.get("scrape"), bool) else None
+            lib_type_folder: bool | None = (
+                plan.get("library_type_folder") if isinstance(plan.get("library_type_folder"), bool) else None
+            )
+            lib_cat_folder: bool | None = (
+                plan.get("library_category_folder") if isinstance(plan.get("library_category_folder"), bool) else None
+            )
             if hasattr(mp_client, "get_manual_target_path"):
                 if cfg_key not in target_cfg_cache:
                     tp_res = await mp_client.get_manual_target_path(fresh_fi or norm_src, storage=src_storage)
                     tp_data = tp_res.get("data") if isinstance(tp_res, dict) else None
                     if isinstance(tp_data, dict):
-                        target_cfg_cache[cfg_key] = (
-                            str(tp_data.get("target_storage") or target_storage),
-                            str(tp_data.get("target_path") or target_dir),
-                            tp_data.get("transfer_type") or transfer_type,
-                        )
+                        target_cfg_cache[cfg_key] = {
+                            "target_storage": str(tp_data.get("target_storage") or target_storage),
+                            "target_path": str(tp_data.get("target_path") or target_dir),
+                            "transfer_type": tp_data.get("transfer_type") or transfer_type,
+                            "scrape": tp_data["scrape"] if isinstance(tp_data.get("scrape"), bool) else scrape_flag,
+                            "library_type_folder": (
+                                tp_data["library_type_folder"]
+                                if isinstance(tp_data.get("library_type_folder"), bool)
+                                else lib_type_folder
+                            ),
+                            "library_category_folder": (
+                                tp_data["library_category_folder"]
+                                if isinstance(tp_data.get("library_category_folder"), bool)
+                                else lib_cat_folder
+                            ),
+                        }
                     else:
-                        target_cfg_cache[cfg_key] = (target_storage, target_dir, transfer_type)
-                target_storage, target_dir, transfer_type = target_cfg_cache[cfg_key]
+                        target_cfg_cache[cfg_key] = {
+                            "target_storage": target_storage,
+                            "target_path": target_dir,
+                            "transfer_type": transfer_type,
+                            "scrape": scrape_flag,
+                            "library_type_folder": lib_type_folder,
+                            "library_category_folder": lib_cat_folder,
+                        }
+                cached_cfg = target_cfg_cache[cfg_key]
+                target_storage = cached_cfg["target_storage"]
+                target_dir = cached_cfg["target_path"]
+                transfer_type = cached_cfg["transfer_type"]
+                scrape_flag = cached_cfg["scrape"]
+                lib_type_folder = cached_cfg["library_type_folder"]
+                lib_cat_folder = cached_cfg["library_category_folder"]
 
             same_season_busy = bool(
                 (item.tmdb_id and (int(item.tmdb_id), item.season_number) in busy_tmdb_seasons)
@@ -1577,6 +1641,9 @@ async def execute_repair_plans(
                     target_storage=target_storage,
                     target_path=target_dir or None,
                     transfer_type=transfer_type,
+                    scrape=scrape_flag,
+                    library_type_folder=lib_type_folder,
+                    library_category_folder=lib_cat_folder,
                     preview=True,
                     background=False,
                     allow_logid=True,
@@ -1633,6 +1700,9 @@ async def execute_repair_plans(
                 "target_storage": target_storage,
                 "target_dir": target_dir,
                 "transfer_type": transfer_type,
+                "scrape": scrape_flag,
+                "library_type_folder": lib_type_folder,
+                "library_category_folder": lib_cat_folder,
             })
 
         await db.commit()
@@ -1664,6 +1734,9 @@ async def execute_repair_plans(
                 target_storage=entry["target_storage"],
                 target_path=target_dir or None,
                 transfer_type=entry["transfer_type"],
+                scrape=entry["scrape"],
+                library_type_folder=entry["library_type_folder"],
+                library_category_folder=entry["library_category_folder"],
                 preview=False,
                 background=True,
                 allow_logid=True,
@@ -2154,6 +2227,83 @@ async def restore_repair_item(
     item.updated_at = _utc_now()
     await db.commit()
     return {"ok": True, "id": item.id, "status": item.status, "message": item.main_block_reason}
+
+
+async def scrape_repair_target(
+    db: AsyncSession,
+    mp_client: MoviePilotClient,
+    item_id: str,
+) -> dict[str, Any]:
+    """对已落地结案条目的所属季目录（或电影专属目录/单文件）调用 MP 原生补刮削并实盘清点 NFO/图片。"""
+    item = await db.get(TransferRepairItem, item_id)
+    if not item:
+        return {"ok": False, "message": "修复项不存在"}
+
+    ver = json.loads(item.verification_json or "{}")
+    preview = json.loads(item.preview_json or "{}")
+    pv_target = ""
+    for pv_it in (preview.get("items") or []):
+        if isinstance(pv_it, dict) and (pv_it.get("target") or pv_it.get("dest")):
+            pv_target = str(pv_it.get("target") or pv_it.get("dest") or "")
+            break
+    dest_file = normalize_file_path(ver.get("dest_path") or item.target_path or pv_target or "")
+    storage = (item.target_storage or item.dest_storage or item.src_storage or "local").strip() or "local"
+
+    if not dest_file or not posixpath.splitext(posixpath.basename(dest_file))[1]:
+        return {"ok": False, "message": "尚未记录有效的落地视频文件路径，请先完成整理落地核验"}
+
+    parent_dir = posixpath.dirname(dest_file) or "/"
+    dir_name = posixpath.basename(parent_dir.rstrip("/"))
+    dir_lower = dir_name.lower()
+    is_dedicated_dir = bool(
+        dir_lower.startswith("season ")
+        or dir_lower in ("specials", "sps")
+        or "[tmdbid=" in parent_dir.lower()
+        or (item.title and item.title.strip() in dir_name)
+    )
+    scrape_path = parent_dir if is_dedicated_dir else dest_file
+    scrape_type = "dir" if is_dedicated_dir else "file"
+
+    if not hasattr(mp_client, "scrape_media_path"):
+        return {"ok": False, "message": "当前客户端不支持远程补刮削接口"}
+
+    try:
+        mp_res = await mp_client.scrape_media_path(scrape_path, storage=storage, item_type=scrape_type)
+    except Exception as exc:
+        return {"ok": False, "message": f"调用 MoviePilot 补刮削异常: {exc}"}
+
+    if not isinstance(mp_res, dict) or mp_res.get("success") is not True:
+        reason = str((mp_res or {}).get("message") or "MoviePilot 返回补刮削失败")
+        return {"ok": False, "message": reason, "scrape_path": scrape_path}
+
+    probe_cache = _StorageProbeCache(mp_client)
+    ok_list, entries, _ = await probe_cache.list_dir(storage, parent_dir)
+    nfo_cnt = 0
+    img_cnt = 0
+    if ok_list:
+        for e in entries:
+            ext = posixpath.splitext(str(e.get("name") or ""))[1].lower()
+            if ext == ".nfo":
+                nfo_cnt += 1
+            elif ext in (".jpg", ".jpeg", ".png", ".webp"):
+                img_cnt += 1
+
+    ver["scraped_at"] = _utc_now().isoformat()
+    ver["scrape_path"] = scrape_path
+    ver["nfo_count"] = nfo_cnt
+    ver["image_count"] = img_cnt
+    item.verification_json = json.dumps(ver, ensure_ascii=False)
+    item.updated_at = _utc_now()
+    await db.commit()
+
+    return {
+        "ok": True,
+        "scrape_path": scrape_path,
+        "scrape_type": scrape_type,
+        "nfo_count": nfo_cnt,
+        "image_count": img_cnt,
+        "message": f"已完成补刮削：{scrape_path}（实盘核实 NFO {nfo_cnt} 个、图片 {img_cnt} 张）",
+    }
 
 
 async def verify_inflight_items(

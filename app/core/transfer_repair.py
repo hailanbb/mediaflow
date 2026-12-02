@@ -1,6 +1,6 @@
 """媒体整理智能修复核心引擎 — 真实证据诊断、参数推导、破坏性副作用拦截、契约构造与预览核验。
 
-严格遵循《MediaFlow媒体整理智能修复需求与交互方案-v2.6.3.md》：
+严格遵循《MediaFlow媒体整理智能修复需求与交互方案-v2.6.4.md》：
 - R01/R29/R30/R32: 接管基线隔离，仅接管启用后新失败，旧历史不导入、不自动重试；
 - R03: 标准 S02E03 且身份明确时自动预览并准备整理；
 - R04: 仅含 E03 且季号无法确定时，绝不盲目套 S01，提示补充一次季选择；
@@ -356,6 +356,9 @@ def build_mp_manual_transfer_payload(
     target_storage: str | None = None,
     target_path: str | None = None,
     transfer_type: str | None = None,
+    scrape: bool | None = None,
+    library_type_folder: bool | None = None,
+    library_category_folder: bool | None = None,
     preview: bool = False,
     background: bool | None = None,
     allow_logid: bool = True,
@@ -399,6 +402,12 @@ def build_mp_manual_transfer_payload(
         payload["target_path"] = target_path
     if transfer_type:
         payload["transfer_type"] = transfer_type
+    if scrape is not None:
+        payload["scrape"] = bool(scrape)
+    if library_type_folder is not None:
+        payload["library_type_folder"] = bool(library_type_folder)
+    if library_category_folder is not None:
+        payload["library_category_folder"] = bool(library_category_folder)
 
     if not is_movie:
         if season_number is not None:

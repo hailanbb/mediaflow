@@ -510,6 +510,46 @@ class MoviePilotClient:
             params={"background": "true"} if bg else None,
         )
 
+    async def scrape_media_path(
+        self,
+        path: str,
+        *,
+        storage: str = "local",
+        item_type: str = "dir",
+    ) -> dict[str, Any]:
+        """调用 MoviePilot v2.15.6 POST /api/v1/media/scrape/{storage} 对已入库季目录或单文件执行补刮削。"""
+        import posixpath
+
+        st_name = (storage or "local").strip() or "local"
+        norm = str(path or "").replace("\\", "/").strip()
+        if not norm:
+            return {"success": False, "message": "刮削路径为空"}
+        is_dir = (item_type == "dir")
+        if is_dir and not norm.endswith("/"):
+            norm += "/"
+        elif not is_dir:
+            norm = norm.rstrip("/")
+        name = posixpath.basename(norm.rstrip("/")) or "/"
+        fi_obj: dict[str, Any] = {
+            "storage": st_name,
+            "type": "dir" if is_dir else "file",
+            "path": norm,
+            "name": name,
+        }
+        if not is_dir:
+            stem, ext = posixpath.splitext(name)
+            fi_obj["basename"] = stem
+            fi_obj["extension"] = ext.lstrip(".")
+        resp = await self._client.post(
+            f"{self.origin}/api/v1/media/scrape/{st_name}",
+            json=fi_obj,
+            headers=self._headers(),
+            timeout=180.0,
+        )
+        self._raise_for_status_with_detail(resp)
+        data = resp.json()
+        return data if isinstance(data, dict) else {"success": False, "message": f"未知返回结构: {type(data).__name__}"}
+
     async def get_all_transfer_history_for_title(self, title: str) -> list[dict]:
         """获取指定剧集标题的全部转移历史（自动处理分页）。"""
         all_records: list[dict] = []
