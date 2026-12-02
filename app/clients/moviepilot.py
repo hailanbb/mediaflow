@@ -129,9 +129,13 @@ class MoviePilotClient:
         self._raise_for_status_with_detail(resp)
         return resp.json()
 
-    async def _post(self, path: str, json: dict | None = None) -> Any:
+    async def _post(self, path: str, json: dict | None = None, params: dict[str, Any] | None = None) -> Any:
+        clean_params = {k: v for k, v in (params or {}).items() if v is not None}
         resp = await self._client.post(
-            f"{self.origin}{path}", json=json, headers=self._headers()
+            f"{self.origin}{path}",
+            params=clean_params or None,
+            json=json,
+            headers=self._headers(),
         )
         self._raise_for_status_with_detail(resp)
         return resp.json()
@@ -305,6 +309,7 @@ class MoviePilotClient:
                     fi = t.get("fileitem") or {}
                     flat.append({
                         "title": media.get("title") or t.get("title") or fi.get("name") or "",
+                        "tmdb_id": media.get("tmdb_id") or media.get("tmdbid") or t.get("tmdb_id") or t.get("tmdbid"),
                         "season": season,
                         "state": t.get("state") or group.get("state") or "running",
                         "source_path": fi.get("path") or t.get("source_path") or t.get("src") or "",
@@ -492,8 +497,18 @@ class MoviePilotClient:
             return {"success": False, "message": str(e)}
 
     async def manual_transfer_v2(self, payload: dict[str, Any]) -> dict[str, Any]:
-        """按照 MoviePilot v2.15.6 ManualTransferItem 契约执行手动整理或预览。"""
-        return await self._post("/api/v1/transfer/manual", json=payload)
+        """按照 MoviePilot v2.15.6 ManualTransferItem 契约执行手动整理或预览。
+
+        非预览请求通过 URL Query 携带 `background=true` 投递至 MP 整理队列异步执行，
+        避免大体积视频物理复制触发 60s HTTP 同步超时。
+        """
+        is_preview = bool(payload.get("preview"))
+        bg = False if is_preview else bool(payload.get("background", True))
+        return await self._post(
+            "/api/v1/transfer/manual",
+            json=payload,
+            params={"background": "true"} if bg else None,
+        )
 
     async def get_all_transfer_history_for_title(self, title: str) -> list[dict]:
         """获取指定剧集标题的全部转移历史（自动处理分页）。"""

@@ -1,5 +1,12 @@
 # MediaFlow 版本管理
 
+## v2.6.3（2026-12-02）
+
+- **媒体整理修复两阶段批量预览与异步入队（规避 MoviePilot 同季作业锁静默丢单）**　复盘实盘《密室大逃脱 第7季》12 集（单集 `5.1 GB`、`copy` 物理复制耗时 ~108s）仅首集落盘、其余 9 集卡在核验态的根因：MoviePilot `v2.15.6` `JobManager._job_view` 按 `(media, season)` 聚合，同季已有任务运行或排队时再调用 `preview=true` 会导致预览文件残留于 `_job_view`，使紧随其后的正式提交被 `put_to_queue` 静默跳过却返回 `{"success": true}`。现重构 `execute_repair_plans` 为严格两阶段执行——**阶段 A** 共享单轮目录与 `target-path` 缓存先完成本批次全部条目的 `preview=true` 校验（若检测到 MP 实时队列中同季已有在途作业则跳过远程预览仅做本地存储与参数核验），**阶段 B** 通过 `POST /api/v1/transfer/manual?background=true` 异步投递至 MP 整理队列，彻底消除大体积复制下的 `60s` HTTP 同步阻塞超时与同季丢单。
+- **预览 `target` 真实文件路径提取、队列实时对账与自动轮询**　`parse_mp_preview_response` 优先读取 MP `v2.15.6` 预览项 `target` 文件路径，并在 `verify_repair_item` 中兼容从 `preview.items[].target` 自愈旧版误存的裸目录路径。未落地在途项实时联动核对 MP 整理队列，明确区分「MP 拷贝整理中 (`running`)」「MP 队列排队中 (`waiting`)」与「队列已空 · 待复查 (`in_mp_queue=false`)」；新增 `POST /api/moviepilot/transfer-repair/verify-inflight` 接口，前端存在在途任务时每 `6 秒` 静默推进核验并无闪烁刷新进度，后台调度心跳在有在途任务时自适应缩短至 `15 秒`。
+- **精简行尾易误触「保护此项」入口与补齐「恢复待处理」闭环**　移除修复列表每行末尾无差别展示的盾牌图标，避免误触将待处理或在途条目锁入搁置态；同步修复 `update_item_plan_choice` 修改集号时未刷新 `plan_json.episode_detail` 的问题。将记录区更新为「跳过与搁置记录」，新增 `POST /api/moviepilot/transfer-repair/items/{id}/restore` 与页面「恢复待处理 / 退回待处理」按钮，支持对搁置保护项、源缺失跳过项及脱离 MP 队列的卡滞核验项一键无损恢复至 `ready`（保留用户已确认的季号与集号）。
+- **验收与实盘恢复**　新增 `tests/test_v263_transfer_repair_execution_and_ux.py` 并入 `tests/run_all_tests.py`，连同 `test_transfer_repair.py`、`test_v262_batch2`、`test_v261_moviepilot_ui.js`、`test_frontend_logic.js` 全量通过；在线备份本地运行库并无损恢复全部 11 条《密室大逃脱 第7季》（`S07E01`、`S07E03–E12`）至待处理就绪态；同步升级《MediaFlow媒体整理智能修复需求与交互方案》至 `v2.6.3`。
+
 ## v2.6.2（2026-12-02）
 
 - **初检范围保护与单目录重试**　CD2 目录发现与季扫描逐路径区分「成功且为空」「读取失败」和「尚未扫描」。根目录超时保留整轮旧季记录与上次核实时间，不覆盖为 0 季；子目录局部超时只更新已核实范围，顶栏提示未完成原因、列出沿用上次结果的模块季数并提供「重试此目录」（`POST /api/tasks/{task_id}/retry-directory`），重试仅刷新此前失败范围；真实返回空列表正常反映空目录。

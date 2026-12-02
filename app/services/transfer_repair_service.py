@@ -22,8 +22,10 @@ from app.core.transfer_repair import (
     diagnose_failure_record,
     extract_raw_error,
     find_companion_subtitles,
+    format_episode_detail,
     normalize_file_path,
     parse_mp_preview_response,
+    parse_mp_season_number,
     sanitize_fileitem,
 )
 from app.models.transfer_repair import (
@@ -76,6 +78,23 @@ class _StorageProbeCache:
         self.mp = mp_client
         self._dir_cache: dict[tuple[str, str], tuple[bool, list[dict[str, Any]], str]] = {}
         self._success_history_cache: dict[str, list[dict[str, Any]]] = {}
+        self._queue_cache: tuple[bool, list[dict[str, Any]]] | None = None
+
+    async def get_mp_queue_tasks(self) -> tuple[bool, list[dict[str, Any]]]:
+        """单轮共享读取 MoviePilot 实时整理队列，避免逐条目重复请求。"""
+        if self._queue_cache is not None:
+            return self._queue_cache
+        if not self.mp or not hasattr(self.mp, "get_transfer_queue"):
+            self._queue_cache = (False, [])
+            return self._queue_cache
+        try:
+            raw_q = await self.mp.get_transfer_queue()
+            tasks = MoviePilotClient.flatten_transfer_queue(raw_q)
+            self._queue_cache = (True, tasks)
+        except Exception as exc:
+            log.debug("读取 MoviePilot 整理队列异常: %s", exc)
+            self._queue_cache = (False, [])
+        return self._queue_cache
 
     async def list_dir(self, storage: str, dir_path: str) -> tuple[bool, list[dict[str, Any]], str]:
         norm_dir = normalize_file_path(dir_path)
@@ -1254,9 +1273,23 @@ async def verify_repair_item(
         "checked_at": _utc_now().isoformat(),
     }
 
-    # 1. 优先查询 MP 后续成功历史定位真实落地目标路径
-    dest_path = normalize_file_path(item.target_path or preview.get("target_path") or "")
+    # 1. 优先查询 MP 后续成功历史定位真实落地目标路径（兼容从 preview.items[].target 提取真实文件路径）
+    preview_item_target = ""
+    for pv_it in (preview.get("items") or []):
+        if isinstance(pv_it, dict) and (pv_it.get("target") or pv_it.get("dest")):
+            preview_item_target = str(pv_it.get("target") or pv_it.get("dest") or "")
+            break
+    raw_dest = item.target_path or preview_item_target or preview.get("target_path") or ""
+    if preview_item_target and raw_dest and not posixpath.splitext(posixpath.basename(raw_dest))[1]:
+        raw_dest = preview_item_target
+    dest_path = normalize_file_path(raw_dest)
     dest_storage = item.target_storage or item.dest_storage or item.src_storage or "local"
+    episodes_list = json.loads(item.episode_numbers_json or "[]")
+    ep_detail_str = (
+        format_episode_detail(episodes_list)
+        if item.media_type != "movie" and episodes_list
+        else str(plan.get("episode_detail") or "")
+    )
 
     sub_ok = await probe_cache.find_subsequent_success(
         title=item.title or item.mp_title,
@@ -1264,7 +1297,7 @@ async def verify_repair_item(
         min_history_id=max(0, int(item.latest_history_id or 0)),
         tmdb_id=item.tmdb_id,
         seasons=f"S{item.season_number:02d}" if item.season_number is not None else "",
-        episodes=plan.get("episode_detail") or "",
+        episodes=ep_detail_str,
     )
     if sub_ok.get("verified"):
         stages["mp_history_matched"] = True
@@ -1273,8 +1306,8 @@ async def verify_repair_item(
         dest_storage = sub_ok["dest_storage"]
         ver["landed_size"] = sub_ok["dest_size"]
         ver["matched_history_id"] = sub_ok["history_id"]
-    elif dest_path:
-        # 2. 直接通过 MP storage/list 核验预期目标文件是否已真实落地
+    elif dest_path and posixpath.splitext(posixpath.basename(dest_path))[1]:
+        # 2. 直接通过 MP storage/list 核验预期目标视频文件（排除目录路径）是否已真实落地
         dest_probe = await probe_cache.probe_file(dest_storage, dest_path)
         if not dest_probe["healthy"]:
             ver["stages"] = stages
@@ -1284,7 +1317,8 @@ async def verify_repair_item(
             item.updated_at = _utc_now()
             await db.commit()
             return {"ok": False, "status": "verifying", "message": ver["note"]}
-        if dest_probe["exists"] and dest_probe["size"] > MIN_QUALIFIED_VIDEO_BYTES:
+        entry_type = str((dest_probe.get("entry") or {}).get("type") or "file").lower()
+        if dest_probe["exists"] and entry_type != "dir" and dest_probe["size"] > MIN_QUALIFIED_VIDEO_BYTES:
             stages["target_landed"] = True
             ver["landed_size"] = dest_probe["size"]
 
@@ -1309,6 +1343,9 @@ async def verify_repair_item(
     item.verification_json = json.dumps(ver, ensure_ascii=False)
 
     if stages["target_landed"]:
+        ver["in_mp_queue"] = False
+        ver.pop("mp_task_state", None)
+        item.verification_json = json.dumps(ver, ensure_ascii=False)
         item.target_path = dest_path or item.target_path
         item.target_storage = dest_storage
         item.status = "resolved"
@@ -1322,19 +1359,50 @@ async def verify_repair_item(
         await db.commit()
         return {"ok": True, "status": "resolved", "message": item.main_block_reason, "verification": ver}
 
-    # 目标尚未核实落地 -> 留在 verifying，超过 15 分钟标注“结果待确认”防止盲目重提（R19, R21）
+    # 目标尚未核实落地 -> 对照 MP 实时整理队列判断是在拷贝排队还是已脱离队列（防假死盲等）
+    q_ok, q_tasks = await probe_cache.get_mp_queue_tasks()
+    norm_src = normalize_file_path(item.source_path)
+    matched_q = next(
+        (t for t in q_tasks if normalize_file_path(t.get("source_path") or "") == norm_src),
+        None,
+    )
+    in_mp_queue = bool(matched_q) if q_ok else None
+    mp_task_state = str(matched_q.get("state") or "running") if matched_q else ""
+    ver["mp_queue_checked"] = q_ok
+    ver["in_mp_queue"] = in_mp_queue
+    if mp_task_state:
+        ver["mp_task_state"] = mp_task_state
+    else:
+        ver.pop("mp_task_state", None)
+    item.verification_json = json.dumps(ver, ensure_ascii=False)
+
     submitted = item.submitted_at
     if submitted and submitted.tzinfo is None:
         submitted = submitted.replace(tzinfo=timezone.utc)
     elapsed = (_utc_now() - submitted).total_seconds() if submitted else 0
     item.status = "verifying"
-    if elapsed > 900:
-        item.main_block_reason = "已提交超过 15 分钟仍未核实目标落地（结果待确认），请人工核查或点立即核验，暂不重复提交"
+    if elapsed > 900 and not matched_q:
+        item.main_block_reason = "已提交超过 15 分钟仍未核实目标落地（结果待确认），队列已空闲，请人工核查、点核验落地或退回待处理，暂不自动重复提交"
+    elif matched_q:
+        if mp_task_state == "running":
+            item.main_block_reason = "MoviePilot 正在拷贝/整理该文件（队列运行中），完成后将自动核验结案"
+        else:
+            item.main_block_reason = "已在 MoviePilot 整理队列排队等待处理，完成后将自动核验结案"
+    elif q_ok and elapsed >= 20:
+        item.main_block_reason = "MoviePilot 整理队列已无此任务但目标尚未落地，可点「核验落地」复查或「退回待处理」重新整理"
     else:
-        item.main_block_reason = "请求已提交 MoviePilot，正在等待处理并核验目标文件真实落地"
+        item.main_block_reason = "请求已提交 MoviePilot 整理队列，正在等待处理并核验目标文件真实落地"
     item.updated_at = _utc_now()
     await db.commit()
     return {"ok": False, "status": "verifying", "message": item.main_block_reason, "verification": ver}
+
+
+def _parse_queue_season_num(raw_season: Any) -> int | None:
+    if raw_season is None:
+        return None
+    if isinstance(raw_season, int):
+        return raw_season
+    return parse_mp_season_number(str(raw_season))
 
 
 async def execute_repair_plans(
@@ -1345,40 +1413,85 @@ async def execute_repair_plans(
     *,
     automatic: bool = False,
 ) -> dict[str, Any]:
-    """批量或单项执行已就绪的整理计划：加锁 → 防漂移 → 预览核对 → 落盘幂等键 → 提交 → 核验（第 7 节）。"""
+    """两阶段执行整理计划：阶段 A 统一预检与全量预览 → 阶段 B 异步入队（background=true）与落地初检。
+
+    关键防坑（MoviePilot v2.15.6 JobManager 机制）：
+    当同作品同季已有任务在 MP 整理队列运行或排队时，若对同季另一集调用 `preview=true`，
+    MP 会将该文件写入 `_job_view` 且因同季作业未空而无法在预览结束时移除，导致紧随其后的正式整理被静默丢弃。
+    因此：1) 同一批次必须先完成全部条目的 `preview=true` 再统一投递异步整理；
+    2) 若 MP 实时队列中同季已有在途作业，跳过会污染 `_job_view` 的远程预览，仅执行本地存储与参数核验后直接入队。
+    """
     baseline = await get_or_create_baseline(db, mp_client)
     res = await db.execute(select(TransferRepairItem).where(TransferRepairItem.id.in_(item_ids)))
-    items = res.scalars().all()
+    fetched_map = {it.id: it for it in res.scalars().all()}
+    items = [fetched_map[iid] for iid in item_ids if iid in fetched_map]
 
-    results: list[dict[str, Any]] = []
+    results_map: dict[str, dict[str, Any]] = {}
+    probe_cache = _StorageProbeCache(mp_client)
+    target_cfg_cache: dict[tuple[str, str], tuple[str, str, str | None]] = {}
 
-    for item in items:
-        if item.is_protected:
-            results.append({"id": item.id, "ok": False, "reason": "条目已被保护，跳过执行"})
-            continue
+    q_ok, q_tasks = await probe_cache.get_mp_queue_tasks()
+    queued_src_paths = {
+        normalize_file_path(t.get("source_path") or "")
+        for t in q_tasks
+        if t.get("source_path")
+    }
+    busy_tmdb_seasons: set[tuple[int, int | None]] = set()
+    busy_title_seasons: set[tuple[str, int | None]] = set()
+    for qt in q_tasks:
+        q_snum = _parse_queue_season_num(qt.get("season"))
+        q_tid = qt.get("tmdb_id")
+        if q_tid and str(q_tid).isdigit() and int(q_tid) > 0:
+            busy_tmdb_seasons.add((int(q_tid), q_snum))
+        q_title = str(qt.get("title") or "").strip()
+        if q_title:
+            busy_title_seasons.add((q_title, q_snum))
 
-        if item.status != "ready" and (automatic or item.status != "needs_confirmation"):
-            results.append({"id": item.id, "ok": False, "reason": f"当前状态 [{item.status}] 不支持直接执行"})
-            continue
+    staged: list[dict[str, Any]] = []
+    locked_paths: list[str] = []
 
-        plan = json.loads(item.plan_json or "{}")
-        if plan.get("dest_cleanup_risk") or json.loads(item.dest_fileitem_json or "{}"):
-            item.status = "conflict"
-            item.main_block_reason = "检测到旧目标引用 (dest_fileitem)，阻断自动执行以防隐式删除旧目标"
-            results.append({"id": item.id, "ok": False, "reason": item.main_block_reason})
-            continue
+    try:
+        # ── 阶段 A：前置门禁、目录探测与全量预览（此时尚未向 MP 投递任何本批次运行任务） ──
+        for item in items:
+            if item.is_protected:
+                results_map[item.id] = {"id": item.id, "ok": False, "reason": "条目已被搁置保护，请先恢复待处理"}
+                continue
 
-        norm_src = normalize_file_path(item.source_path)
-        if norm_src in _ACTIVE_REPAIR_PATHS:
-            results.append({"id": item.id, "ok": False, "reason": "同一源文件正在被其他任务操作（并发互斥保护）"})
-            continue
+            if item.status != "ready" and (automatic or item.status != "needs_confirmation"):
+                results_map[item.id] = {"id": item.id, "ok": False, "reason": f"当前状态 [{item.status}] 不支持直接执行"}
+                continue
 
-        _ACTIVE_REPAIR_PATHS.add(norm_src)
-        probe_cache = _StorageProbeCache(mp_client)
-        try:
+            plan = json.loads(item.plan_json or "{}")
+            if plan.get("dest_cleanup_risk") or json.loads(item.dest_fileitem_json or "{}"):
+                item.status = "conflict"
+                item.main_block_reason = "检测到旧目标引用 (dest_fileitem)，阻断自动执行以防隐式删除旧目标"
+                item.updated_at = _utc_now()
+                results_map[item.id] = {"id": item.id, "ok": False, "reason": item.main_block_reason}
+                continue
+
+            norm_src = normalize_file_path(item.source_path)
+            if norm_src in _ACTIVE_REPAIR_PATHS:
+                results_map[item.id] = {"id": item.id, "ok": False, "reason": "同一源文件正在被其他任务操作（并发互斥保护）"}
+                continue
+
+            if q_ok and norm_src in queued_src_paths:
+                item.status = "verifying"
+                item.submitted_at = item.submitted_at or _utc_now()
+                item.main_block_reason = "该文件已在 MoviePilot 整理队列中排队或处理，等待核验落地"
+                item.updated_at = _utc_now()
+                results_map[item.id] = {
+                    "id": item.id,
+                    "ok": True,
+                    "status": "verifying",
+                    "verified": False,
+                    "message": item.main_block_reason,
+                }
+                continue
+
+            _ACTIVE_REPAIR_PATHS.add(norm_src)
+            locked_paths.append(norm_src)
+
             src_storage = item.src_storage or item.storage or "local"
-
-            # 1. 提交前重查源文件防漂移（R18）
             src_probe = await probe_cache.probe_file(src_storage, norm_src)
             if not src_probe["healthy"]:
                 checked_dir = src_probe.get("checked_dir") or posixpath.dirname(norm_src) or "/"
@@ -1396,39 +1509,60 @@ async def execute_repair_plans(
                     f"待核实：提交前存储 [{src_storage}] 目录 [{checked_dir}] 读取异常 ({src_probe['error']})，"
                     "保留修复项待恢复后重查"
                 )
-                results.append({"id": item.id, "ok": False, "reason": item.main_block_reason})
+                item.updated_at = _utc_now()
+                results_map[item.id] = {"id": item.id, "ok": False, "reason": item.main_block_reason}
                 continue
+
             if not src_probe["exists"]:
                 item.status = "skipped"
                 item.skip_reason = "source_missing"
                 item.main_block_reason = "提交前复核发现源文件已不存在，计划失效并跳过"
-                results.append({"id": item.id, "ok": False, "reason": item.main_block_reason})
+                item.updated_at = _utc_now()
+                results_map[item.id] = {"id": item.id, "ok": False, "reason": item.main_block_reason}
                 continue
 
             if item.file_size > 0 and src_probe["size"] > 0 and src_probe["size"] != item.file_size:
                 item.file_size = src_probe["size"]
                 item.status = "diagnosing"
                 item.main_block_reason = "提交前检测到源文件体积变化（仍在写入或被替换），旧计划已失效，请重新诊断"
-                results.append({"id": item.id, "ok": False, "reason": item.main_block_reason})
+                item.updated_at = _utc_now()
+                results_map[item.id] = {"id": item.id, "ok": False, "reason": item.main_block_reason}
                 continue
 
             fresh_fi = src_probe["entry"] or json.loads(item.src_fileitem_json or "{}")
             episodes = json.loads(item.episode_numbers_json or "[]")
+            if item.media_type != "movie" and (item.season_number is None or (not episodes and not item.is_special)):
+                item.status = "needs_confirmation"
+                item.main_block_reason = "缺少明确的季号或集号参数，请先补充选择后再执行整理"
+                item.updated_at = _utc_now()
+                results_map[item.id] = {"id": item.id, "ok": False, "reason": item.main_block_reason}
+                continue
 
-            # 2. 获取目标目录配置
+            parent_dir = posixpath.dirname(norm_src) or "/"
+            cfg_key = (src_storage, parent_dir)
             target_storage = item.target_storage or item.dest_storage or src_storage
             target_dir = plan.get("target_dir") or ""
             transfer_type = plan.get("transfer_type") or item.mp_mode or None
             if hasattr(mp_client, "get_manual_target_path"):
-                tp_res = await mp_client.get_manual_target_path(fresh_fi or norm_src, storage=src_storage)
-                tp_data = tp_res.get("data") if isinstance(tp_res, dict) else None
-                if isinstance(tp_data, dict):
-                    target_storage = tp_data.get("target_storage") or target_storage
-                    target_dir = tp_data.get("target_path") or target_dir
-                    transfer_type = tp_data.get("transfer_type") or transfer_type
+                if cfg_key not in target_cfg_cache:
+                    tp_res = await mp_client.get_manual_target_path(fresh_fi or norm_src, storage=src_storage)
+                    tp_data = tp_res.get("data") if isinstance(tp_res, dict) else None
+                    if isinstance(tp_data, dict):
+                        target_cfg_cache[cfg_key] = (
+                            str(tp_data.get("target_storage") or target_storage),
+                            str(tp_data.get("target_path") or target_dir),
+                            tp_data.get("transfer_type") or transfer_type,
+                        )
+                    else:
+                        target_cfg_cache[cfg_key] = (target_storage, target_dir, transfer_type)
+                target_storage, target_dir, transfer_type = target_cfg_cache[cfg_key]
 
-            # 3. 强制预览一致性校验（R17）
-            if not skip_preview:
+            same_season_busy = bool(
+                (item.tmdb_id and (int(item.tmdb_id), item.season_number) in busy_tmdb_seasons)
+                or ((item.title or "").strip() and ((item.title or "").strip(), item.season_number) in busy_title_seasons)
+            )
+
+            if not skip_preview and not same_season_busy:
                 preview_payload = build_mp_manual_transfer_payload(
                     logid=item.latest_history_id,
                     fileitem=fresh_fi,
@@ -1444,9 +1578,17 @@ async def execute_repair_plans(
                     target_path=target_dir or None,
                     transfer_type=transfer_type,
                     preview=True,
+                    background=False,
                     allow_logid=True,
                 )
-                pv_raw = await mp_client.manual_transfer_v2(preview_payload)
+                try:
+                    pv_raw = await mp_client.manual_transfer_v2(preview_payload)
+                except Exception as exc:
+                    item.retry_count += 1
+                    item.updated_at = _utc_now()
+                    results_map[item.id] = {"id": item.id, "ok": False, "reason": f"预览请求异常: {exc}"}
+                    continue
+
                 pv_parsed = parse_mp_preview_response(pv_raw, expected_source_path=norm_src)
                 item.preview_json = json.dumps(
                     {
@@ -1460,39 +1602,76 @@ async def execute_repair_plans(
                 )
                 if not pv_parsed["ok"]:
                     item.main_block_reason = f"执行前预览未通过: {pv_parsed['reason']}"
-                    results.append({"id": item.id, "ok": False, "reason": item.main_block_reason})
+                    item.updated_at = _utc_now()
+                    results_map[item.id] = {"id": item.id, "ok": False, "reason": item.main_block_reason}
                     continue
                 if pv_parsed["target_path"]:
                     item.target_path = pv_parsed["target_path"]
+                    item.target_storage = target_storage
+            elif not skip_preview and same_season_busy:
+                existing_pv = json.loads(item.preview_json or "{}")
+                if not existing_pv.get("checked_at"):
+                    item.preview_json = json.dumps(
+                        {
+                            "checked_at": _utc_now().isoformat(),
+                            "ok": True,
+                            "reason": "同季整理任务正在 MP 队列运行，跳过远程预览以防 JobManager 锁冲突，已通过本地存储与参数核验",
+                            "target_path": item.target_path or target_dir,
+                            "items": existing_pv.get("items") or [],
+                        },
+                        ensure_ascii=False,
+                    )
 
-            # 4. 落盘幂等键后再发出写请求（第 10.2 节）
+            staged.append({
+                "item": item,
+                "norm_src": norm_src,
+                "src_storage": src_storage,
+                "src_size": int(src_probe["size"] or item.file_size or 0),
+                "fresh_fi": fresh_fi,
+                "episodes": episodes,
+                "plan": plan,
+                "target_storage": target_storage,
+                "target_dir": target_dir,
+                "transfer_type": transfer_type,
+            })
+
+        await db.commit()
+
+        # ── 阶段 B：全部预览通过后，逐项异步投递至 MoviePilot 整理队列（background=true） ──
+        submitted_items: list[TransferRepairItem] = []
+        for entry in staged:
+            item = entry["item"]
+            norm_src = entry["norm_src"]
+            plan = entry["plan"]
+            target_dir = entry["target_dir"]
             idem_key = build_idempotency_key(
                 source_path=norm_src,
-                file_size=int(src_probe["size"] or item.file_size or 0),
+                file_size=entry["src_size"],
                 plan_hash=item.plan_hash or calculate_plan_hash(plan),
                 target_path=item.target_path or target_dir,
             )
             exec_payload = build_mp_manual_transfer_payload(
                 logid=item.latest_history_id,
-                fileitem=fresh_fi,
+                fileitem=entry["fresh_fi"],
                 source_path=norm_src,
-                src_storage=src_storage,
+                src_storage=entry["src_storage"],
                 media_type=item.media_type,
                 tmdb_id=item.tmdb_id,
                 season_number=item.season_number,
-                episode_numbers=episodes,
+                episode_numbers=entry["episodes"],
                 part=item.part,
                 episode_offset=int(plan.get("episode_offset") or 0),
-                target_storage=target_storage,
+                target_storage=entry["target_storage"],
                 target_path=target_dir or None,
-                transfer_type=transfer_type,
+                transfer_type=entry["transfer_type"],
                 preview=False,
+                background=True,
                 allow_logid=True,
             )
             item.idempotency_key = idem_key
             item.status = "submitted"
             item.submitted_at = _utc_now()
-            item.main_block_reason = "正在向 MoviePilot 提交手动整理请求..."
+            item.main_block_reason = "正在向 MoviePilot 整理队列提交任务..."
             item.last_execution_json = json.dumps(
                 {
                     "idempotency_key": idem_key,
@@ -1503,71 +1682,79 @@ async def execute_repair_plans(
             )
             await db.commit()
 
-            # 5. 正式调用 MoviePilot 执行整理
-            mp_res = await mp_client.manual_transfer_v2(exec_payload)
-            if not isinstance(mp_res, dict) or not isinstance(mp_res.get("success"), bool):
-                item.status = "verifying"
-                item.main_block_reason = "MoviePilot 未返回明确的提交回执，等待核验目标文件"
-                results.append({"id": item.id, "ok": False, "status": "verifying", "reason": item.main_block_reason})
-                continue
-            if mp_res["success"] is False:
-                msg = str(mp_res.get("message") or "MoviePilot 拒绝了整理请求")
-                item.retry_count += 1
-                if item.retry_count >= baseline.retry_budget:
-                    item.status = "exhausted"
-                    item.main_block_reason = f"重试已达上限 ({baseline.retry_budget} 次): {msg}"
-                else:
-                    delay_min = _RETRY_BACKOFF_MINUTES[min(item.retry_count - 1, len(_RETRY_BACKOFF_MINUTES) - 1)]
-                    item.status = "waiting_environment"
-                    item.next_retry_at = _utc_now() + timedelta(minutes=delay_min)
-                    item.main_block_reason = f"提交失败（第 {item.retry_count}/{baseline.retry_budget} 次，{delay_min} 分钟后退避重试）: {msg}"
+            try:
+                mp_res = await mp_client.manual_transfer_v2(exec_payload)
+                if not isinstance(mp_res, dict) or not isinstance(mp_res.get("success"), bool):
+                    item.status = "verifying"
+                    item.main_block_reason = "MoviePilot 未返回明确的提交回执，等待核验目标文件"
+                    item.updated_at = _utc_now()
+                    results_map[item.id] = {"id": item.id, "ok": False, "status": "verifying", "reason": item.main_block_reason}
+                    continue
+                if mp_res["success"] is False:
+                    msg = str(mp_res.get("message") or "MoviePilot 拒绝了整理请求")
+                    item.retry_count += 1
+                    if item.retry_count >= baseline.retry_budget:
+                        item.status = "exhausted"
+                        item.main_block_reason = f"重试已达上限 ({baseline.retry_budget} 次): {msg}"
+                    else:
+                        delay_min = _RETRY_BACKOFF_MINUTES[min(item.retry_count - 1, len(_RETRY_BACKOFF_MINUTES) - 1)]
+                        item.status = "waiting_environment"
+                        item.next_retry_at = _utc_now() + timedelta(minutes=delay_min)
+                        item.main_block_reason = f"提交失败（第 {item.retry_count}/{baseline.retry_budget} 次，{delay_min} 分钟后退避重试）: {msg}"
+                    item.last_execution_json = json.dumps(
+                        {
+                            "idempotency_key": idem_key,
+                            "submitted_at": item.submitted_at.isoformat() if item.submitted_at else None,
+                            "response": mp_res if isinstance(mp_res, dict) else str(mp_res),
+                        },
+                        ensure_ascii=False,
+                    )
+                    item.updated_at = _utc_now()
+                    results_map[item.id] = {"id": item.id, "ok": False, "reason": msg}
+                    continue
+
                 item.last_execution_json = json.dumps(
                     {
                         "idempotency_key": idem_key,
                         "submitted_at": item.submitted_at.isoformat() if item.submitted_at else None,
-                        "response": mp_res if isinstance(mp_res, dict) else str(mp_res),
+                        "response": mp_res,
                     },
                     ensure_ascii=False,
                 )
-                results.append({"id": item.id, "ok": False, "reason": msg})
-                continue
-
-            # 6. 接口接受后进入核验阶段（绝不直接伪造成功！）
-            item.last_execution_json = json.dumps(
-                {
-                    "idempotency_key": idem_key,
-                    "submitted_at": item.submitted_at.isoformat() if item.submitted_at else None,
-                    "response": mp_res,
-                },
-                ensure_ascii=False,
-            )
-            item.status = "verifying"
-            await db.commit()
-
-            verify_res = await verify_repair_item(db, mp_client, item.id)
-            results.append({
-                "id": item.id,
-                "ok": True,
-                "status": verify_res.get("status", "verifying"),
-                "verified": bool(verify_res.get("ok")),
-                "message": verify_res.get("message") or "已提交 MoviePilot，进入目标落地核验",
-            })
-
-        except Exception as exc:
-            # R19: 请求超时或中断后严禁立即认定失败重提，保留在 verifying 等待核验
-            if item.status == "submitted":
                 item.status = "verifying"
-                item.main_block_reason = f"提交阶段发生网络异常 ({exc})，已转入核验避免重复提交"
-                results.append({"id": item.id, "ok": False, "status": "verifying", "reason": item.main_block_reason})
-            else:
-                item.retry_count += 1
-                results.append({"id": item.id, "ok": False, "reason": f"执行异常: {exc}"})
-        finally:
-            _ACTIVE_REPAIR_PATHS.discard(norm_src)
-            item.updated_at = _utc_now()
+                item.updated_at = _utc_now()
+                await db.commit()
+                submitted_items.append(item)
+            except Exception as exc:
+                if item.status == "submitted":
+                    item.status = "verifying"
+                    item.main_block_reason = f"提交阶段发生网络异常 ({exc})，已转入核验避免重复提交"
+                    item.updated_at = _utc_now()
+                    results_map[item.id] = {"id": item.id, "ok": False, "status": "verifying", "reason": item.main_block_reason}
+                else:
+                    item.retry_count += 1
+                    item.updated_at = _utc_now()
+                    results_map[item.id] = {"id": item.id, "ok": False, "reason": f"执行异常: {exc}"}
+
+        # ── 阶段 C：共享一次探测缓存完成入队初检 ──
+        if submitted_items:
+            verify_cache = _StorageProbeCache(mp_client)
+            for item in submitted_items:
+                verify_res = await verify_repair_item(db, mp_client, item.id, probe_cache=verify_cache)
+                results_map[item.id] = {
+                    "id": item.id,
+                    "ok": True,
+                    "status": verify_res.get("status", "verifying"),
+                    "verified": bool(verify_res.get("ok")),
+                    "message": verify_res.get("message") or "已提交 MoviePilot 整理队列，进入目标落地核验",
+                }
+    finally:
+        for p in locked_paths:
+            _ACTIVE_REPAIR_PATHS.discard(p)
 
     await db.commit()
-    return {"results": results, "total": len(items)}
+    ordered_results = [results_map[it.id] for it in items if it.id in results_map]
+    return {"results": ordered_results, "total": len(items)}
 
 
 async def get_repair_summary(
@@ -1847,6 +2034,7 @@ async def update_item_plan_choice(
             "tmdb_id": tmdb_id,
             "season_number": season_number,
             "episode_numbers": episodes,
+            "episode_detail": format_episode_detail(episodes) if media_type != "movie" else None,
             "part": part_str,
             "episode_offset": episode_offset,
             "is_special": is_special,
@@ -1897,10 +2085,113 @@ async def update_item_plan_choice(
     return {"ok": True, "plan_hash": p_hash, "status": item.status, "message": "选择已更新并生成计划"}
 
 
+async def restore_repair_item(
+    db: AsyncSession,
+    mp_client: MoviePilotClient | None,
+    item_id: str,
+) -> dict[str, Any]:
+    """将已保护/已跳过/重试耗尽或脱离 MP 整理队列的卡滞条目恢复至待处理（保留用户已填季集参数）。"""
+    item = await db.get(TransferRepairItem, item_id)
+    if not item:
+        return {"ok": False, "message": "修复项不存在"}
+    if item.status == "resolved":
+        return {"ok": False, "status": "resolved", "message": "该条目已核实落地结案，无需恢复待处理"}
+
+    probe_cache = _StorageProbeCache(mp_client) if mp_client else None
+    if item.status in ("submitted", "verifying") and mp_client and probe_cache:
+        ver_res = await verify_repair_item(db, mp_client, item_id, probe_cache=probe_cache)
+        if ver_res.get("status") == "resolved":
+            return {"ok": True, "status": "resolved", "message": ver_res.get("message") or "目标文件已落地核实，自动结案"}
+        ver_data = ver_res.get("verification") or {}
+        if ver_data.get("in_mp_queue") is True:
+            return {
+                "ok": False,
+                "status": item.status,
+                "message": "该文件当前正在 MoviePilot 整理队列中排队或拷贝，请等待处理完成",
+            }
+
+    item.is_protected = False
+    item.skip_reason = None
+    item.retry_count = 0
+    item.next_retry_at = None
+
+    plan = json.loads(item.plan_json or "{}")
+    episodes = json.loads(item.episode_numbers_json or "[]")
+    has_valid_params = bool(
+        item.title
+        and not plan.get("dest_cleanup_risk")
+        and (
+            item.media_type == "movie"
+            or (item.season_number is not None and (episodes or item.is_special))
+        )
+    )
+    if has_valid_params:
+        if item.media_type != "movie":
+            plan["episode_detail"] = format_episode_detail(episodes)
+        plan["season_number"] = item.season_number
+        plan["episode_numbers"] = episodes
+        plan["safe_to_execute"] = True
+        plan["updated_at"] = _utc_now().isoformat()
+        item.plan_json = json.dumps(plan, ensure_ascii=False)
+        item.plan_hash = calculate_plan_hash(plan)
+        item.status = "ready"
+        ep_label = (
+            "电影"
+            if item.media_type == "movie"
+            else f"S{int(item.season_number):02d}E" + "-E".join(f"{int(e):02d}" for e in episodes)
+        )
+        item.main_block_reason = f"已恢复《{item.title}》{ep_label} 至待处理就绪状态，可直接执行整理"
+        item.updated_at = _utc_now()
+        await db.commit()
+        return {"ok": True, "id": item.id, "status": item.status, "message": item.main_block_reason}
+
+    if mp_client:
+        await db.commit()
+        return await recheck_single_item(db, mp_client, item_id)
+
+    item.status = "needs_confirmation"
+    item.main_block_reason = "已解除搁置，请补充季集或作品信息后执行整理"
+    item.updated_at = _utc_now()
+    await db.commit()
+    return {"ok": True, "id": item.id, "status": item.status, "message": item.main_block_reason}
+
+
+async def verify_inflight_items(
+    db: AsyncSession,
+    mp_client: MoviePilotClient,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """批量推进当前在途（submitted/verifying）条目的落地核验（单轮共享存储与队列探测缓存）。"""
+    ver_res = await db.execute(
+        select(TransferRepairItem.id)
+        .where(TransferRepairItem.status.in_(["submitted", "verifying"]))
+        .order_by(TransferRepairItem.updated_at, TransferRepairItem.id)
+        .limit(max(1, min(int(limit or 20), 50)))
+    )
+    ids = [row[0] for row in ver_res.all()]
+    if not ids:
+        return {"verified": 0, "resolved": 0, "executing_remaining": 0}
+
+    probe_cache = _StorageProbeCache(mp_client)
+    resolved_cnt = 0
+    for item_id in ids:
+        r = await verify_repair_item(db, mp_client, item_id, probe_cache=probe_cache)
+        if r.get("status") == "resolved":
+            resolved_cnt += 1
+
+    rem_res = await db.execute(
+        select(func.count()).select_from(TransferRepairItem).where(
+            TransferRepairItem.status.in_(["submitted", "verifying"])
+        )
+    )
+    remaining = int(rem_res.scalar() or 0)
+    return {"verified": len(ids), "resolved": resolved_cnt, "executing_remaining": remaining}
+
+
 async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient) -> dict[str, Any]:
     """后台调度器单次心跳：核验在途项 → 定时增量扫描 → 自动修复 ready 项（受并发与额度约束）。"""
     baseline = await get_or_create_baseline(db, mp_client)
-    tick_info: dict[str, Any] = {"verified": 0, "scanned": False, "auto_executed": 0}
+    tick_info: dict[str, Any] = {"verified": 0, "scanned": False, "auto_executed": 0, "executing_remaining": 0}
 
     # 1. 恢复并核验所有 submitted / verifying 项（R19）
     ver_res = await db.execute(
@@ -1960,27 +2251,36 @@ async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient
                 result.get("status") in ("verifying", "resolved") for result in exec_res["results"]
             )
 
+    rem_res = await db.execute(
+        select(func.count()).select_from(TransferRepairItem).where(
+            TransferRepairItem.status.in_(["submitted", "verifying"])
+        )
+    )
+    tick_info["executing_remaining"] = int(rem_res.scalar() or 0)
     return tick_info
 
 
 async def transfer_repair_scheduler_loop(poll_seconds: int = 60) -> None:
-    """挂入 FastAPI lifespan 的轻量后台调度循环，使自动发现、核验与自动修复真正闭环运行。"""
+    """挂入 FastAPI lifespan 的轻量后台调度循环，在途核验期间自动缩短至 15s 心跳。"""
     from app.config import get_settings
     from app.database import async_session
 
     await asyncio.sleep(15)
     while True:
+        sleep_sec = poll_seconds
         try:
             settings = get_settings()
             if settings.mp_url and settings.mp_token:
                 mp = MoviePilotClient()
                 try:
                     async with async_session() as db:
-                        await run_transfer_repair_tick(db, mp)
+                        info = await run_transfer_repair_tick(db, mp)
+                        if info.get("executing_remaining", 0) > 0:
+                            sleep_sec = min(poll_seconds, 15)
                 finally:
                     await mp.close()
         except asyncio.CancelledError:
             break
         except Exception as exc:
             log.warning("媒体整理修复后台调度心跳异常: %s", exc)
-        await asyncio.sleep(poll_seconds)
+        await asyncio.sleep(sleep_sec)

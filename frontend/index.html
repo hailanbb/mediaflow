@@ -981,7 +981,11 @@
                 规则与记录 <span id="trBadge-skipped" class="ml-1 px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400 text-[10px]">0</span>
               </button>
             </div>
-            <div class="flex items-center gap-2 pb-1.5">
+            <div class="flex items-center gap-2 pb-1.5 flex-wrap">
+              <span id="trAutoPollHint" class="hidden text-[11px] text-indigo-600 dark:text-indigo-400 flex items-center gap-1 mr-1">
+                <i class="fa-solid fa-arrows-rotate fa-spin text-[10px]"></i>
+                <span>自动跟踪核验中</span>
+              </span>
               <select id="trGroupBySelect" onchange="changeTransferRepairGroupBy(this.value)" class="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg px-2 py-1 text-[11px] text-slate-600 dark:text-slate-300">
                 <option value="work">按作品/季分组</option>
                 <option value="failure">按故障根因分组</option>
@@ -12111,7 +12115,50 @@
     let currentTransferRepairGroupBy = 'work';
     let currentRepairDetailItem = null;
     let currentTransferRepairSummary = null;
+    let transferRepairPollTimer = null;
+    let transferRepairPollingBusy = false;
     const selectedTransferRepairIds = new Set();
+
+    function stopTransferRepairAutoPoll() {
+      if (transferRepairPollTimer) {
+        clearTimeout(transferRepairPollTimer);
+        transferRepairPollTimer = null;
+      }
+      const hint = document.getElementById('trAutoPollHint');
+      if (hint) hint.classList.add('hidden');
+    }
+
+    function scheduleTransferRepairAutoPoll() {
+      if (transferRepairPollTimer) {
+        clearTimeout(transferRepairPollTimer);
+        transferRepairPollTimer = null;
+      }
+      const viewEl = document.getElementById('mpTransferRepairView');
+      const executingCnt = Number((currentTransferRepairSummary && currentTransferRepairSummary.counts && currentTransferRepairSummary.counts.executing) || 0);
+      const hint = document.getElementById('trAutoPollHint');
+      if (!viewEl || viewEl.classList.contains('hidden') || executingCnt <= 0) {
+        if (hint) hint.classList.add('hidden');
+        return;
+      }
+      if (hint) hint.classList.remove('hidden');
+      transferRepairPollTimer = setTimeout(async () => {
+        transferRepairPollTimer = null;
+        const vEl = document.getElementById('mpTransferRepairView');
+        if (!vEl || vEl.classList.contains('hidden') || transferRepairPollingBusy) {
+          scheduleTransferRepairAutoPoll();
+          return;
+        }
+        transferRepairPollingBusy = true;
+        try {
+          await api('/api/moviepilot/transfer-repair/verify-inflight', { method: 'POST' });
+          await loadTransferRepairData({ silent: true });
+        } catch (_e) {
+          scheduleTransferRepairAutoPoll();
+        } finally {
+          transferRepairPollingBusy = false;
+        }
+      }, 6000);
+    }
 
     function formatRepairBytes(bytes) {
       const n = Number(bytes || 0);
@@ -12122,7 +12169,8 @@
       return `${n} B`;
     }
 
-    async function loadTransferRepairData() {
+    async function loadTransferRepairData(opts = {}) {
+      const silent = Boolean(opts && opts.silent);
       const container = document.getElementById('transferQueueContainer');
       if (!container) return;
 
@@ -12239,9 +12287,11 @@
           }
         }
 
-        await loadTransferRepairItems();
+        await loadTransferRepairItems({ silent });
+        scheduleTransferRepairAutoPoll();
       } catch (e) {
-        if (container) {
+        stopTransferRepairAutoPoll();
+        if (container && !silent) {
           container.innerHTML = `<div class="p-6 text-center text-xs text-red-500">获取整理修复数据失败: ${escapeHtml(e.message)}</div>`;
         }
       }
@@ -12287,14 +12337,17 @@
       }
     }
 
-    async function loadTransferRepairItems() {
+    async function loadTransferRepairItems(opts = {}) {
+      const silent = Boolean(opts && opts.silent);
       const container = document.getElementById('transferQueueContainer');
       if (!container) return;
-      container.innerHTML = `
-        <div class="p-8 text-center text-slate-400">
-          <i class="fa-solid fa-spinner fa-spin text-2xl mb-2 text-indigo-500 block"></i>
-          <p class="text-xs">正在加载修复项清单...</p>
-        </div>`;
+      if (!silent) {
+        container.innerHTML = `
+          <div class="p-8 text-center text-slate-400">
+            <i class="fa-solid fa-spinner fa-spin text-2xl mb-2 text-indigo-500 block"></i>
+            <p class="text-xs">正在加载修复项清单...</p>
+          </div>`;
+      }
 
       try {
         if (currentTransferRepairTab === 'rules_records') {
@@ -12393,11 +12446,23 @@
         badgeBg = 'bg-red-100 text-red-800 dark:bg-red-950/70 dark:text-red-300';
         badgeText = '冲突保护';
       } else if (st === 'submitted' || st === 'verifying') {
-        badgeBg = 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300';
-        badgeText = st === 'submitted' ? '已提交' : '核验落地中';
+        const verInfo = item.verification || {};
+        if (verInfo.in_mp_queue === true && verInfo.mp_task_state === 'running') {
+          badgeBg = 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300';
+          badgeText = 'MP 拷贝整理中';
+        } else if (verInfo.in_mp_queue === true) {
+          badgeBg = 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300';
+          badgeText = 'MP 队列排队中';
+        } else if (verInfo.in_mp_queue === false) {
+          badgeBg = 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300';
+          badgeText = '队列已空 · 待复查';
+        } else {
+          badgeBg = 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300';
+          badgeText = st === 'submitted' ? '已提交队列' : '核验落地中';
+        }
       } else if (st === 'protected') {
         badgeBg = 'bg-purple-100 text-purple-800 dark:bg-purple-950/70 dark:text-purple-300';
-        badgeText = '已保护';
+        badgeText = '已搁置';
       } else if (st === 'exhausted') {
         badgeBg = 'bg-rose-100 text-rose-800 dark:bg-rose-950/70 dark:text-rose-300';
         badgeText = '重试耗尽';
@@ -12469,6 +12534,11 @@
               <button onclick="verifySingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold transition text-[11px] flex items-center gap-1">
                 <i class="fa-solid fa-check-double text-[10px]"></i> 核验落地
               </button>
+              ${item.verification && item.verification.in_mp_queue === false ? `
+                <button onclick="restoreSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 font-medium transition text-[11px] flex items-center gap-1" title="MP 整理队列已无此任务，退回待处理以便重新提交">
+                  <i class="fa-solid fa-rotate-left text-[10px]"></i> 退回待处理
+                </button>
+              ` : ''}
             ` : ''}
             ${st !== 'resolved' && st !== 'submitted' && st !== 'verifying' ? `
               <button onclick="openRepairChoiceModal('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium transition text-[11px] flex items-center gap-1">
@@ -12477,9 +12547,6 @@
             ` : ''}
             <button onclick="openRepairDetailModal('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition text-[11px] flex items-center gap-1">
               <i class="fa-solid fa-eye text-[10px]"></i> 详情
-            </button>
-            <button onclick="toggleRepairItemProtect('${item.id}')" class="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-400 hover:text-purple-600 transition text-xs" title="${item.is_protected ? '解除保护' : '保护此项'}">
-              <i class="fa-solid ${item.is_protected ? 'fa-shield text-purple-600' : 'fa-shield-halved'}"></i>
             </button>
           </div>
         </div>
@@ -12507,7 +12574,7 @@
 
       const skippedHtml = skippedItems.length === 0 ? `
         <div class="p-4 text-center text-slate-400 text-xs border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
-          暂无被跳过或保护的审计记录。
+          暂无被跳过或搁置的记录。
         </div>` : skippedItems.map(it => `
         <div class="p-2.5 rounded-lg border border-slate-100 dark:border-slate-800/60 text-xs flex items-center justify-between gap-2">
           <div class="min-w-0 flex-1">
@@ -12515,8 +12582,8 @@
             <div class="text-[11px] text-slate-400 truncate">${escapeHtml(it.raw_error || it.main_block_reason || '')}</div>
           </div>
           <div class="flex items-center gap-2 flex-shrink-0">
-            <span class="text-[11px] px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">${it.skip_reason === 'source_missing' ? '源不存在跳过' : (it.is_protected ? '已保护' : '已记录')}</span>
-            <button onclick="recheckSingleRepair('${it.id}')" class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] text-slate-500 hover:text-indigo-600">重查</button>
+            <span class="text-[11px] px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">${it.skip_reason === 'source_missing' ? '源不存在跳过' : (it.is_protected ? '已搁置' : '已记录')}</span>
+            <button onclick="restoreSingleRepair('${it.id}')" class="px-2.5 py-1 rounded border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-[11px] font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-100 transition">恢复待处理</button>
             <button onclick="openRepairDetailModal('${it.id}')" class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] text-slate-500 hover:text-indigo-600">详情</button>
           </div>
         </div>
@@ -12532,9 +12599,10 @@
           </div>
 
           <div class="pt-2">
-            <h3 class="text-xs font-bold text-slate-900 dark:text-white mb-2 flex items-center gap-1.5">
-              <i class="fa-solid fa-forward text-slate-400"></i> 跳过与保护审计记录 (${skippedItems.length} 条)
+            <h3 class="text-xs font-bold text-slate-900 dark:text-white mb-1 flex items-center gap-1.5">
+              <i class="fa-solid fa-forward text-slate-400"></i> 跳过与搁置记录 (${skippedItems.length} 条)
             </h3>
+            <p class="text-[11px] text-slate-400 mb-2">源文件已移删自动跳过或手动搁置的条目；点击「恢复待处理」可解除搁置并保留已填季集参数重新归入待处理。</p>
             <div class="space-y-1.5">${skippedHtml}</div>
           </div>
         </div>
@@ -12641,7 +12709,11 @@
         });
         const list = res.results || [];
         const okCnt = list.filter(x => x.ok).length;
-        alert(`批量提交完成：成功提交/核验 ${okCnt} / ${list.length} 个文件。`);
+        const failItems = list.filter(x => !x.ok);
+        const failTail = failItems.length > 0
+          ? `\n未提交 ${failItems.length} 个（首条原因：${failItems[0].reason || '未知'}）`
+          : '';
+        alert(`已批量投递至 MoviePilot 整理队列：${okCnt} / ${list.length} 个文件。\n页面将每 6 秒自动跟踪拷贝与落地进度。${failTail}`);
         loadTransferRepairData();
       } catch (e) {
         alert(`批量整理异常: ${e.message}`);
@@ -12678,13 +12750,19 @@
       }
     }
 
-    async function toggleRepairItemProtect(itemId) {
+    async function restoreSingleRepair(itemId) {
+      if (!itemId) return;
       try {
-        await api(`/api/moviepilot/transfer-repair/items/${itemId}/protect`, { method: 'POST' });
+        const res = await api(`/api/moviepilot/transfer-repair/items/${itemId}/restore`, { method: 'POST' });
+        alert(res.message || '已恢复至待处理');
         loadTransferRepairData();
       } catch (e) {
-        alert(`更新保护状态失败: ${e.message}`);
+        alert(`恢复待处理失败: ${e.message}`);
       }
+    }
+
+    async function toggleRepairItemProtect(itemId) {
+      return restoreSingleRepair(itemId);
     }
 
     async function openRepairDetailModal(itemId) {

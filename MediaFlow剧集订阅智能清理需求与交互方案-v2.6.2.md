@@ -337,12 +337,12 @@ DoubanRank 的公开实现通过标题加豆瓣 ID 组成同步历史键，因�
 | T06 | 进入「订阅清理」页签 vs 点击「查询最新订阅数据」 | 进入仅秒读快照不触发外部请求；点击查询后三阶段进度条逐项推进，阶段 2 完成即渲染分类数据（已通过） |
 | T07 | `🟡 部分已下·断更` 搜寻到合格种子与无源条目混杂 | 卡片直接展示命中站点种子详情；「批量补缺下载」零二次搜寻直接推送；「批量取消订阅」默认仅选无源项；执行期间实时显示逐项进度条（已通过） |
 | T08 | 首播未到、连载当前已播齐、正常季中休播 | 归入 `🔵 活跃连载` 自动锁定保护，不提供批量取消订阅按钮（已通过） |
-| T09 | 下载 0 速度一小时、连续多轮无进展、完成做种、整理失败 | 短时停滞保留；做种不阻止完成退订；整理失败进入修复 |
+| T09 | 下载 0 速度一小时、连续多轮无进展、完成做种、整理失败 | 短时停滞保留；做种不阻止完成退订；整理失败移交媒体整理修复（v2.6.3 两阶段异步队列与落地核验闭环） |
 | T10 | 自动暂停、自动退订、恢复订阅 | 全流程媒体文件与下载/做种任务无新增删除 |
 
 ## 11. 核查依据与文档关联
 
 - 本地实现与页面依据：[订阅诊断引擎](app/core/subscription_cleaner.py)、[CD2 实盘索引](app/services/subscription_cd2_index.py)、[订阅统一采集与补缺服务](app/services/subscription_governance_service.py)、[订阅操作服务](app/services/subscription_service.py)、[MoviePilot 接口](app/api/moviepilot.py)、[MP 客户端](app/clients/moviepilot.py)、[前端页面](frontend/index.html)、[专项测试](tests/test_v2563_subscription_governance.py)。
-- 相邻需求及历史设计：[电影订阅智能清理方案](MediaFlow电影订阅智能清理需求与交互方案-v2.6.2.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.2.md)、[订阅与综艺改进](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)、[连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.2.md)、[缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.2.md)、[异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.2.md)。
+- 相邻需求及历史设计：[电影订阅智能清理方案](MediaFlow电影订阅智能清理需求与交互方案-v2.6.2.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.3.md)、[订阅与综艺改进](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)、[连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.2.md)、[缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.2.md)、[异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.2.md)。
 - 上游版本依据：[v2.15.6 订阅模型](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/db/models/subscribe.py)、[响应计数与写入字段](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/schemas/subscribe.py)、[订阅执行与完成](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/chain/subscribe.py)、[订阅 API](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/api/endpoints/subscribe.py)。
 - 来源插件与开源参考：[DoubanRank 实现](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/plugins.v2/doubanrank/__init__.py)、[PlayletCategory 短剧分类参考](https://github.com/jxxghp/MoviePilot-Plugins)、[v2 插件清单](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/package.v2.json)。

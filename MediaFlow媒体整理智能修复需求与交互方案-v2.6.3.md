@@ -1,14 +1,22 @@
 # MediaFlow「媒体整理修复」智能诊断、自动修复需求与交互方案
 
-现行版本 `v2.6.2` · 2026-12-02。此前实盘记录与环境版本见下文各期核查日期。
+现行版本 `v2.6.3` · 2026-12-02。此前实盘记录与环境版本见下文各期核查日期。
 
 本文对应「MoviePilot 运维 → 媒体整理修复」，重点解决电视剧整理失败时，需要人工寻找记录、选择作品、媒体类型、季号、集号并重新整理的问题；同时覆盖跨机部署（Windows 宿主机 + Linux/Docker NAS）下的真实存储核查、目标落地核验与经验复用闭环。电影共享诊断框架，使用独立的电影身份与版本规则。
 
-本次变更见「v2.6.2 运维交互」与「v2.6.1 运维交互」。第 0 节记录以往版本的实现与实盘验证，第 1 至 13 节保留模块设计和分阶段目标。
+本次变更见「v2.6.3 运维交互」、「v2.6.2 运维交互」与「v2.6.1 运维交互」。第 0 节记录以往版本的实现与实盘验证，第 1 至 13 节保留模块设计和分阶段目标。
 
 **范围约定：默认仅处理模块启用基线之后新发生的整理失败，启用前的存量失败历史暂不治理。** 旧记录保留在 MoviePilot，不导入默认待处理列表、不自动重试、不计入待修复数。下文 2026-11-18 的 670 条历史快照仅作为错误类型分析样本，不是待执行任务清单。
 
 ---
+
+## v2.6.3 运维交互
+
+### 两阶段批量预览与异步入队防丢单、实时队列核验及搁置恢复闭环
+
+- **规避 MoviePilot `JobManager` 同季作业锁静默丢单（两阶段批量执行 + `background=true` 异步投递）**：复盘实盘《密室大逃脱 第7季》12 集（单集 `5.1 GB`、`copy` 物理复制耗时 ~108s）仅首集入库、其余 9 集被静默跳过的根因——MoviePilot `v2.15.6` 的 `JobManager._job_view` 按 `(media, season)` 聚合，当同季已有任务处于运行或排队态时，对同季另一集调用 `preview=true` 会把该文件写入 `_job_view` 且因同季作业未空无法在预览结束时清除，紧随其后的正式提交被 `put_to_queue` 判定“任务已存在”直接跳过却仍返回 HTTP 200 `{"success": true}`。现升级 `execute_repair_plans` 为严格两阶段执行：**阶段 A** 单轮共享 `_StorageProbeCache` 与 `target-path` 目录缓存，先完成本批次全部条目的 `preview=true` 校验（若实时检测到 MP 整理队列中同季已有在途作业，则跳过会污染 `_job_view` 的远程预览，仅执行本地存储与参数门禁核验）；**阶段 B** 统一通过 URL Query `POST /api/v1/transfer/manual?background=true` 异步投递至 MP 整理队列，彻底消除大文件物理复制下的 `60s` HTTP 同步超时与静默丢单。
+- **预览 `target` 真实文件路径提取与实时队列状态对账**：`parse_mp_preview_response` 优先提取 MP `v2.15.6` 预览项的 `target` 文件路径（并兼容历史条目自动从 `preview.items[].target` 恢复真实目标文件路径，排除裸目录路径误判）；`verify_repair_item` 在目标尚未落地时联动核对 MP 实时整理队列，明确区分 **`MP 拷贝整理中 (running)`**、**`MP 队列排队中 (waiting)`** 与 **`队列已空 · 待复查 (in_mp_queue=false)`**；前端存在在途任务时每 `6 秒` 静默调用 `POST /api/moviepilot/transfer-repair/verify-inflight` 自动推进核验并无闪烁更新界面，后台调度心跳在存在在途核验项时自适应缩短至 `15 秒`。
+- **移除行尾易误触「保护此项」图标与补齐「恢复待处理」闭环**：移除列表每行末尾无差别渲染且易造成误触锁死的盾牌图标（搁置诉求统一收口至「补充选择 → 保留源文件暂不处理」）；将记录区规范为「跳过与搁置记录」，新增 `POST /api/moviepilot/transfer-repair/items/{id}/restore` 接口及页面 **「恢复待处理 / 退回待处理」** 按钮，支持对搁置保护项、源缺失跳过项及脱离 MP 队列的卡滞核验项一键无损恢复至 `ready`（完整保留用户已填季集参数并同步刷新 `plan_json.episode_detail`）。
 
 ## v2.6.2 运维交互
 
@@ -282,7 +290,7 @@ flowchart TD
 | `POST /api/v1/transfer/manual/target-path` | 入参必须为 **`{"fileitem": {...}}`**（非 `in_path`）；返回 `target_storage`/`target_path`/`transfer_type` | `get_manual_target_path` |
 | `POST /api/v1/transfer/manual/history` | 入参 `{"logid": int}`；返回 `reorganize` 与 `history_count` | `get_manual_transfer_history` |
 | `POST /api/v1/transfer/episode-format/recommend` | 入参 `{"fileitem": {...}}` | `recommend_episode_format` |
-| `POST /api/v1/transfer/manual` | `ManualTransferItem`：`fileitem`、`logid`、`type_name`、`tmdbid`、`season`、`episode_detail`(str)、`episode_part`、`episode_offset`、`target_storage/path`、`transfer_type`、`from_history=false`、`reorganize=false`、`background=false`、`preview` | `build_mp_manual_transfer_payload`、`manual_transfer_v2` |
+| `POST /api/v1/transfer/manual` | `ManualTransferItem` + Query `background=true`（非预览执行异步入队，预览返回 `items[].target`）：`fileitem`、`logid`、`type_name`、`tmdbid`、`season`、`episode_detail`(str)、`episode_part`、`episode_offset`、`target_storage/path`、`transfer_type`、`from_history=false`、`reorganize=false`、`preview` | `build_mp_manual_transfer_payload`、`manual_transfer_v2`、`parse_mp_preview_response` |
 | `GET /api/v1/system/version` / `/env` | 读取 MP 运行版本号（如 `v2.15.6`） | `get_system_version` |
 
 ### 8.2 破坏性副作用防线
@@ -301,14 +309,14 @@ flowchart TD
 - **顶栏操作按钮**：`立即检查`、`开启/暂停自动修复`（快捷切换）、`重设基线`（受控确认锚定）、`自动修复设置`、`刷新`。
 - **动态告警横幅**：当 `baseline_status != 'active'` 或 `last_scan_truncated == true` 时高亮展示告警条及「立即锚定基线」直达按钮。
 - **7 格统计看板**：待处理文件、可自动修复、需补充选择、等待环境恢复、今日实际修复（按本地自然日零点统计）、今日核实结案（按本地自然日零点统计）、MP 运行中任务（展开后真实任务数）。
-- **四大标签页**：`待处理`、`执行与核验中`、`已解决`、`规则与记录`（带跳过+保护总数角标）。
+- **四大标签页**：`待处理`、`执行与核验中`（有在途项时前端每 6 秒自动推进核验刷新）、`已解决`、`规则与记录`（带跳过+搁置总数角标）。
 - **透明扫描回执**：点击「立即检查」完成后拆分展示「基线后新失败事件 / 新增待处理 / 自动核实结案 / 源不存在跳过 / 更新已有条目」，彻底消除“新增条目去向不明”的困惑。
 
 ### 9.2 列表聚合与批量操作
 
 - 支持下拉切换三种视图：**按作品/季分组**（默认）、**按故障根因分组**、**按单文件平铺**。
 - 分组卡片头部汇总文件数与可自动整理数，支持组级「一键整理本组」及单文件勾选「批量整理所选」。
-- 单文件行展示 MP 原报错（`errmsg`）、当前诊断结论、存储与真实体积，并按状态精准展示操作按钮：`整理`（`ready`）、`核验落地`（`submitted/verifying`）、`补充选择`、`详情`、`保护/解除保护`。
+- 单文件行展示 MP 原报错（`errmsg`）、当前诊断结论、存储与真实体积，并按状态精准展示操作按钮：`整理`（`ready`）、`核验落地` 与队列空闲时的 `退回待处理`（`submitted/verifying`）、`补充选择`、`详情`（已移除行尾易误触的盾牌图标，在「规则与记录 → 跳过与搁置记录」提供一键 `恢复待处理`）。
 
 ### 9.3 真实 5 段式修复详情抽屉（`repairDetailModal`）
 
@@ -363,8 +371,10 @@ flowchart TD
 | `POST /api/moviepilot/transfer-repair/items/{id}/preview` | 实时刷新 `FileItem`、匹配 `target-path` 并调 MP `preview=true` 校验 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/plan` | 保存用户补充选择、重算 `plan_hash` 并按作用域创建复用规则 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/verify` | 手动触发已提交任务的目标落地与伴随字幕核验 |
-| `POST /api/moviepilot/transfer-repair/execute` | 批量或单项执行（加锁 → 防漂移 → 预览 → 幂等落盘 → 提交 → 核验） |
-| `POST /api/moviepilot/transfer-repair/items/{id}/protect` | 保护或解除保护 |
+| `POST /api/moviepilot/transfer-repair/execute` | 两阶段批量或单项执行（阶段 A 全量预检与预览 → 阶段 B `background=true` 异步入队 → 共享初检） |
+| `POST /api/moviepilot/transfer-repair/verify-inflight` | 单轮共享缓存批量推进当前在途（`submitted/verifying`）条目的队列与目标落地核验 |
+| `POST /api/moviepilot/transfer-repair/items/{id}/restore` | 将已搁置保护、源缺失跳过或脱离 MP 队列的卡滞项恢复至待处理（保留用户已确认季集） |
+| `POST /api/moviepilot/transfer-repair/items/{id}/protect` | 兼容接口：搁置或委派 `restore_repair_item` 恢复待处理（禁止对在途/已结案项加锁） |
 | `GET/PUT /api/moviepilot/transfer-repair/settings` | 读取与保存自动化设置（始终携带 `mp_client` 防 0 基线） |
 | `GET/POST /api/moviepilot/transfer-repair/rules`、`DELETE .../rules/{rule_id}` | 经验复用规则查询、创建与删除 |
 | `POST /api/moviepilot/transfer-repair/{item_id}` | 兼容旧入口（优先走新引擎执行） |

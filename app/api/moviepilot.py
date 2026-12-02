@@ -1082,26 +1082,65 @@ async def execute_transfer_repairs(
         await mp.close()
 
 
+@router.post("/transfer-repair/verify-inflight")
+async def verify_inflight_transfer_repairs(
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """批量推进当前在途（submitted/verifying）任务的落地核验。"""
+    from app.services.transfer_repair_service import verify_inflight_items
+    _check_mp_configured()
+    mp = MoviePilotClient()
+    try:
+        return await verify_inflight_items(db, mp)
+    finally:
+        await mp.close()
+
+
+@router.post("/transfer-repair/items/{item_id}/restore")
+async def restore_transfer_repair_item_endpoint(
+    item_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """将已保护/已跳过/脱离队列卡滞的修复项恢复至待处理（保留用户已填季集参数）。"""
+    from app.services.transfer_repair_service import restore_repair_item
+    mp = MoviePilotClient() if get_settings().mp_url else None
+    try:
+        res = await restore_repair_item(db, mp, item_id)
+    finally:
+        if mp:
+            await mp.close()
+    if not res.get("ok") and res.get("message") == "修复项不存在":
+        raise HTTPException(404, "修复项不存在")
+    return res
+
+
 @router.post("/transfer-repair/items/{item_id}/protect")
 async def toggle_item_protect(
     item_id: str,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """保护或解除保护修复项 (R26)。"""
+    """兼容接口：切换搁置保护或恢复待处理 (R26)。"""
     from app.models.transfer_repair import TransferRepairItem
+    from app.services.transfer_repair_service import restore_repair_item
     item = await db.get(TransferRepairItem, item_id)
     if not item:
         raise HTTPException(404, "修复项不存在")
-    item.is_protected = not item.is_protected
     if item.is_protected:
-        item.status = "protected"
-        item.main_block_reason = "用户已手动设置保护，暂停自动修复"
-    else:
-        plan = json.loads(item.plan_json or "{}")
-        item.status = "ready" if plan.get("safe_to_execute") else "diagnosing"
+        mp = MoviePilotClient() if get_settings().mp_url else None
+        try:
+            res = await restore_repair_item(db, mp, item_id)
+        finally:
+            if mp:
+                await mp.close()
+        return {"ok": bool(res.get("ok")), "is_protected": False, "status": res.get("status"), "message": res.get("message")}
+    if item.status in ("submitted", "verifying", "resolved"):
+        raise HTTPException(400, "在途核验或已结案条目不支持设置搁置保护")
+    item.is_protected = True
+    item.status = "protected"
+    item.main_block_reason = "已手动搁置，暂不纳入待处理与自动修复"
     item.updated_at = datetime.now(timezone.utc)
     await db.commit()
-    return {"ok": True, "is_protected": item.is_protected, "status": item.status}
+    return {"ok": True, "is_protected": True, "status": item.status}
 
 
 @router.get("/transfer-repair/settings")

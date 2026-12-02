@@ -1,6 +1,6 @@
 """媒体整理智能修复核心引擎 — 真实证据诊断、参数推导、破坏性副作用拦截、契约构造与预览核验。
 
-严格遵循《MediaFlow媒体整理智能修复需求与交互方案-v2.6.2.md》：
+严格遵循《MediaFlow媒体整理智能修复需求与交互方案-v2.6.3.md》：
 - R01/R29/R30/R32: 接管基线隔离，仅接管启用后新失败，旧历史不导入、不自动重试；
 - R03: 标准 S02E03 且身份明确时自动预览并准备整理；
 - R04: 仅含 E03 且季号无法确定时，绝不盲目套 S01，提示补充一次季选择；
@@ -357,6 +357,7 @@ def build_mp_manual_transfer_payload(
     target_path: str | None = None,
     transfer_type: str | None = None,
     preview: bool = False,
+    background: bool | None = None,
     allow_logid: bool = True,
 ) -> dict[str, Any]:
     """严格构造 MoviePilot v2.15.6 ManualTransferItem 载荷（第 8.1/8.2 节）。
@@ -379,13 +380,14 @@ def build_mp_manual_transfer_payload(
     }
 
     is_movie = (media_type == "movie")
+    use_bg = False if preview else (True if background is None else bool(background))
     payload: dict[str, Any] = {
         "fileitem": fi,
         "type_name": "电影" if is_movie else "电视剧",
         "from_history": False,
         "reorganize": False,
         "preview": bool(preview),
-        "background": False,
+        "background": use_bg,
     }
     if allow_logid and logid and int(logid) > 0:
         payload["logid"] = int(logid)
@@ -452,7 +454,13 @@ def parse_mp_preview_response(
             failed_items.append(
                 str(it.get("errmsg") or it.get("error") or it.get("message") or "单项预览失败")
             )
-        dest_p = it.get("dest") or it.get("target_path") or (it.get("dest_fileitem") or {}).get("path") or ""
+        dest_p = (
+            it.get("target")
+            or it.get("dest")
+            or it.get("target_path")
+            or (it.get("dest_fileitem") or {}).get("path")
+            or ""
+        )
         if dest_p:
             target_paths.append(normalize_file_path(dest_p))
 
