@@ -303,7 +303,13 @@ def diagnose_periods_structured(
     }
 
     # 1. 整期编号解释覆盖（认可纯享/加更/陪看/彩蛋等正片级衍生版本并存或单独覆盖期号，但半期残段不冒充整期）
-    direct_covered = {num for num in (effective_numbered - partial_explicit_only) if num in expected}
+    complete_explicit_periods = {
+        number for number in expected
+        if norm_mapping.get(number)
+        and set(norm_mapping[number]) <= explicit_parts_by_period[number]
+    }
+    # 同一期的全部明确分段可与其他期整期文件互补，按资料要求核对每段。
+    direct_covered = ((effective_numbered - partial_explicit_only) | complete_explicit_periods) & expected
     direct_missing = expected - direct_covered
 
     # 2. 分段流水号解释覆盖（兼容纯享/加更等在流媒体统一流水号中独立占号）
@@ -338,7 +344,10 @@ def diagnose_periods_structured(
         if explicit_complete:
             evidence = "逐期核实了全部上下段"
         elif direct_confirmed:
-            evidence = "整期发行版编号齐全"
+            if complete_explicit_periods - effective_numbered:
+                evidence = "整期文件与完整分段合计覆盖全季（分段齐全的期号：" + "、".join(map(str, sorted(complete_explicit_periods))) + "）"
+            else:
+                evidence = "整期发行版编号齐全"
         else:
             evidence = "流媒体分集流水号齐全（含纯享/加更等并存或独立占号期）" if (slot_derivative_numbers - numbered) else "同一版本的分段编号齐全"
         res_tuple = ("period_ready", detail + evidence + "，可将整季连同其他版本一起归档。", [], sorted(expected))
@@ -381,13 +390,13 @@ def diagnose_periods_structured(
         period_complete_flag = True
     else:
         period_complete_flag = False
-        direct_gaps = sorted(expected - effective_numbered - explicit)
+        direct_gaps = sorted(direct_missing)
         flat_gaps = sorted(set(norm_ordinals) - effective_numbered)
         if direct_covered == expected:
             detail += f"集数口径待核对：已识别第 1–{total} 期编号，暂缺能确认整期版的发行资料（文件已保留，可补充整期/豆瓣条目核对）。"
         else:
             detail += (
-                f"集数口径待核对：按整期编号尚未看到第 {direct_gaps or '无'} 期；"
+                f"集数口径待核对：按期号尚未确认完整覆盖第 {direct_gaps or '无'} 期；"
                 f"按分段编号未标段文件中尚缺编号 {flat_gaps[:10] or '无'}。"
             )
         if derivative_files:

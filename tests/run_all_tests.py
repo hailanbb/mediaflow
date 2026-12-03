@@ -20,6 +20,8 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.7 整期文件与完整分段混合覆盖回归", "cmd": [sys.executable, "tests/test_v267_mixed_period_coverage.py"], "type": "python"},
+    {"name": "v2.6.6 CloudDrive2 网页端真实路由参数与未创建/空壳目录智能降级回归", "cmd": [sys.executable, "tests/test_v266_cd2_deeplink_routing.py"], "type": "python"},
     {"name": "v2.6.5 归档分段与拆分版覆盖核验、同剧外层收敛及归并目标刮削刷新豁免回归", "cmd": [sys.executable, "tests/test_v265_segmented_clean_and_merge_nfo_drift.py"], "type": "python"},
     {"name": "v2.6.4 媒体整理修复刮削配置自动透传与目标季目录补刮削验收", "cmd": [sys.executable, "tests/test_v264_transfer_repair_scrape.py"], "type": "python"},
     {"name": "v2.6.3 媒体整理修复两阶段异步投递、防丢单核验与搁置恢复验收", "cmd": [sys.executable, "tests/test_v263_transfer_repair_execution_and_ux.py"], "type": "python"},

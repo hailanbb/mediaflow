@@ -2409,11 +2409,74 @@
     let _lastGapTaskId = null;
     let configRoots = { source_root: '/115/Library_incs/nas', archive_root: '/115/Library_incs/nas.finish', cd2_url: '' };
 
+    function normalizeCd2DirPath(dirPath) {
+      const raw = String(dirPath || '').trim();
+      if (!raw || !raw.startsWith('/')) return '';
+      const collapsed = raw.replace(/\/{2,}/g, '/');
+      return collapsed.length > 1 ? collapsed.replace(/\/+$/, '') : '/';
+    }
+
+    function getCd2ParentDir(dirPath, levels = 1) {
+      let cur = normalizeCd2DirPath(dirPath);
+      if (!cur || cur === '/') return cur;
+      for (let i = 0; i < levels; i++) {
+        const idx = cur.lastIndexOf('/');
+        if (idx <= 0) return '/';
+        cur = cur.slice(0, idx);
+      }
+      return cur || '/';
+    }
+
     function buildCd2WebUrl(dirPath) {
-      const base = String((configRoots && configRoots.cd2_url) || '').trim().replace(/\/+$/, '');
-      const cleanPath = String(dirPath || '').trim();
-      if (!base || !cleanPath || !cleanPath.startsWith('/')) return '';
-      return `${base}/?path=${encodeURIComponent(cleanPath)}`;
+      const rawBase = String((configRoots && configRoots.cd2_url) || '').trim();
+      const cleanPath = normalizeCd2DirPath(dirPath);
+      if (!rawBase || !cleanPath) return '';
+      const base = rawBase.replace(/[?#].*$/, '').replace(/\/+$/, '');
+      if (!base) return '';
+      return `${base}/?page=files&path=${encodeURIComponent(cleanPath)}`;
+    }
+
+    function resolveCd2SeasonJumpTargets(item, ev = {}) {
+      const raw = (item && item.raw) || {};
+      const status = String(raw.status || (item && item.status) || '');
+      const srcSeasonOrShow = normalizeCd2DirPath((item && item.pathA) || raw.season_path || raw.show_path || '');
+      const srcShowPath = normalizeCd2DirPath(raw.show_path || getCd2ParentDir(srcSeasonOrShow, 1));
+      const onlyShowShellRemains = Boolean((ev && ev.source_root_followup) || (ev && ev.source_season_cleanup && ev.source_season_cleanup.verified));
+      const sourceGone = ['archived', 'source_absent', 'cleaned_redundant', 'source_missing'].includes(status);
+
+      let srcPath = srcSeasonOrShow;
+      let srcLabel = '直达源目录';
+      let srcHint = srcPath ? `在 CloudDrive2 网页端直接打开源目录：${srcPath}` : '';
+      if (sourceGone && (srcShowPath || srcSeasonOrShow)) {
+        srcPath = getCd2ParentDir(srcShowPath || srcSeasonOrShow, 1);
+        srcLabel = '打开源分类目录';
+        srcHint = `本季源目录已移走或清理，在 CloudDrive2 打开上级源分类目录：${srcPath}`;
+      } else if (onlyShowShellRemains && srcShowPath) {
+        srcPath = srcShowPath;
+        srcLabel = '直达源剧集目录';
+        srcHint = `本季子目录已清理，在 CloudDrive2 直接打开残留的源剧集外层目录：${srcPath}`;
+      }
+
+      const verifiedArcPath = normalizeCd2DirPath((ev && ev.dual_archive_info && ev.dual_archive_info.primary_path) || '');
+      const plannedArcPath = normalizeCd2DirPath((item && item.pathB) || raw.archive_target_path || '');
+      const arcAlreadyExists = status === 'archived' || Boolean(verifiedArcPath);
+      let arcPath = '';
+      let arcLabel = '直达归档目录';
+      let arcHint = '';
+      if (arcAlreadyExists) {
+        arcPath = verifiedArcPath || plannedArcPath;
+        arcHint = `在 CloudDrive2 网页端直接打开已存在的归档目录：${arcPath}`;
+      } else if (plannedArcPath) {
+        const tailSeg = plannedArcPath.split('/').pop() || '';
+        const dropLevels = /^(season\s*\d+|specials|sp)$/i.test(tailSeg) ? 2 : 1;
+        const arcRootNorm = normalizeCd2DirPath((configRoots && configRoots.archive_root) || '');
+        const candidateParent = getCd2ParentDir(plannedArcPath, dropLevels);
+        arcPath = (arcRootNorm && candidateParent.length < arcRootNorm.length) ? arcRootNorm : candidateParent;
+        arcLabel = '打开归档分类目录';
+        arcHint = `本季尚未在归档库创建文件夹，在 CloudDrive2 打开上级归档分类目录核查：${arcPath}`;
+      }
+
+      return { srcPath, srcLabel, srcHint, arcPath, arcLabel, arcHint };
     }
 
     function renderCd2DirJumpBtn(dirPath, label = '直达 CD2', titleHint = '') {
@@ -2429,7 +2492,7 @@
       const pageVersion = document.querySelector('meta[name="mediaflow-version"]')?.content || '';
       try {
         const data = await api('/api/system/version', {cache: 'no-store'});
-        if (data && data.cd2_url && configRoots && !configRoots.cd2_url) {
+        if (data && data.cd2_url && configRoots) {
           configRoots.cd2_url = data.cd2_url;
         }
         if (badge && data.version) {
@@ -6349,9 +6412,12 @@
         const mcTmdbLink = /^\d+$/.test(mcTid)
           ? `<a href="https://www.themoviedb.org/tv/${mcTid}" target="_blank" rel="noopener noreferrer" class="font-mono text-indigo-600 dark:text-indigo-400 hover:underline font-semibold">${escapeHtml(mcTid)} · 查看 TMDB 页面 <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i></a>`
           : `<span class="font-mono">${escapeHtml(mcTid || '未标注')}</span>`;
-        const mcJumpPath = ev.source_root_followup ? (item.raw?.show_path || item.pathA || '') : (item.pathA || '');
+        const mcJump = typeof resolveCd2SeasonJumpTargets === 'function'
+          ? resolveCd2SeasonJumpTargets(item, ev)
+          : { srcPath: ev.source_root_followup ? (item.raw?.show_path || item.pathA || '') : (item.pathA || ''), srcLabel: '直达源目录', srcHint: '' };
+        const mcBtnLabel = mcJump.srcLabel === '直达源目录' ? '直达 CD2' : mcJump.srcLabel;
         sumEl.innerHTML = `
-          <div><b>当前目录:</b> <span class="font-mono">${escapeHtml(item.pathA || '')}</span>${typeof renderCd2DirJumpBtn === 'function' ? renderCd2DirJumpBtn(mcJumpPath, '直达 CD2') : ''}</div>
+          <div><b>当前目录:</b> <span class="font-mono">${escapeHtml(item.pathA || '')}</span>${typeof renderCd2DirJumpBtn === 'function' ? renderCd2DirJumpBtn(mcJump.srcPath, mcBtnLabel, mcJump.srcHint) : ''}</div>
           <div><b>目录 TMDB ID:</b> ${mcTmdbLink} · <b>季号:</b> <span class="font-mono">${escapeHtml(item.season)}</span> · <b>本轮已识别正片:</b> <span class="font-mono">${escapeHtml(epSpan)}</span></div>
         `;
       }
@@ -8671,13 +8737,17 @@
         ? `<div class="pt-1 flex flex-wrap items-center gap-2"><button type="button" onclick="openForceArchiveFromDetail('${escapeHtml(item.id)}')" class="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 text-xs font-semibold hover:bg-amber-100">已复核无误 · 强制归档</button><span class="text-[11px] text-slate-500">先生成只读搬移清单确认，严格保持同名零覆盖</span></div>`
         : '';
       const srcDisplayPath = item.pathA || item.raw?.season_path || '未记录';
-      const srcJumpPath = ev.source_root_followup ? (item.raw?.show_path || item.pathA || '') : (item.pathA || item.raw?.season_path || '');
       const arcDisplayPath = item.pathB || item.raw?.archive_target_path || '待确定';
-      const arcJumpPath = ev.dual_archive_info?.primary_path || item.pathB || item.raw?.archive_target_path || '';
-      const arcHasPhysical = Boolean(ev.dual_archive_info?.primary_path || (ev.dual_archive_info?.archived_episodes && ev.dual_archive_info.archived_episodes.length > 0));
-      const arcJumpHint = arcHasPhysical
-        ? `在 CloudDrive2 网页端直接打开已存在的归档目录：${arcJumpPath}`
-        : `在 CloudDrive2 网页端打开归档目标路径（若尚未执行归档则目录可能尚未创建）：${arcJumpPath}`;
+      const cd2Targets = typeof resolveCd2SeasonJumpTargets === 'function'
+        ? resolveCd2SeasonJumpTargets(item, ev)
+        : {
+            srcPath: ev.source_root_followup ? (item.raw?.show_path || item.pathA || '') : (item.pathA || item.raw?.season_path || ''),
+            srcLabel: '直达源目录',
+            srcHint: '',
+            arcPath: ev.dual_archive_info?.primary_path || item.pathB || item.raw?.archive_target_path || '',
+            arcLabel: '直达归档目录',
+            arcHint: '',
+          };
       const mpPackHtml = (ev.mp_pack_evidence && ev.mp_pack_evidence.count)
         ? `<div class="text-xs text-indigo-700 dark:text-indigo-300"><b>站点资源核验：</b>MoviePilot 检索到「${escapeHtml(ev.mp_pack_evidence.site || 'PT站点')}」整季包 <b>全${escapeHtml(ev.mp_pack_evidence.count)}${escapeHtml(ev.mp_pack_evidence.unit || '集')}</b>${ev.mp_pack_evidence.sample ? `（参考：${escapeHtml(ev.mp_pack_evidence.sample)}）` : ''}</div>`
         : ev.source_fusion?.mp_pack_conflict ? `<div class="text-xs text-amber-700">站点标注集数不一致：${escapeHtml(ev.source_fusion.mp_pack_conflict.message || '请核对本季资料')}</div>` : '';
@@ -8698,8 +8768,8 @@
         <div class="text-xs flex flex-wrap items-center gap-x-1.5 gap-y-1"><span><b>资料收录：</b>${escapeHtml(total)} 集 · <b>播期：</b>${escapeHtml(broadcast)} ·</span> ${tmdbMetaHtml}</div>
         ${ev.review_resolution?.all_distinct_retained ? '<div class="text-xs text-emerald-600">同集独立版本已保留，无需作为重复副本处理。</div>' : ''}
         ${mpPackHtml}
-        <div class="text-xs break-all"><b>源端：</b>${escapeHtml(srcDisplayPath)}${typeof renderCd2DirJumpBtn === 'function' ? renderCd2DirJumpBtn(srcJumpPath, '直达源目录') : ''}</div>
-        <div class="text-xs break-all"><b>归档目标：</b>${escapeHtml(arcDisplayPath)}（目标路径不代表已经归档）${typeof renderCd2DirJumpBtn === 'function' ? renderCd2DirJumpBtn(arcJumpPath, '直达归档目录', arcJumpHint) : ''}</div>
+        <div class="text-xs break-all"><b>源端：</b>${escapeHtml(srcDisplayPath)}${typeof renderCd2DirJumpBtn === 'function' ? renderCd2DirJumpBtn(cd2Targets.srcPath, cd2Targets.srcLabel, cd2Targets.srcHint) : ''}</div>
+        <div class="text-xs break-all"><b>归档目标：</b>${escapeHtml(arcDisplayPath)}（目标路径不代表已经归档）${typeof renderCd2DirJumpBtn === 'function' ? renderCd2DirJumpBtn(cd2Targets.arcPath, cd2Targets.arcLabel, cd2Targets.arcHint) : ''}</div>
         ${renderDoubanLookup(lookup, fusion.douban_id, tmdbVerified)}
         ${extrasSmartHtml}
         ${detailForceActionHtml}
