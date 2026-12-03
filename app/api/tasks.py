@@ -647,6 +647,17 @@ async def _apply_in_place_recalculate(
             tmdb = TMDBClient()
             source_absent_closed = False
             try:
+                previous_conflict = _safe_json(rec.conflict_json, {})
+                if previous_conflict.get("kind") == "post_download_content":
+                    from app.services.post_download_review import review_after_download
+                    outcome = await review_after_download(db, rec, cd2_client=cd2, mp_client=mp)
+                    current_evidence = _safe_json(rec.evidence_json, {})
+                    if outcome.get("ok"):
+                        current_evidence.pop("last_remote_recheck_error", None)
+                    else:
+                        current_evidence["last_remote_recheck_error"] = outcome.get("reason") or "补缺后复核未完成"
+                    rec.evidence_json = json.dumps(current_evidence, ensure_ascii=False)
+                    return bool(outcome.get("ok"))
                 res = await run_inspection(
                     task_id=rec.task_id,
                     source_path=rec.show_path,

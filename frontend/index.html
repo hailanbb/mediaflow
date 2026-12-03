@@ -5003,6 +5003,7 @@
       } else if (currentCategory === 'anomaly' || currentCategory === 'already_archived') {
         if (selectAllLabel) selectAllLabel.textContent = "全选当前异常";
         batchContainer.innerHTML = `
+          <button type="button" onclick="smartRecheckSelectedAnomalies(this)" class="px-3 py-1.5 rounded-lg bg-blue-600 text-white text-xs">智能核对所选</button>
           <button type="button" onclick="startAnomalyReviewQueue()" class="px-3 py-1.5 rounded-lg bg-indigo-600 text-white text-xs">逐项核对所选</button>
           <button type="button" onclick="holdSelectedAnomalies(this)" class="px-3 py-1.5 rounded-lg border text-xs">所选暂不处理</button>
           <div role="tablist" aria-label="异常分类清单" class="inline-flex flex-wrap items-center gap-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 p-1">
@@ -7264,6 +7265,47 @@
       }
       const activeBtn = document.querySelector(`#batchActionContainer [role="tab"][data-gap-tab="${currentGapView}"]`);
       if (activeBtn) activeBtn.focus();
+    }
+
+    let anomalySmartRecheckBusy = false;
+    async function smartRecheckSelectedAnomalies(btn) {
+      if (anomalySmartRecheckBusy || !currentTaskId || btn?.disabled) return;
+      const taskId = currentTaskId;
+      const task = taskList.find(t => t.id === taskId);
+      if (['running', 'paused', 'stopping'].includes(task?.status)) { alert('请在初检结束后核对'); return; }
+      const ids = [...new Set(Array.from(document.querySelectorAll('input[name="itemCheck"]:checked:not(:disabled)')).map(el => el.value))];
+      if (!ids.length) { alert('请先勾选需要核对的异常剧季'); return; }
+      const oldText = btn.textContent;
+      anomalySmartRecheckBusy = true;
+      btn.disabled = true;
+      let completed = 0, receipt;
+      const failures = [];
+      try {
+        for (const id of ids) {
+          if (currentTaskId !== taskId) break;
+          const item = findItemByRecordId(id);
+          const records = [...new Set([id, ...(item?.raw?.participating_record_ids || []), ...(item?.associatedRecords || []).map(r => r.id)])];
+          btn.textContent = `正在核对 ${completed + failures.length + 1}/${ids.length}`;
+          try {
+            receipt = await api(`/api/tasks/${taskId}/recalculate`, {method:'POST', body:JSON.stringify({record_ids:records, fetch_remote:true})});
+            if (receipt.ok === false || receipt.remote_failures?.length) failures.push(item?.show || id);
+            else completed += 1;
+          } catch (e) {
+            failures.push(`${item?.show || id}：${e.message}`);
+            break;
+          }
+        }
+        const result = `核对完成 ${completed} 季，未完成 ${failures.length} 季，未执行 ${ids.length - completed - failures.length} 季。完成核对的条目按最新证据重新分流。`;
+        if (task) task._seasonsLoaded = false;
+        try {
+          await loadTasks();
+          if (currentTaskId === taskId) await selectTask(taskId);
+          alert(result + (failures.length ? '\n' + failures.join('；') : ''));
+        } catch (e) { alert(result + ` 列表刷新失败，请刷新查看回执：${e.message}`); }
+      } finally {
+        anomalySmartRecheckBusy = false;
+        if (btn.isConnected) { btn.disabled = false; btn.textContent = oldText; }
+      }
     }
 
     async function recheckSeasonEvidence(recordId, btn) {

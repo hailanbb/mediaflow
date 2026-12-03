@@ -79,9 +79,27 @@ async def read_archive_listing(client, path):
         raise
 
 
-def unresolved_files(files: list[dict], season: int, total: int | None) -> list[dict]:
+def unresolved_files(files: list[dict], season: int, total: int | None, period_evidence: dict | None = None) -> list[dict]:
     """不能把错季、不明视频或超号正片默认为整季包附赠内容。"""
     problems = []
+    period = period_evidence or {}
+    mapping = period.get('mapping') or {}
+    ordinals = period.get('ordinals') or {}
+    allowed_ordinals = set()
+    if period.get('is_segmented') and total:
+        try:
+            normalized_mapping = {int(k): [int(p) for p in parts] for k, parts in mapping.items()}
+            normalized_ordinals = {int(k): int(v) for k, v in ordinals.items()}
+            # 必须逐期对应实际资料段数，不能仅凭最大的流水集号放宽上限。
+            if (set(normalized_mapping) == set(range(1, total + 1))
+                    and set(normalized_ordinals.values()) == set(normalized_mapping)
+                    and all(parts and len(set(parts)) == len(parts) and all(p >= 0 for p in parts)
+                            and sum(v == number for v in normalized_ordinals.values()) == len(parts)
+                            for number, parts in normalized_mapping.items())
+                    and all(k > 0 for k in normalized_ordinals)):
+                allowed_ordinals = set(normalized_ordinals)
+        except (ValueError, TypeError, AttributeError):
+            allowed_ordinals = set()
     for item in files:
         if item.get('isDirectory') or not is_video_file(item['name']):
             continue
@@ -95,7 +113,9 @@ def unresolved_files(files: list[dict], season: int, total: int | None) -> list[
             reason = '文件季号不符'
         elif not parsed.episode_numbers:
             reason = '视频集号无法识别'
-        elif total and any(ep > total for ep in parsed.episode_numbers):
+        elif total and any(ep > total and not (
+                parsed.segment_part is None and ep in allowed_ordinals
+            ) for ep in parsed.episode_numbers):
             reason = '正片集号超出本季总数，不能自动当作特辑'
         if reason:
             problems.append({'name': item['name'], 'reason': reason})
@@ -147,7 +167,7 @@ async def review_after_download(db, rec, *, cd2_client, mp_client=None) -> dict[
             if key in old_evidence:
                 evidence.setdefault(key, old_evidence[key])
         identity_blocking = bool((diag.conflict or {}).get('blocking'))
-        problems = unresolved_files(source_files, rec.season_number, diag.total_episodes) + nested_problems
+        problems = unresolved_files(source_files, rec.season_number, diag.total_episodes, evidence.get('period_evidence')) + nested_problems
         # 新增未识别视频等问题不能被“全齐”或初检的超号特辑容错掩盖。
         if problems:
             diag.status = 'identity_review'

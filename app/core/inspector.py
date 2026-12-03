@@ -1978,6 +1978,9 @@ async def run_inspection(
                                             f"归档库与媒体服务器 (Emby) 均确认第 S{season_num:02d} 季 0 集入库"
                                             f"（{inv_desc}），缺失全部 {total_eps} 集，已自动转入「缺集待补」。"
                                         )
+                                    elif (info.get("broadcast_evidence") or {}).get("status") in ("airing", "upcoming") and (info.get("broadcast_evidence") or {}).get("schedule_verified"):
+                                        status = "airing"
+                                        detail = f"本季已核实仍在连载或待播；{inv_desc}，附件留源，按播期继续跟踪。"
                                     else:
                                         status = "archive_check"
                                         detail = (

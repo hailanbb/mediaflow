@@ -20,6 +20,8 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.8 异常复核期段编号与连载附件分流", "cmd": [sys.executable, "tests/test_v268_anomaly_recheck.py"], "type": "python"},
+    {"name": "v2.6.8 智能核对所选与逐季回执", "cmd": ["node", "tests/test_v268_anomaly_recheck_frontend.js"], "type": "node"},
     {"name": "v2.6.7 整期文件与完整分段混合覆盖回归", "cmd": [sys.executable, "tests/test_v267_mixed_period_coverage.py"], "type": "python"},
     {"name": "v2.6.6 CloudDrive2 网页端真实路由参数与未创建/空壳目录智能降级回归", "cmd": [sys.executable, "tests/test_v266_cd2_deeplink_routing.py"], "type": "python"},
     {"name": "v2.6.5 归档分段与拆分版覆盖核验、同剧外层收敛及归并目标刮削刷新豁免回归", "cmd": [sys.executable, "tests/test_v265_segmented_clean_and_merge_nfo_drift.py"], "type": "python"},
