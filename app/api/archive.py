@@ -4261,6 +4261,12 @@ async def _verify_deferred_deleted_dirs_batch(
             log.info("父目录 %s 强刷后仍有 %d 个刚删剧根可见 (attempt %d)，短退避复核...", parent_dir, len(still_visible), attempt + 1)
 
         if not still_visible and not read_err_msg:
+            for it in items:
+                d_path = str(it.get("deleted_path") or "")
+                if d_path:
+                    await _reconcile_sibling_virtual_shell_records(
+                        db, d_path, exclude_record_id=str(it.get("season_record_id") or "")
+                    )
             continue
 
         reason_suffix = f"读取父目录核验失败 ({read_err_msg})" if read_err_msg else "源剧根空壳删除后仍可见"
@@ -4311,6 +4317,78 @@ async def _verify_deferred_deleted_dirs_batch(
                 }
             )
     return failures
+
+
+async def _reconcile_sibling_virtual_shell_records(
+    db: AsyncSession,
+    deleted_show_path: str,
+    *,
+    exclude_record_id: str = "",
+) -> list[str]:
+    """当源剧根空壳已强读确认物理移除后，同步收敛同剧根下其余仅剩虚拟外层外壳的已归档季记录。"""
+    norm_deleted = posixpath.normpath(deleted_show_path.rstrip("/")) if deleted_show_path else ""
+    if not norm_deleted:
+        return []
+    sib_rows = list(
+        (
+            await db.scalars(
+                select(SeasonRecord).where(
+                    SeasonRecord.show_path == deleted_show_path,
+                    SeasonRecord.status == "already_archived",
+                )
+            )
+        ).all()
+    )
+    closed_ids: list[str] = []
+    for sib in sib_rows:
+        if sib.id == exclude_record_id or int(sib.local_episode_count or 0) > 0:
+            continue
+        if posixpath.normpath((sib.show_path or "").rstrip("/")) != norm_deleted:
+            continue
+        try:
+            sib_ev = json.loads(sib.evidence_json or "{}")
+            if not isinstance(sib_ev, dict):
+                sib_ev = {}
+        except Exception:
+            sib_ev = {}
+        if sib_ev.get("source_root_preservation") or sib_ev.get("source_cleanup_auxiliary"):
+            continue
+        dual_sib = sib_ev.get("dual_archive_info") if isinstance(sib_ev.get("dual_archive_info"), dict) else {}
+        arc_eps_sib = {
+            int(x) for x in ((dual_sib or {}).get("archived_episodes") or []) if str(x).isdigit() and int(x) > 0
+        }
+        if sib.total_episodes and sib.total_episodes > 0 and not (set(range(1, sib.total_episodes + 1)) <= arc_eps_sib):
+            continue
+        sib_ev["source_root_cleanup"] = {
+            "cleaned": True,
+            "status": "cleaned",
+            "reason": "同剧源外层空壳已随其他季清源一并移除",
+            "retained_items": [],
+            "migrated_assets": [],
+        }
+        sib.evidence_json = json.dumps(sib_ev, ensure_ascii=False)
+        sib.status = "cleaned_redundant"
+        sib.status_detail = "本季已清理，剧集外层已随同剧其他季一并移除；归档已保留"
+        db.add(
+            OperationLog(
+                task_id=sib.task_id,
+                season_record_id=sib.id,
+                action="clean_source_redundant",
+                status="completed",
+                detail_json=json.dumps(
+                    {
+                        "show": sib.show_name,
+                        "season": sib.season_number,
+                        "deleted_path": sib.season_path,
+                        "shell_cleaned": True,
+                        "receipt": sib.status_detail,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        )
+        closed_ids.append(sib.id)
+    return closed_ids
 
 
 def _compact_single_clean_source_error(raw_msg: str, label: str) -> str:
@@ -4576,6 +4654,11 @@ async def _clean_source_redundant_impl(
                     is_ignorable_junk_or_scrape_temp,
                     is_standard_scrape_asset,
                 )
+                from app.core.episode_parser import is_slot_eligible_derivative
+                from app.core.segments import (
+                    count_effective_segmented_units,
+                    is_story_arc_episode_title_part,
+                )
 
                 src_video_eps: set[int] = set()
                 src_subs: list[dict] = []
@@ -4612,7 +4695,9 @@ async def _clean_source_redundant_impl(
                         )
                         if is_distinct_known_content and int(sf.get("size") or 0) > 0:
                             src_unique_content_videos.append((sf, p_sf.content_unit_key))
-                        elif _verified_video(p_sf, rec.season_number) and not segment_number(sf_name):
+                        elif _verified_video(p_sf, rec.season_number) and (
+                            not segment_number(sf_name) or is_story_arc_episode_title_part(sf_name)
+                        ):
                             src_video_eps.update(p_sf.episode_numbers)
                         else:
                             unrecognized_videos.append(sf)
@@ -4637,10 +4722,53 @@ async def _clean_source_redundant_impl(
                     if is_video_file(tf_name):
                         p_tf = parse_episode(tf_name, tf.get("path", ""), tf.get("size", 0))
                         target_content_keys.add(p_tf.content_unit_key)
-                        if _verified_video(p_tf, rec.season_number) and not segment_number(tf_name):
-                            target_video_eps.update(p_tf.episode_numbers)
+                        if (
+                            _verified_video(p_tf, rec.season_number)
+                            and (not segment_number(tf_name) or is_story_arc_episode_title_part(tf_name))
+                        ) or (
+                            p_tf.file_size_bytes > 0
+                            and p_tf.season_number in (None, rec.season_number)
+                            and is_slot_eligible_derivative(p_tf)
+                        ):
+                            target_video_eps.update(
+                                e for e in p_tf.episode_numbers if isinstance(e, int) and e > 0
+                            )
                     elif is_subtitle_file(tf_name):
                         target_sub_sizes[tf_name.casefold()] = tf.get("size")
+
+                if rec.total_episodes and rec.total_episodes > 0 and target_files:
+                    arc_unit_check = count_effective_segmented_units(target_files, rec.season_number)
+                    if (
+                        arc_unit_check.get("contiguous")
+                        and not arc_unit_check.get("has_incomplete")
+                        and arc_unit_check.get("has_paired_parts")
+                        and int(arc_unit_check.get("unit_count") or 0) >= int(rec.total_episodes)
+                    ):
+                        target_video_eps.update(range(1, int(rec.total_episodes) + 1))
+                    elif not (set(range(1, rec.total_episodes + 1)) <= target_video_eps):
+                        sf_clean = (
+                            cleanup_evidence.get("source_fusion")
+                            if isinstance(cleanup_evidence.get("source_fusion"), dict)
+                            else {}
+                        )
+                        dual_clean = (
+                            cleanup_evidence.get("dual_archive_info")
+                            if isinstance(cleanup_evidence.get("dual_archive_info"), dict)
+                            else {}
+                        )
+                        db_tot_clean = int((sf_clean or {}).get("douban_total") or 0)
+                        persisted_arc_eps = {
+                            int(x)
+                            for x in ((dual_clean or {}).get("archived_episodes") or [])
+                            if str(x).isdigit() and int(x) > 0
+                        }
+                        if (
+                            bool((sf_clean or {}).get("is_split_edition"))
+                            and db_tot_clean > 0
+                            and set(range(1, db_tot_clean + 1)) <= target_video_eps
+                            and set(range(1, int(rec.total_episodes) + 1)) <= persisted_arc_eps
+                        ):
+                            target_video_eps.update(range(1, int(rec.total_episodes) + 1))
 
                 # 核验 A: 源端若含有无法识别集号的正片视频，绝对拦截删除（源集数与记录不变）
                 if unrecognized_videos:
@@ -4807,6 +4935,10 @@ async def _clean_source_redundant_impl(
                         "show_name": rec.show_name,
                         "season_number": rec.season_number,
                     })
+                elif shell_cleaned and show_path:
+                    await _reconcile_sibling_virtual_shell_records(
+                        db, show_path, exclude_record_id=rec.id
+                    )
 
                 success_count += 1
                 rec.status = "cleaned_redundant"

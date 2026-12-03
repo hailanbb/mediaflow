@@ -302,6 +302,79 @@ def _directory_inventory_snapshot(files):
                    for f in files), key=lambda f: (f["path"], f["id"]))
 
 
+def _is_benign_target_scrape_drift(
+    inventory_path: str,
+    expected: list[dict[str, Any]],
+    current: list[dict[str, Any]],
+    plan: dict[str, Any],
+) -> bool:
+    """判断目标规范目录的快照差异是否100%源于媒体服务器后台刮削刷新（如 .nfo / 海报重写或 UUID 临时文件消长）。
+
+    严格安全边界：
+    1. 仅适用于保留不删的目标主目录树（source_target_show_path 及其子目录），旧源目录（merge_from_show_paths / directories_to_clean）保持 100% 严格校验；
+    2. 任何视频、字幕、压缩包、STRM、子目录的新增/缺失/属性变化一律返回 False（严格阻断）；
+    3. 任何与本次计划迁入目标路径（target_path）或去重参照路径（replaced_by_path）发生路径重合的变更一律返回 False。
+    """
+    inv_norm = normalize_dir_path(inventory_path)
+    target_show_norm = normalize_dir_path(plan.get("source_target_show_path") or "")
+    if not inv_norm or not target_show_norm:
+        return False
+    if not (inv_norm == target_show_norm or inv_norm.startswith(target_show_norm + "/")):
+        return False
+    old_norms = {normalize_dir_path(x) for x in (plan.get("merge_from_show_paths") or []) if x}
+    clean_dir_norms = {normalize_dir_path(x) for x in (plan.get("directories_to_clean") or []) if x}
+    if any(inv_norm == o or inv_norm.startswith(o + "/") for o in old_norms):
+        return False
+    if inv_norm in clean_dir_norms:
+        return False
+
+    before = {f["path"]: f for f in expected}
+    after = {f["path"]: f for f in current}
+    if len(before) != len(expected) or len(after) != len(current):
+        return False
+
+    protected_cf = (
+        {normalize_dir_path(m.get("target_path") or "").casefold() for m in (plan.get("files_to_move") or []) if m.get("target_path")}
+        | {normalize_dir_path(a.get("target_path") or "").casefold() for a in (plan.get("assets_to_preserve") or []) if a.get("target_path")}
+        | {normalize_dir_path(c.get("replaced_by_path") or "").casefold() for c in (plan.get("collision_dedup_items") or []) if c.get("replaced_by_path")}
+        | {
+            normalize_dir_path(x.get("source_path") or "").casefold()
+            for x in [*(plan.get("junk_files_to_clean") or []), *(plan.get("redundant_scrape_to_clean") or [])]
+            if x.get("source_path")
+        }
+    )
+
+    def _is_target_scrape_sidecar(entry: dict[str, Any]) -> bool:
+        if entry.get("isDirectory"):
+            return False
+        fname = str(entry.get("name") or "").strip()
+        if not fname or is_video_file(fname) or is_subtitle_file(fname):
+            return False
+        ext = posixpath.splitext(fname)[1].lower()
+        if ext in {".strm", ".zip", ".rar", ".7z", ".tar", ".gz"}:
+            return False
+        return bool(
+            _is_ignorable_junk_file(fname)
+            or is_standard_scrape_asset(fname)
+            or ext in {".nfo", ".xml", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".svg"}
+        )
+
+    added = set(after) - set(before)
+    removed = set(before) - set(after)
+    changed = {p for p in (set(before) & set(after)) if before[p] != after[p]}
+    if not (added or removed or changed):
+        return True
+    if any(p.casefold() in protected_cf for p in (added | removed | changed)):
+        return False
+    if any(not _is_target_scrape_sidecar(after[p]) for p in added):
+        return False
+    if any(not _is_target_scrape_sidecar(before[p]) for p in removed):
+        return False
+    if any(not (_is_target_scrape_sidecar(before[p]) and _is_target_scrape_sidecar(after[p])) for p in changed):
+        return False
+    return True
+
+
 def _directory_inventory_difference(expected, current):
     """仅解释严格快照差异，不以数量相同或同名后缀交换放宽核验。"""
     before = {f["path"]: f for f in expected}
@@ -1365,11 +1438,16 @@ async def build_directory_merge_plan(
         else:
             block_reasons.append("旧目录无可执行的迁移或空目录收尾动作，请核查残留文件后重试")
 
-    # 若主季尚未填充前缀信息（例如单季目录为空）
+    # 若主季尚未填充前缀信息（例如无旧源季迁入本季，或仅执行归档库异名改名/仅保存指向）
     if primary_season not in per_season_prefixes:
         target_season_dir = f"{final_src_target}/Season {primary_season}"
         target_exists = any(e.get("isDirectory") and e.get("name") == f"Season {primary_season}" for e in target_root_files)
-        t_files_raw = await read_inventory(target_season_dir) if target_exists else []
+        # 仅轻量读取用于前缀样本展示，不将未发生任何文件迁入的目标季目录写入 inventory_snapshots
+        t_files_raw = (
+            await list_files_robust(cd2_client, target_season_dir, force_refresh=False)
+            if (target_exists and merge_from_show_paths)
+            else []
+        )
         t_names = [f["name"] for f in t_files_raw if not f.get("isDirectory")]
         chosen_p, p_samples, p_basis = select_prefix_with_basis(
             t_names, season_number=primary_season, canonical_title=target_clean_name, selected_prefix=selected_prefix
@@ -1405,6 +1483,18 @@ async def build_directory_merge_plan(
         ev = json.loads(rec0.evidence_json or "{}") if getattr(rec0, "evidence_json", None) else {}
         b_ev = ev.get("broadcast_evidence") or {}
         is_airing = bool(rec0.status == "airing" or b_ev.get("status") in ("airing", "upcoming"))
+
+    # 若源端无任何待归并旧目录且无源端文件/空壳清理动作（如纯归档库异名改名或仅保存指向），无需持有源目标目录快照
+    if (
+        not merge_from_show_paths
+        and not files_to_move
+        and not collision_dedup_items
+        and not assets_to_preserve
+        and not directories_to_clean
+        and not junk_files_to_clean
+        and not redundant_scrape_to_clean
+    ):
+        inventory_snapshots = {}
 
     plan_id = f"plan_merge_{uuid4().hex[:12]}"
     plan = {
@@ -1556,11 +1646,14 @@ async def execute_directory_merge(
         if snapshot.get("modified") and current.get("modified") and str(current["modified"]) != str(snapshot["modified"]):
             raise RuntimeError(f"文件修改时间已变化，请更新归并预览: {path}")
 
-    # 包含目录条目，防止预览后的新增季/附件被遗漏后仍假报整组完成。
+    # 包含目录条目，防止预览后的新增季/附件被遗漏后仍假报整组完成；目标规范目录豁免无碰撞的后台刮削刷新。
     for inventory_path, snapshot in (plan.get("inventory_snapshots") or {}).items():
         current = await list_files_robust(cd2, inventory_path, force_refresh=True)
         current_snapshot = _directory_inventory_snapshot(current)
         if current_snapshot != snapshot:
+            if _is_benign_target_scrape_drift(inventory_path, snapshot, current_snapshot, plan):
+                log.info("目标目录仅发生无碰撞刮削元数据刷新，放行继续归并: %s", inventory_path)
+                continue
             difference = _directory_inventory_difference(snapshot, current_snapshot)
             raise RuntimeError(f"目录文件已变化，请更新归并预览: {inventory_path}；{difference}")
     if plan.get("align_only"):

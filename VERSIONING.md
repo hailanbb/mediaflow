@@ -1,5 +1,11 @@
 # MediaFlow 版本管理
 
+## v2.6.5（2026-12-03）
+
+- **归档分段与拆分版全季覆盖核验对齐及同剧外层外壳联动收敛**　定位《一年一度喜剧大赛 (2021) `[tmdbid=136503]`》S01（及《灿烂的市集 `[tmdbid=298626]`》S01）在初检已核实 `24/24` 集归档齐全，执行清理时却报「归档目录已无法核实全季覆盖」的根因：`_clean_source_redundant_impl` 仅统计非分段单集文件，未与 `inspector.py` 对齐 `count_effective_segmented_units`（按期号 `PartA+PartB` / `Part1+Part2` 成对折算等效集数）、跨集叙事副标题 `Part` 识别、槽位衍生正片以及双源 `is_split_edition` 整期覆盖口径。现统一双端覆盖核验，并在源剧根空壳物理移除确认后自动将同剧下其余无源文件的虚拟外层季记录（如 S02）一并收敛结案，消除重复点击。归档分段残缺或总数不足时仍严格阻断删源。
+- **目录归并无关源季免快照与目标规范目录刮削刷新豁免**　定位《乘风 (2020) `[tmdbid=104716]`》异名目录确认并合并时报 `Season 6` `.nfo（文件标识、修改时间）` 变化的根因：源端仅有单一目录、仅执行归档库旧异名目录原地重命名时，预览为提取前缀样本仍对未参与迁移的 `Season 6` 采集了全文件快照，被 Emby 后台定时重写 `.nfo` 触发误拦截。现对无源端迁移／清理动作的纯归档改名或仅保存指向计划不再持有源目录快照，未发生文件迁入的目标季轻量读取不入快照；同时在多源合并中新增 `_is_benign_target_scrape_drift`，对保留不删的目标规范目录豁免无路径碰撞的 `.nfo / .xml / 海报` 刮削重写与 UUID 临时文件消长，而目标视频／字幕／子目录变动、目标重名碰撞及旧源目录快照漂移一律维持严格阻断。
+- **验收与方案同步**　新增 `tests/test_v265_segmented_clean_and_merge_nfo_drift.py` 并注册至 `tests/run_all_tests.py`，联同 `p0_probe`、`test_v2555_merge_guards`、`test_v2539_directory_merge`、`test_v2560_source_root`、`test_v260_archive_plans` 及前端契约审计全量通过；同步升级《MediaFlow待复核清理模块需求与交互方案》至 `v2.6.5`。
+
 ## v2.6.4（2026-12-02）
 
 - **媒体整理修复自动透传目录级刮削与分类子目录策略**　定位手动整理修复入库剧集未生成 `.nfo` 与缩略图的根因：MoviePilot `v2.15.6` 上游 `ManualTransferItem` 将 `scrape` 默认定义为 `False`（未传时强制跳过刮削，不会继承目录设置中的 `scraping: true`）。现升级 `preview_repair_item`、`execute_repair_plans` 与 `build_mp_manual_transfer_payload`，从 `/api/v1/transfer/manual/target-path` 返回值中同步提取并透传 `scrape`、`library_type_folder`、`library_category_folder`，使修复整理入库的元数据刮削与原生自动整理保持完全一致。
