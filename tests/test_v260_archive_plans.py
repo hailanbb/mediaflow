@@ -88,6 +88,12 @@ class ConfirmedPlanTests(unittest.IsolatedAsyncioTestCase):
         req = archive._ArchiveRequest(season_record_ids=["r"])
         prev = (await archive.clean_duplicates_preview(req, self.db)).previews[0]
         self.assertTrue(prev.can_clean, prev)
+        confirmed = await archive.media_plans.load_plan(self.db, prev.plan_id, "clean_preview")
+        confirmed.pop("rules_version")
+        with patch.object(archive.media_plans, "load_plan", return_value=confirmed):
+            blocked = await archive.clean_duplicates(req.model_copy(update={"plan_id": prev.plan_id}), self.db)
+        self.assertEqual(blocked.outcome, "skipped")
+        self.assertFalse(self.disk.delete_calls)
         self.assertFalse((await archive.clean_duplicates(req, self.db)).ok)
         self.disk.entries[self.src].append(self.file("A.S01E01.2160p.mkv", "high", 200))
         res = await archive.clean_duplicates(req.model_copy(update={"plan_id": prev.plan_id}), self.db)

@@ -31,7 +31,7 @@ from app.core.episode_parser import (
     parse_episode,
 )
 
-REVIEW_RULES_VERSION = "v2.5.54"
+REVIEW_RULES_VERSION = "v2.6.11"
 
 # 视频与伴生正则
 MEDIA_REGEX = re.compile(
@@ -716,6 +716,9 @@ def generate_review_clean_plan(
             if isinstance(e, int) and e > 0:
                 kept_video_eps.add(e)
 
+    historical_regular_names = sorted(
+        name for name in (verified_deleted_video_names or ()) if parse_episode(name).content_kind == "regular"
+    )
     for f in files:
         if f.get("isDirectory"):
             continue
@@ -733,7 +736,7 @@ def generate_review_clean_plan(
 
         matched_deleted = [v for v in to_delete if MEDIA_REGEX.search(v.get("name", "")) and companion_matches_video(f_name, v.get("name", ""))]
         matched_kept = [v for v in to_keep if companion_matches_video(f_name, v.get("name", ""))]
-        historical_parent = next((v for v in sorted(verified_deleted_video_names or ()) if companion_matches_video(f_name, v)), "")
+        historical_parent = next((v for v in historical_regular_names if companion_matches_video(f_name, v)), "")
 
         if is_scrape:
             if matched_kept:

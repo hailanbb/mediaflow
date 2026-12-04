@@ -77,6 +77,18 @@ async function main() {
   assert.equal(writes[0].input.plan_id,'plan-new');
   assert.deepEqual(writes[0].input.season_record_ids,['new']);
 
+  await ctx.openCleanPreview('new');
+  const messages = [];
+  let cleanupResult;
+  ctx.api = async () => ({ok:false, outcome:'partial', message:'部分执行', warnings:['一','二','<三>']});
+  ctx.runBatchPipeline = async options => {
+    cleanupResult = await options.processItem(options.items[0], 0, 1, s => messages.push(s));
+  };
+  await ctx.confirmCleanFromPreview();
+  assert.equal(cleanupResult.partial, true);
+  assert.equal(cleanupResult.skipped, false);
+  assert(messages.some(s => s.includes('查看全部 3 项提醒') && s.includes('&lt;三&gt;')));
+
   const root={show_path:'/src/样本',season_paths:['/src/样本/S01'],files:[{path:'/src/样本/poster.jpg',size:35}],total_size_bytes:35};
   const plan=ctx.renderBatchDiscardPreview({message:'已预览',items:[],show_roots:[root]});
   assert(plan.includes('poster.jpg') && plan.includes('1 个剧集外层') && plan.includes('35 B'));

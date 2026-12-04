@@ -51,6 +51,7 @@ class ParsedEpisode:
         kind_labels = {
             "regular": "正片",
             "vlog": "Vlog/日记",
+            "kids": "萌娃当家／儿童衍生版",
             "extra_ep": "加更/加码",
             "pure": "纯享版",
             "pilot": "先导/超前",
@@ -113,6 +114,7 @@ _SEGMENT_PART_PATTERN = re.compile(
     re.IGNORECASE,
 )
 _CONTENT_KIND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("kids", re.compile(r"萌娃当家|S\d{1,2}[._ -]?E\d+[._ -]+Kids(?=[._ -]|$)", re.IGNORECASE)),
     ("vlog", re.compile(r"(?:^|[\s._\-\(\[（])(?:Vlog|Diary)(?:$|[\s._\-\)\]）\d])|(?:旅行日记|日记|VLOG)", re.IGNORECASE)),
     ("extra_ep", re.compile(r"(?:加更(?:版|期)?|加播(?:版|期)?|加码(?:版)?|福利局|(?<![a-zA-Z])Plus(?![a-zA-Z])|(?<![a-zA-Z])EX\d*(?![a-zA-Z])|偏爱投递|投递|Deliver|饭局|请吃饭)", re.IGNORECASE)),
     ("pure", re.compile(r"(?:纯享(?:版)?|(?<![a-zA-Z])Pure(?![a-zA-Z]))", re.IGNORECASE)),
@@ -127,6 +129,7 @@ _CONTENT_KIND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 # 专用于双 SxxExx 之间（剥离剧名后）提取纯中文明确衍生标记，避免误吸英文片名中的 Live/Watch/Special 等词
 _CJK_MID_KIND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("kids", re.compile(r"萌娃当家")),
     ("vlog", re.compile(r"(?:旅行日记|日记)")),
     ("extra_ep", re.compile(r"(?:加更(?:版|期)?|加播(?:版|期)?|加码(?:版)?|福利局|偏爱投递|投递|饭局|请吃饭)")),
     ("pure", re.compile(r"纯享(?:版)?")),

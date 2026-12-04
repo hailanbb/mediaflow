@@ -9101,6 +9101,7 @@
 
       let successCount = 0;          // 成功季数
       let unverifiedSeasonCount = 0; // 仅含在途待核验的季数
+      let partialCount = 0;
       let skippedCount = 0;          // 暂缓/跳过季数
       let cancelledCount = 0;        // 已取消季数
       let failCount = 0;             // 失败季数
@@ -9151,13 +9152,13 @@
                   submittedTorrents += res.submitted_count;
                 } else if (res.submitted && Array.isArray(res.submitted)) {
                   submittedTorrents += res.submitted.length;
-                } else {
-                  submittedTorrents += 1;
                 }
                 if (res.unverified_count) {
                   unverifiedTorrents += res.unverified_count;
                 }
               }
+            } else if (res && res.partial) {
+              partialCount++;
             } else if (res && res.skipped) {
               skippedCount++;
             } else if (res && res.cancelled) {
@@ -9209,19 +9210,20 @@
       appendLog(`<div class="pt-2 border-t border-slate-800 text-xs font-bold text-slate-300">` +
         `[${getNowTimestamp()}] 🏁 流水线执行结束${cancelText}: 成功 <span class="text-emerald-400">${successCount}</span> 季${torrentNote} | ` +
         (unverifiedSeasonCount > 0 ? `待核验 <span class="text-amber-400">${unverifiedSeasonCount}</span> 季 | ` : '') +
+        (partialCount ? `部分执行 <span class="text-amber-400">${partialCount}</span> 季 | ` : '') +
         `暂缓 <span class="text-amber-400">${skippedCount}</span> 季 | ` +
         (cancelledCount > 0 ? `已取消 <span class="text-slate-400">${cancelledCount}</span> 季 | ` : '') +
         `失败 <span class="text-rose-400">${failCount}</span> 季 / 共 ${items.length} 季</div>`);
 
       if (dlProgressSubtitle) {
         dlProgressSubtitle.textContent = session.isCancelled
-          ? `已停止派发，已发出项目结果已确认: 成功 ${successCount} 季${torrentNote}, 失败 ${failCount} 季`
-          : `流水线执行已完结: 成功 ${successCount} 季${unverifiedSeasonCount > 0 ? `(另有 ${unverifiedSeasonCount} 季在途待核验)` : ''}${torrentNote}, 失败 ${failCount} 季`;
+          ? `已停止派发，已发出项目结果已确认: 成功 ${successCount} 季${torrentNote}${partialCount ? `，部分执行 ${partialCount} 季` : ''}${skippedCount ? `，暂缓 ${skippedCount} 季` : ''}, 失败 ${failCount} 季`
+          : `流水线执行已完结: 成功 ${successCount} 季${unverifiedSeasonCount > 0 ? `(另有 ${unverifiedSeasonCount} 季在途待核验)` : ''}${torrentNote}${partialCount ? `，部分执行 ${partialCount} 季` : ''}${skippedCount ? `，暂缓 ${skippedCount} 季` : ''}, 失败 ${failCount} 季`;
       }
       if (currentItemText) {
         currentItemText.textContent = session.isCancelled
           ? `已中止 (有效完成 ${successCount + unverifiedSeasonCount}/${items.length} 季)`
-          : `全部完成 (${successCount + unverifiedSeasonCount}/${items.length} 季)`;
+          : `已处理 ${completedCount}/${items.length} 季`;
       }
       if (dlProgressFooterHint) {
         dlProgressFooterHint.textContent = session.isCancelled
@@ -9637,8 +9639,15 @@
               appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 清理成功: 【${escapeHtml(item.name)}】${escapeHtml(res.message || '已处理清单中的文件')}</span>`);
               return { success: true };
             } else {
-              appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 暂缓清理: 【${escapeHtml(item.name)}】${escapeHtml(res.message || '请更新清单')}</span>`);
-              return { success: false };
+              const partial = res.outcome === 'partial';
+              const skipped = res.outcome === 'skipped';
+              const label = partial ? '部分执行' : skipped ? '暂缓清理' : '清理失败';
+              appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ${label}：【${escapeHtml(item.name)}】${escapeHtml(res.message || '请更新清单')}</span>`);
+              if (Array.isArray(res.warnings) && res.warnings.length > 2) {
+                const rows = res.warnings.map(w => `<li>${escapeHtml(w)}</li>`).join('');
+                appendLog(`<details><summary>查看全部 ${res.warnings.length} 项提醒</summary><ul>${rows}</ul></details>`);
+              }
+              return { partial, skipped };
             }
           } catch (err) {
             appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 清理失败: 【${escapeHtml(item.name)}】${escapeHtml(err.message)}</span>`);

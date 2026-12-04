@@ -35,7 +35,7 @@ from app.services.source_presence import source_entry, record_source_absent
 from app.core import batch_journal, media_plans
 from app.core.season_classifier import get_record_work_context
 from app.core.directory_merge import _directory_inventory_snapshot
-from app.core.review_engine import _strip_cd2_dup_suffix, compare_plan_fingerprints, generate_review_clean_plan
+from app.core.review_engine import REVIEW_RULES_VERSION, _strip_cd2_dup_suffix, compare_plan_fingerprints, generate_review_clean_plan
 from app.database import get_db
 from app.models.operation import OperationLog
 from app.models.season import SeasonRecord
@@ -3586,7 +3586,17 @@ async def reconcile_archive_season(
         await cd2.close()
 
 
-@router.post("/clean", response_model=StatusResponse)
+class CleanupResponse(StatusResponse):
+    outcome: str
+    warnings: list[str] = []
+
+
+def _cleanup_error(exc: Exception) -> str:
+    detail = str(exc).strip() or type(exc).__name__
+    return detail[:160]
+
+
+@router.post("/clean", response_model=CleanupResponse)
 async def clean_duplicates(
     body: _ArchiveRequest,
     db: AsyncSession = Depends(get_db),
@@ -3601,11 +3611,11 @@ async def clean_duplicates(
     5. 级联刷新任务统计 summary_json。
     """
     confirmed = await media_plans.load_plan(db, body.plan_id, "clean_preview")
-    if not confirmed or body.season_record_ids != [confirmed["season_record_id"]] or body.force_clean != confirmed["force_clean"]:
-        return StatusResponse(ok=False, message="清理计划已变化或过期，请更新预览")
+    if not confirmed or confirmed.get("rules_version") != REVIEW_RULES_VERSION or body.season_record_ids != [confirmed["season_record_id"]] or body.force_clean != confirmed["force_clean"]:
+        return CleanupResponse(ok=False, outcome="skipped", message="清理计划已变化或过期，请更新预览")
     lock = _RECOMMENDED_TASK_LOCKS.setdefault(confirmed["task_id"], asyncio.Lock())
     if lock.locked():
-        return StatusResponse(ok=False, message="该任务正在处理，请稍后更新预览")
+        return CleanupResponse(ok=False, outcome="skipped", message="该任务正在处理，请稍后更新预览")
     async with lock:
         path_locks = await _acquire_show_locks([confirmed["show_path"]])
         try:
@@ -3675,20 +3685,21 @@ async def _clean_duplicates_impl(
     skip_summary_refresh: bool = False,
 ) -> StatusResponse:
     if not body.season_record_ids:
-        return StatusResponse(ok=False, message="未选择任何项目")
+        return CleanupResponse(ok=False, outcome="skipped", message="未选择任何项目")
 
     stmt = select(SeasonRecord).where(SeasonRecord.id.in_(body.season_record_ids))
     result = await db.execute(stmt)
     records = list(result.scalars().all())
 
     if not records:
-        return StatusResponse(ok=False, message="未找到匹配的季度记录")
+        return CleanupResponse(ok=False, outcome="skipped", message="未找到匹配的季度记录")
 
     deleted_history = await _verified_deleted_names(db, [r.id for r in records])
     owns_cd2 = cd2_client is None
     cd2 = cd2_client or CloudDrive2Client()
     total_deleted_videos = 0
     total_deleted_orphans = 0
+    has_execution_error = False
     errors: list[str] = []
     affected_tasks: set[str] = set()
 
@@ -3728,7 +3739,8 @@ async def _clean_duplicates_impl(
             try:
                 all_files = await cd2.list_files(season_path, force_refresh=True)
             except Exception as e:
-                errors.append(f"{rec.show_name} S{rec.season_number:02d}: 列出网盘文件失败: {e}")
+                has_execution_error = True
+                errors.append(f"{rec.show_name} S{rec.season_number:02d}: 列出网盘文件失败: {_cleanup_error(e)}")
                 continue
 
             # 使用统一内容等价组算法生成复核清理计划（G01-G05）
@@ -3772,7 +3784,7 @@ async def _clean_duplicates_impl(
                 }
                 ev_cur["review_plan_preview"] = {
                     "plan_id": plan.get("plan_id") or "",
-                    "rules_version": plan.get("rules_version") or "v2.5.54",
+                    "rules_version": plan.get("rules_version") or REVIEW_RULES_VERSION,
                     "can_clean": False,
                     "to_delete_count": 0,
                     "all_distinct_retained": bool(plan.get("all_distinct_retained")),
@@ -3836,8 +3848,10 @@ async def _clean_duplicates_impl(
                     if int(matching.get("size") or 0) != int(original.get("size") or 0):
                         raise RuntimeError("同名文件内容已变化，需更新预览")
                     actual_path = matching["path"]
-                await cd2.delete_file(actual_path)
                 mutated_name_groups.add(group_key)
+                receipt = await cd2.delete_file(actual_path)
+                if not isinstance(receipt, dict) or not receipt.get("success"):
+                    raise RuntimeError("网盘未确认删除")
 
             # 1. 优先按顺序执行主视频删除
             for item in video_items:
@@ -3850,8 +3864,9 @@ async def _clean_duplicates_impl(
                     total_deleted_videos += 1
                     log.info("已安全清理冗余视频: %s (%s)", fname, item.get("reason", ""))
                 except Exception as de:
+                    has_execution_error = True
                     failed_items.append(fpath)
-                    errors.append(f"删除视频 {fname} 失败: {str(de)[:100]}")
+                    errors.append(f"删除视频 {fname} 失败: {_cleanup_error(de)}")
 
             # 提取成功删除视频的词干名 (stem)，伴生文件必须严格依附于已确认删除的主文件
             deleted_video_stems = {posixpath.splitext(posixpath.basename(p))[0] for p in deleted_video_paths}
@@ -3872,8 +3887,9 @@ async def _clean_duplicates_impl(
                     total_deleted_orphans += 1
                     log.info("已安全清理伴生文件: %s", fname)
                 except Exception as de:
+                    has_execution_error = True
                     failed_items.append(fpath)
-                    errors.append(f"删除伴生文件 {fname} 失败: {str(de)[:100]}")
+                    errors.append(f"删除伴生文件 {fname} 失败: {_cleanup_error(de)}")
 
             # 3. 若有实际删除发生，仅强读一次真实目录用于双向实物核验与状态诊断
             if deleted_files_this_season:
@@ -3963,7 +3979,7 @@ async def _clean_duplicates_impl(
                         ev_after = {}
                     ev_after["review_plan_preview"] = {
                         "plan_id": post_plan.get("plan_id") or "",
-                        "rules_version": post_plan.get("rules_version") or "v2.5.54",
+                        "rules_version": post_plan.get("rules_version") or REVIEW_RULES_VERSION,
                         "can_clean": bool(post_plan.get("can_clean")),
                         "to_delete_count": len(post_plan.get("to_delete") or []),
                         "all_distinct_retained": bool(post_plan.get("all_distinct_retained")),
@@ -4023,7 +4039,7 @@ async def _clean_duplicates_impl(
                         if missing_keep:
                             issue_desc.append(f"{len(missing_keep)}个保留文件缺失")
                         if failed_items:
-                            issue_desc.append(f"{len(failed_items)}个文件删除失败")
+                            issue_desc.append(f"{len(failed_items)} 个文件未确认删除或已保留")
                         new_detail = f"清理待核实: {', '.join(issue_desc)}"
                         op_status = "partial_success"
 
@@ -4071,11 +4087,19 @@ async def _clean_duplicates_impl(
 
     is_ok = not errors
 
-    msg = f"清理完成：成功删除 {total_deleted_videos} 个冗余视频，清理 {total_deleted_orphans} 个伴生孤儿文件"
+    if is_ok:
+        outcome, label = "completed", "核对完成"
+    elif total_deleted_videos or total_deleted_orphans:
+        outcome, label = "partial", "部分执行，仍需核对"
+    elif has_execution_error:
+        outcome, label = "failed", "清理未确认成功"
+    else:
+        outcome, label = "skipped", "本次暂缓"
+    msg = f"{label}。删除回执涉及 {total_deleted_videos} 个视频、{total_deleted_orphans} 个伴生文件"
     if errors:
         msg += f"，遇到 {len(errors)} 项提醒: {'; '.join(errors[:2])}"
 
-    return StatusResponse(ok=is_ok, message=msg)
+    return CleanupResponse(ok=is_ok, outcome=outcome, message=msg, warnings=errors)
 
 
 # ---------- 试跑预览与源端冗余清理 ----------
@@ -4090,7 +4114,7 @@ class CleanPreviewItem(BaseModel):
     to_keep: list[dict]
     to_delete: list[dict]
     plan_id: str = ""
-    rules_version: str = "v2.5.54"
+    rules_version: str = REVIEW_RULES_VERSION
     reclaimable_bytes: int = 0
     file_fingerprints: dict[str, dict[str, Any]] = {}
     deferred_files: list[dict] = []
@@ -4173,7 +4197,7 @@ async def clean_duplicates_preview(
             token = media_plans.new_plan_id()
             pending_plans.append((token, rec.task_id, {
                 "task_id": rec.task_id, "season_record_id": rec.id, "season_path": season_path,
-                "show_path": rec.show_path, "force_clean": body.force_clean,
+                "show_path": rec.show_path, "force_clean": body.force_clean, "rules_version": REVIEW_RULES_VERSION,
                 "file_fingerprints": plan.get("file_fingerprints") or {},
                 "to_keep": plan.get("to_keep") or [], "to_delete": plan.get("to_delete") or [],
             }))
@@ -4187,7 +4211,7 @@ async def clean_duplicates_preview(
                 to_keep=list(plan.get("to_keep", [])),
                 to_delete=list(plan.get("to_delete", [])),
                 plan_id=token,
-                rules_version=str(plan.get("rules_version", "v2.5.54")),
+                rules_version=str(plan.get("rules_version", REVIEW_RULES_VERSION)),
                 reclaimable_bytes=int(plan.get("reclaimable_bytes", 0)),
                 file_fingerprints=dict(plan.get("file_fingerprints") or {}),
                 deferred_files=list(plan.get("deferred_files") or []),
@@ -5855,7 +5879,7 @@ async def build_recommended_batch_plan(
                     "season_path": w.get("season_path") or "",
                     "airing_protected": bool(w.get("airing_protected")),
                     "plan_id": c_plan.get("plan_id") or "",
-                    "rules_version": c_plan.get("rules_version") or "v2.5.54",
+                    "rules_version": c_plan.get("rules_version") or REVIEW_RULES_VERSION,
                     "can_clean": bool(c_plan.get("can_clean")),
                     "all_distinct_retained": bool(c_plan.get("all_distinct_retained")),
                     "distinct_retention_note": str(c_plan.get("distinct_retention_note") or ""),
@@ -6010,7 +6034,7 @@ async def build_recommended_batch_plan(
         "ok": True,
         "plan_id": plan_id,
         "mode": mode,
-        "rules_version": "v2.5.54",
+        "rules_version": REVIEW_RULES_VERSION,
         "task_id": body.task_id,
         "created_at": datetime.now().isoformat(),
         "counts": {
@@ -6043,7 +6067,7 @@ async def build_recommended_batch_plan(
         "ok": True,
         "plan_id": plan_id,
         "mode": mode,
-        "rules_version": "v2.5.54",
+        "rules_version": REVIEW_RULES_VERSION,
         "task_id": body.task_id,
         "created_at": plan_payload["created_at"],
         "counts": plan_payload["counts"],
@@ -6156,7 +6180,7 @@ async def _run_recommended_batch_plan_locked(
     if not plan or plan.get("task_id") != body.task_id:
         raise HTTPException(status_code=404, detail="未找到匹配且有效的批量推荐处理计划，请重新生成预览")
 
-    if plan.get("rules_version") and plan["rules_version"] != "v2.5.54":
+    if plan.get("rules_version") and plan["rules_version"] != REVIEW_RULES_VERSION:
         return {"ok": False, "needs_repreview": True, "message": "处理规则已更新，请重新生成本批次预览；旧版计划不会继续执行"}
     _RECOMMENDED_BATCH_PLANS[body.plan_id] = plan
     if plan.get("inflight_step") or plan.get("requires_repreview"):

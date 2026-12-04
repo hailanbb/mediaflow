@@ -80,6 +80,20 @@ class ReviewRegression(unittest.TestCase):
         self.assertFalse(plan['to_delete'], plan)
         for f in files[1:]: self.assertFalse(classify_content_unit(f['name'])['is_regular'])
 
+    def test_kids_edition_and_its_artwork_are_independently_retained(self):
+        names = ['爸爸当家 - S05E01 - 爸爸当家.萌娃当家.Daddy.at.Home.S05E01.2026.mkv',
+                 'Daddy.at.Home.S05E01.Kids.1080p.mkv']
+        regular = file('Daddy.at.Home.S05E01.2160p.mkv')
+        self.assertTrue(classify_content_unit('Kids.In.The.Hall.S05E01.1080p.mkv')['is_regular'])
+        for name in names:
+            self.assertEqual(classify_content_unit(name)['content_kind'], 'kids')
+            thumb = file(name[:-4] + '-thumb.jpg')
+            for force in (False, True):
+                for videos in ([regular, file(name)], [regular]):
+                    plan = generate_review_clean_plan([*videos, thumb], 5, 1, force_clean=force,
+                                                      verified_deleted_video_names={name})
+                    self.assertEqual(plan['to_delete'], [])
+
     def test_part4_whole_middle_lower_audio_and_unknown_editions_are_distinct(self):
         names = ['Show.S01E01.mkv', 'Show.S01E01.Part4.mkv', 'Show.S01E01.Part12.mkv',
                  'Show.S01E01.中.mkv', 'Show.S01E01.下.mkv', 'Show.S01E01.国语.mkv',
@@ -217,6 +231,21 @@ class DatabaseRegression(unittest.TestCase):
                         cd2_client=disk, active_dl_paths_override=set(), skip_summary_refresh=True))
         self.assertFalse(res.ok)
         self.assertEqual(disk.deleted, [])
+
+    def test_partial_cleanup_reports_empty_error_and_preserves_failed_video_art(self):
+        self.season()
+        class PartialDisk(Disk):
+            async def delete_file(self, path):
+                if '720p' in path:
+                    raise TimeoutError()
+                return await super().delete_file(path)
+        disk = PartialDisk([file('Show.S01E01.2160p.mkv', 1000), file('Show.S01E01.1080p.mkv'),
+                            file('Show.S01E01.720p.mkv'), file('Show.S01E01.720p-thumb.jpg')])
+        result = immediate(archive._clean_duplicates_impl(archive._ArchiveRequest(season_record_ids=['s']),
+                           self.db, cd2_client=disk, active_dl_paths_override=set(), skip_summary_refresh=True))
+        self.assertEqual(result.outcome, 'partial')
+        self.assertIn('TimeoutError', result.message)
+        self.assertEqual([p.split('/')[-1] for p in disk.deleted], ['Show.S01E01.1080p.mkv'])
 
     def test_cd2_suffix_shrink_keeps_the_planned_stable_id(self):
         self.season()
