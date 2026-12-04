@@ -1239,6 +1239,8 @@ async def _run_task_reevaluate_impl(
     active_before = [r for r in all_rows if r.status not in terminal_statuses]
     before_counts = dict(Counter(r.status for r in active_before))
 
+    previous_statuses = {r.id: r.status for r in all_rows}
+    refreshed_ids = set()
     updated_count = 0
     preserved_handled = 0
     changes: list[dict[str, Any]] = []
@@ -1253,6 +1255,7 @@ async def _run_task_reevaluate_impl(
         prev_conflict = _safe_json(getattr(rec, "conflict_json", None), {})
         if await _apply_in_place_recalculate(db, rec, fetch_remote=req.fetch_remote):
             updated_count += 1
+            refreshed_ids.add(rec.id)
             new_conflict = _safe_json(getattr(rec, "conflict_json", None), {})
             if prev_status != rec.status or bool(prev_conflict.get("blocking")) != bool(new_conflict.get("blocking")):
                 changes.append(
@@ -1282,6 +1285,19 @@ async def _run_task_reevaluate_impl(
     after_counts = dict(Counter(r.status for r in active_after))
     task_summary = await refresh_task_summary(task_id, db)
     await db.commit()
+    from app.core.season_classifier import get_record_work_context, MODULE_LABELS
+    failure_by_id = {row['id']: row['error'] for row in remote_failures}
+    record_results = []
+    requested_rows = [r for r in all_rows if target_set and r.id in target_set]
+    for rec in requested_rows:
+        category = 'closed' if rec.status in terminal_statuses else str((await get_record_work_context(db, rec)).get('main_category') or 'anomaly')
+        record_results.append(dict(
+            id=rec.id, show_name=rec.show_name, season_number=rec.season_number,
+            before_status=previous_statuses[rec.id], after_status=rec.status,
+            category=category, category_label=MODULE_LABELS.get(category, '已结案'),
+            outcome='failed' if rec.id in failure_by_id else ('checked' if rec.id in refreshed_ids else 'skipped'),
+            detail=failure_by_id.get(rec.id) or rec.status_detail or '未取得新的判断依据',
+        ))
     expired_hint = ""
     for r in active_after:
         ev_r = _safe_json(getattr(r, "evidence_json", None), {})
@@ -1294,6 +1310,7 @@ async def _run_task_reevaluate_impl(
     return {
         "ok": True,
         "updated_count": updated_count,
+        "record_results": record_results,
         "remote_failures": remote_failures,
         "preserved_handled": preserved_handled,
         "before_counts": before_counts,
