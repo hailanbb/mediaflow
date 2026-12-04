@@ -20,6 +20,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.10 综艺缺集计数与尾项口径", "cmd": [sys.executable, "tests/test_v2610_gap_basis.py"], "type": "python"},
     {"name": "v2.6.9 核查完成与真实分类回执", "cmd": [sys.executable, "tests/test_v269_recheck_receipts.py"], "type": "python"},
     {"name": "v2.6.8 异常复核期段编号与连载附件分流", "cmd": [sys.executable, "tests/test_v268_anomaly_recheck.py"], "type": "python"},
     {"name": "v2.6.8 智能核对所选与逐季回执", "cmd": ["node", "tests/test_v268_anomaly_recheck_frontend.js"], "type": "node"},

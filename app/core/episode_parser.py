@@ -114,7 +114,7 @@ _SEGMENT_PART_PATTERN = re.compile(
 )
 _CONTENT_KIND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("vlog", re.compile(r"(?:^|[\s._\-\(\[（])(?:Vlog|Diary)(?:$|[\s._\-\)\]）\d])|(?:旅行日记|日记|VLOG)", re.IGNORECASE)),
-    ("extra_ep", re.compile(r"(?:加更(?:版|期)?|加码(?:版)?|福利局|(?<![a-zA-Z])Plus(?![a-zA-Z])|(?<![a-zA-Z])EX\d*(?![a-zA-Z])|偏爱投递|投递|Deliver|饭局|请吃饭)", re.IGNORECASE)),
+    ("extra_ep", re.compile(r"(?:加更(?:版|期)?|加播(?:版|期)?|加码(?:版)?|福利局|(?<![a-zA-Z])Plus(?![a-zA-Z])|(?<![a-zA-Z])EX\d*(?![a-zA-Z])|偏爱投递|投递|Deliver|饭局|请吃饭)", re.IGNORECASE)),
     ("pure", re.compile(r"(?:纯享(?:版)?|(?<![a-zA-Z])Pure(?![a-zA-Z]))", re.IGNORECASE)),
     ("pilot", re.compile(r"(?:先导(?:片|期)?|先行片|超前(?:营业|企划|点映|预热)?|前瞻|预热|出发前|(?<![a-zA-Z])Before(?![a-zA-Z]))", re.IGNORECASE)),
     ("watch", re.compile(r"(?:陪看|(?<![a-zA-Z])Watch(?![a-zA-Z]))", re.IGNORECASE)),
@@ -128,7 +128,7 @@ _CONTENT_KIND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 # 专用于双 SxxExx 之间（剥离剧名后）提取纯中文明确衍生标记，避免误吸英文片名中的 Live/Watch/Special 等词
 _CJK_MID_KIND_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("vlog", re.compile(r"(?:旅行日记|日记)")),
-    ("extra_ep", re.compile(r"(?:加更(?:版|期)?|加码(?:版)?|福利局|偏爱投递|投递|饭局|请吃饭)")),
+    ("extra_ep", re.compile(r"(?:加更(?:版|期)?|加播(?:版|期)?|加码(?:版)?|福利局|偏爱投递|投递|饭局|请吃饭)")),
     ("pure", re.compile(r"纯享(?:版)?")),
     ("pilot", re.compile(r"(?:先导(?:片|期)?|先行片|超前(?:营业|企划|点映|预热)?|前瞻|预热|出发前)")),
     ("watch", re.compile(r"陪看")),

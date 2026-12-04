@@ -402,6 +402,47 @@ def separate_outliers(ep_nums: list[int], expected_max: int | None = None) -> tu
     return regular, outliers
 
 
+def _number_ranges(numbers):
+    """以实际编号区间显示缺口，避免把数量误读为集号。"""
+    ranges = []
+    for n in sorted(set(numbers)):
+        if ranges and n == ranges[-1][1] + 1:
+            ranges[-1][1] = n
+        else:
+            ranges.append([n, n])
+    return "、".join(f"E{a:02d}" if a == b else f"E{a:02d}–E{b:02d}" for a, b in ranges)
+
+
+def _split_tail_basis(info, total, period_count):
+    """仅接受逐条有标题的完整期段序列，以及连续的通用标题尾项。"""
+    if not period_count or not total or info.get("partial_listing") or not info.get("finished"):
+        return None
+    titles = info.get("episode_titles") or {}
+    if not isinstance(titles, dict) or len(titles) != total:
+        return None
+    periods, tail = {}, []
+    for n in range(1, total + 1):
+        title = str(titles.get(n, titles.get(str(n), ""))).strip()
+        match = re.match(r"^第\s*(\d+)\s*期\s*([上中下])(?:[：:\s]|$)", title)
+        if match and not tail:
+            periods.setdefault(int(match[1]), []).append(match[2])
+        elif re.fullmatch(rf"(?:第\s*{n}\s*集|Episode\s+{n})", title, re.I):
+            tail.append(n)
+        else:
+            return None
+    if (not tail or list(periods) != list(range(1, period_count + 1))
+            or any(parts not in (["上", "下"], ["上", "中", "下"]) for parts in periods.values())):
+        return None
+    b = info.get("broadcast_evidence") or {}
+    if not b.get("schedule_verified") or b.get("status") != "finished" or b.get("upcoming_episodes") or b.get("today_scheduled_episodes"):
+        return None
+    end = tail[0] - 1
+    aired = set(b.get("aired_episodes") or [])
+    if not set(range(1, end + 1)) <= aired:
+        return None
+    return end, tail, set(tail) <= set(b.get("undated_episodes") or []) and not aired.intersection(tail)
+
+
 def diagnose_season(
     recognized: list[int],
     total_episodes: int | None,
@@ -442,13 +483,13 @@ def diagnose_season(
 
     # 2. 已完结但有真实缺集：【集齐大于一切】缺集属实时优先归入“真缺集待补”
     if missing:
-        missing_text = f"第 {','.join(str(m) for m in missing[:5])} 集" if len(missing) <= 5 else f"{len(missing)} 集"
+        missing_text = f"第 {','.join(str(m) for m in missing[:5])} 集" if len(missing) <= 5 else f"{len(missing)} 集（{_number_ranges(missing)}）"
         out_desc = f"（同时包含超范围集: {out_of_range}）" if out_of_range else ""
         if has_regular_dup:
             dup_text = f"第 {','.join(str(d) for d in sorted(regular_duplicates))} 集" if regular_duplicates else "部分分集"
             return "download_needed", f"已完结但缺失 {missing_text}{out_desc}（同时存在重复集: {dup_text}，优先补缺，亦可顺带清理冗余）"
         else:
-            return "download_needed", f"已完结但缺失 {missing_text}，缺少已播出集：{missing}{out_desc}"
+            return "download_needed", f"已完结但缺失 {missing_text}{out_desc}"
 
     # 3. 超范围集号容错与异常保护 (P1-4):
     if out_of_range:
@@ -1543,6 +1584,24 @@ async def run_inspection(
                     "tail_basis": tail_basis,
                 }
 
+            split_review_note = ""
+            basis = _split_tail_basis(info, tmdb_tot, db_tot) if is_split and not is_period_table_season else None
+            if basis and total_eps == tmdb_tot and source_total_conflict_info:
+                end, tail, undated = basis
+                # 已有实际尾号或整包证据支持其他总数时，不静默收缩范围。
+                if max(recognized, default=0) <= end and mp_pack_tot in (0, db_tot, end):
+                    total_eps = end
+                    note = f"资料中 {db_tot} 期对应 E01–E{end:02d}；{_number_ranges(tail)}"
+                    note += " 为无日期的通用标题尾项，暂缓补缺" if undated else " 有播期但内容未标明，须核实其与正片的关系"
+                    edition_note = "（" + note + "）"
+                    source_total_conflict_info.update(effective_total=end, disputed_tail_episodes=tail,
+                                                      tail_deferred=True, tail_basis=note)
+                    only_editions = sorted(slot_in_range_nums - set(all_ep_nums))
+                    if not undated or only_editions:
+                        split_review_note = note
+                        if only_editions:
+                            split_review_note += f"；{_number_ranges(only_editions)} 已见同号衍生版本，正片段对应关系待核实"
+
             if mp_pack_ev and not edition_note:
                 edition_note = (
                     f"（完结与期数依据：MoviePilot 站点「{mp_pack_ev.get('site') or 'PT'}」"
@@ -2345,6 +2404,14 @@ async def run_inspection(
                 detail = identity_conflict["message"]
                 missing = []
                 meta_status = identity_conflict.get("kind") or "identity_conflict"
+
+            if split_review_note and meta_status == "ok" and not identity_conflict and status in (
+                "download_needed", "archive_ready", "already_archived", "review_needed"
+            ):
+                status, missing = "period_review", []
+                detail = split_review_note + "。暂缓本季补缺与归档，保留全部版本。"
+                edition_note = ""
+                broadcast_evidence_payload["uncollected_aired_episodes"] = []
 
             if edition_note:
                 detail += edition_note
