@@ -1,5 +1,6 @@
 """ORM 模型汇总导出 - 确保所有模型注册到 Base.metadata。"""
 
+from app.models.directory_audit import DirectoryCleanupAudit, SourceDirectoryLedger
 from app.models.directory_group import DirectoryGroup
 from app.models.gap_fill import GapFillEpisode, GapFillSeasonRun
 from app.models.gap_fill_site_rule import GapFillSiteRule, GapFillWorkPreference
@@ -27,6 +28,8 @@ __all__ = [
     "DirectoryGroup",
     "GapFillSiteRule",
     "GapFillWorkPreference",
+    "DirectoryCleanupAudit",
+    "SourceDirectoryLedger",
     "TransferRepairBaseline",
     "TransferRepairItem",
     "TransferRepairRule",

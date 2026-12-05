@@ -59,7 +59,8 @@ class GovernanceTests(ManualActionsTest):
             reply = await self.http.post("/api/archive/execute", json={**req, "plan_id": preview["plan_id"]})
         self.assertTrue(reply.json()["ok"], reply.json())
         self.assertEqual(disk.move_calls, [(verdict.season_path, "/qa/dst/Show", True)])
-        self.assertEqual(disk.delete_calls, [])
+        # v2.6.12 (R1/A01): 整季保留全部版本迁出后不删任何季内视频，仅自动回收已无他季的空剧根外壳
+        self.assertEqual(disk.delete_calls, ["/qa/src/Other"])
 
     async def test_archive_incremental_merge_read_failure_protects_source(self):
         """P0: 增量合并末次读取源季失败时，显式区分读取失败，保留源季绝不误删，状态记为待核实。"""

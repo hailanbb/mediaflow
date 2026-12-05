@@ -61,10 +61,42 @@ def is_substantive_alias_dir(name_a: str | None, name_b: str | None) -> bool:
     return na != nb
 
 
-def resolve_category_key(show_path: str, source_root: str = "", archive_root: str = "") -> str:
-    """计算剧集目录所属的相对分类键（用于隔离不同分类，不跨分类误合并）。"""
+def resolve_effective_top_show_path(
+    show_path: str | None,
+    source_root: str = "",
+    archive_root: str = "",
+) -> str:
+    """若剧集目录嵌套在具有相同显式 [tmdbid=ID] 的外层祖父/父剧集目录内（如《死亡游戏》同 ID 多套一层），
+    返回最外层同 ID 顶层剧根规范路径；仅限显式同 ID 证据，绝不凭片名相似自动折叠不同作品 (R4 / P1.2 / A08)。
+    """
     norm_show = normalize_dir_path(show_path)
-    parent = posixpath.dirname(norm_show)
+    if not norm_show or norm_show == "/":
+        return norm_show
+    leaf_tid = extract_dir_tmdb_id(posixpath.basename(norm_show))
+    if not leaf_tid:
+        return norm_show
+
+    matched_root = ""
+    for root in (source_root, archive_root):
+        nr = normalize_dir_path(root)
+        if nr and nr != "/" and norm_show.startswith(nr + "/"):
+            matched_root = nr
+            break
+
+    # 自顶向下扫描受控根（或绝对路径第 2 层起）至父目录，寻找首个携带相同显式 TMDB ID 的外层目录
+    parts = norm_show.strip("/").split("/")
+    root_depth = len(matched_root.strip("/").split("/")) if matched_root else 1
+    for idx in range(root_depth, len(parts) - 1):
+        cand_name = parts[idx]
+        if extract_dir_tmdb_id(cand_name) == leaf_tid:
+            return "/" + "/".join(parts[: idx + 1])
+    return norm_show
+
+
+def resolve_category_key(show_path: str, source_root: str = "", archive_root: str = "") -> str:
+    """计算剧集目录所属的相对分类键（自动对齐同 ID 嵌套目录的真实顶层归属，隔离不同分类）。"""
+    eff_show = resolve_effective_top_show_path(show_path, source_root, archive_root)
+    parent = posixpath.dirname(eff_show)
     for root in (source_root, archive_root):
         norm_root = normalize_dir_path(root)
         if norm_root and norm_root != "/" and (parent == norm_root or parent.startswith(norm_root + "/")):

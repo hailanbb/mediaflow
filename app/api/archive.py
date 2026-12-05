@@ -233,8 +233,29 @@ async def _inspect_and_cleanup_source_show_dir(
         }
 
     from app.core.auxiliary_inventory import is_ignorable_junk_or_scrape_temp
+    from app.services.show_root_cleanup_service import is_active_download_temp_file
 
     non_dir_files = [f for f in source_items if not f.get("isDirectory")]
+    active_dl_files = [f for f in non_dir_files if is_active_download_temp_file(f.get("name", ""))]
+    if active_dl_files:
+        dl_names = ", ".join(f.get("name", "") for f in active_dl_files[:2])
+        return {
+            "cleaned": False,
+            "status": "blocked_active_download",
+            "reason": f"源剧集目录存在活跃下载临时文件 ({dl_names})，安全阻断删根",
+            "retained_items": [f.get("name", "") for f in non_dir_files if f.get("name")],
+            "migrated_assets": [],
+        }
+    sub_files = [f for f in non_dir_files if is_subtitle_file(f.get("name", ""))]
+    if sub_files:
+        sub_names = ", ".join(f.get("name", "") for f in sub_files[:2])
+        return {
+            "cleaned": False,
+            "status": "retained_unknown_attachments",
+            "reason": f"源剧集目录存在外挂字幕 ({sub_names})，已安全留源",
+            "retained_items": [f.get("name", "") for f in non_dir_files if f.get("name")],
+            "migrated_assets": [],
+        }
     disposable_or_known = [
         f for f in non_dir_files
         if _is_known_show_public_asset(f.get("name", "")) or is_ignorable_junk_or_scrape_temp(f.get("name", ""))
@@ -1437,6 +1458,7 @@ async def preview_archive(
 
     contexts = await _batch_work_contexts(db, expanded_records)
     arc_cat_cache: dict[str, list[dict] | None] = {}
+    show_root_cache: dict[str, tuple[bool, list[dict]]] = {}
     auto_healed_task_ids: set[str] = set()
     try:
         from app.core.season_classifier import TERMINAL_STATUSES
@@ -1924,25 +1946,28 @@ async def preview_archive(
 
             root_files = []
             root_verified = False
-            # 检查源剧根目录预期留源与公共资产 (A01, A12)
+            # 检查源剧根目录预期留源与公共资产 (A01, A02, A12 — 移除保留版本永久跳过剧根规则，批次后统一合并计算)
             if not is_flat_show and norm_src_show:
-                try:
-                    show_items = checked_listing(await cd2.list_files(norm_src_show, force_refresh=True), norm_src_show)
-                    root_verified = True
-                except Exception:
-                    show_items = []
+                if norm_src_show in show_root_cache:
+                    root_verified, show_items = show_root_cache[norm_src_show]
+                else:
+                    try:
+                        show_items = checked_listing(await cd2.list_files(norm_src_show, force_refresh=True), norm_src_show)
+                        root_verified = True
+                    except Exception:
+                        show_items = []
+                        root_verified = False
+                    show_root_cache[norm_src_show] = (root_verified, show_items)
                 other_subdirs = [
                     d.get("name", "")
                     for d in show_items
                     if d.get("isDirectory")
+                    and d.get("name", "") != "合并保留"
                     and d.get("name", "").lower() != season_dir_name.lower()
                 ]
                 root_files = [f for f in show_items if not f.get("isDirectory") and f.get("name")]
                 if not root_verified:
-                    item_plan["show_root_note"] = "源剧根读取未完成，本次保留剧集外层"
-                elif preserve_versions and not is_force:
-                    item_plan["will_cleanup_show_root"] = False
-                    item_plan["show_root_note"] = "保留版本分支跳过源剧根回收，剧根资产留源"
+                    item_plan["show_root_note"] = "源剧根读取未完成，本次保留剧集外层（归档后生成外层待收尾）"
                 elif other_subdirs:
                     item_plan["will_cleanup_show_root"] = False
                     item_plan["show_root_note"] = f"源剧根还有 {', '.join(other_subdirs[:3])}，剧根及公共海报将留源"
@@ -1955,21 +1980,25 @@ async def preview_archive(
                         })
                 else:
                     from app.core.auxiliary_inventory import is_ignorable_junk_or_scrape_temp
+                    from app.services.show_root_cleanup_service import is_active_download_temp_file
 
                     known_root = [rf.get("name", "") for rf in root_files if _is_known_show_public_asset(rf.get("name", ""))]
                     unknown_root = [
                         rf for rf in root_files
-                        if not (_is_known_show_public_asset(rf.get("name", "")) or is_ignorable_junk_or_scrape_temp(rf.get("name", "")))
+                        if is_active_download_temp_file(rf.get("name", ""))
+                        or is_video_file(rf.get("name", ""))
+                        or is_subtitle_file(rf.get("name", ""))
+                        or not (_is_known_show_public_asset(rf.get("name", "")) or is_ignorable_junk_or_scrape_temp(rf.get("name", "")))
                     ]
                     if unknown_root:
                         item_plan["will_cleanup_show_root"] = False
-                        item_plan["show_root_note"] = f"源剧根含未知附件 ({', '.join(u.get('name','') for u in unknown_root[:2])})，将安全留源"
+                        item_plan["show_root_note"] = f"源剧根含待核实或活跃下载文件 ({', '.join(u.get('name','') for u in unknown_root[:2])})，将安全留源"
                         for u in unknown_root:
                             item_plan["expected_retained"].append({
                                 "name": u.get("name", ""),
                                 "path": u.get("path") or f"{norm_src_show}/{u.get('name', '')}",
                                 "scope": "show_root",
-                                "reason": "未知剧根附件安全留源",
+                                "reason": "未知或活跃剧根文件安全留源",
                             })
                     else:
                         item_plan["will_cleanup_show_root"] = True
@@ -2069,6 +2098,12 @@ async def preview_archive(
     finally:
         await cd2.close()
 
+    from app.services.show_root_cleanup_service import consolidate_archive_preview_show_roots
+
+    show_root_plans = consolidate_archive_preview_show_roots(
+        items, show_root_cache, _is_known_show_public_asset
+    )
+
     if auto_healed_task_ids:
         for healed_tid in auto_healed_task_ids:
             await _refresh_task_summary(healed_tid, db)
@@ -2079,6 +2114,7 @@ async def preview_archive(
         payload = {
             "task_id": task_id, "force_archive": is_force,
             "items_by_id": {it["season_record_id"]: it for it in items if it["executable"]},
+            "show_root_plans": show_root_plans,
         }
         plan_id = media_plans.new_plan_id()
         await media_plans.save_plans(db, "archive_preview", [(plan_id, task_id, payload)])
@@ -2097,6 +2133,7 @@ async def preview_archive(
         "blocked_ids": blocked_ids,
         "missing_ids": missing_ids,
         "items": items,
+        "show_root_plans": list(show_root_plans.values()),
     }
 
 
@@ -2987,7 +3024,15 @@ async def execute_archive(
                                 if is_force:
                                     detail_msg = f"{detail_msg}（人工复核强制归档）"
                                 success_count += 1
-                                rec.status = "archived"
+                                if outcome_code == "archived_pending_cleanup":
+                                    rec.status = "already_archived"
+                                    ev_8a = json.loads(rec.evidence_json or "{}")
+                                    ev_8a["source_root_followup"] = True
+                                    ev_8a["root_cleanup_state"] = "root_cleanup_pending"
+                                    rec.evidence_json = json.dumps(ev_8a, ensure_ascii=False)
+                                    detail_msg = f"季已归档，外层待收尾：{detail_msg}"
+                                else:
+                                    rec.status = "archived"
                                 rec.status_detail = detail_msg
                                 rec.archive_target_path = existing_season_path
                                 affected_tasks.add(rec.task_id)
@@ -3231,8 +3276,7 @@ async def execute_archive(
                         )
                         rec.archive_target_path = actual_target_season
                         affected_tasks.add(rec.task_id)
-                        if not preserve_versions or is_force:
-                            has_successful_regular_archive = True
+                        has_successful_regular_archive = True
 
                         op_log.status = "completed"
                         op_log.detail_json = json.dumps({
@@ -3274,22 +3318,72 @@ async def execute_archive(
                         log.error("归档 %s 失败: %s", source_season_path, e)
                         season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="retry_preview"))
 
-                # 同一部剧处理完毕后：合并执行一次源剧集根空壳清理并记录收尾结果 (A01, A12)
+                # 同一部剧处理完毕后：合并执行一次源剧集根空壳清理并记录收尾结果 (R1, R2, A01-A05, A12)
                 if has_successful_regular_archive and not is_flat_show and norm_src_show:
+                    from app.models.directory_audit import record_directory_cleanup_audit
+
                     approved = [saved_plan["items_by_id"][r["season_record_id"]] for r in show_archived_receipts]
+                    sr_plan = (saved_plan.get("show_root_plans") or {}).get(norm_src_show)
+                    planned_batch_ids = (
+                        set(sr_plan.get("batch_season_record_ids") or [])
+                        if isinstance(sr_plan, dict) and sr_plan.get("batch_season_record_ids")
+                        else {r["season_record_id"] for r in show_archived_receipts}
+                    )
+                    succeeded_show_ids = {
+                        r["season_record_id"]
+                        for r in show_archived_receipts
+                        if r.get("outcome") == "archived"
+                    } | {sid for sid in completed if sid in planned_batch_ids}
+                    all_batch_succeeded = bool(planned_batch_ids) and (planned_batch_ids <= succeeded_show_ids)
+                    allow_cleanup_flag = bool(
+                        all_batch_succeeded and any(item.get("will_cleanup_show_root") for item in approved)
+                    )
+                    expected_root_snap = (
+                        sr_plan.get("root_files_snapshot")
+                        if isinstance(sr_plan, dict) and "root_files_snapshot" in sr_plan
+                        else approved[-1]["snapshot"]["root_files"]
+                    )
                     cleanup_info = await _inspect_and_cleanup_source_show_dir(
                         cd2, norm_src_show, norm_target_parent,
-                        allow_root_cleanup=any(item["will_cleanup_show_root"] for item in approved),
-                        expected_root_files=approved[-1]["snapshot"]["root_files"],
+                        allow_root_cleanup=allow_cleanup_flag,
+                        expected_root_files=expected_root_snap,
                     )
                     if not cleanup_info.get("cleaned"):
                         log.info("源剧集根目录安全保留: %s (%s)", norm_src_show, cleanup_info.get("reason"))
+
+                    c_status = str(cleanup_info.get("status") or "")
+                    c_reason = str(cleanup_info.get("reason") or "")
+                    if cleanup_info.get("cleaned"):
+                        root_state = "root_cleaned"
+                        await _reconcile_sibling_virtual_shell_records(db, norm_src_show)
+                        from app.models.directory_audit import SourceDirectoryLedger
+                        for l_row in (await db.scalars(select(SourceDirectoryLedger).where(SourceDirectoryLedger.dir_path == norm_src_show))).all():
+                            l_row.ledger_status = "deleted_verified"
+                            l_row.total_file_count = 0
+                            l_row.video_file_count = 0
+                    elif c_status == "retained_expected" and (
+                        "仍有子目录" in c_reason
+                        or "仍有视频" in c_reason
+                        or "层级过浅" in c_reason
+                        or "超出或等于源库根目录" in c_reason
+                    ):
+                        root_state = "root_retained_expected"
+                    else:
+                        root_state = "root_cleanup_pending"
+
+                    primary_pending_id = show_archived_receipts[-1]["season_record_id"] if show_archived_receipts else ""
+                    assoc_seasons_for_show = sorted({int(r.get("season_number") or 1) for r in show_archived_receipts})
+
                     for r_item in show_archived_receipts:
+                        r_item["season_state"] = "season_archived"
+                        r_item["root_state"] = root_state
                         r_item["cleanup_result"] = {
                             **r_item.get("cleanup_result", {}),
                             "show_root_cleaned": bool(cleanup_info.get("cleaned")),
-                            "show_root_status": cleanup_info.get("status", ""),
-                            "reason": cleanup_info.get("reason", ""),
+                            "show_root_status": c_status,
+                            "season_state": "season_archived",
+                            "root_state": root_state,
+                            "reason": c_reason,
                             "retained_root_items": cleanup_info.get("retained_items", []),
                             "migrated_assets": cleanup_info.get("migrated_assets", []),
                         }
@@ -3298,12 +3392,14 @@ async def execute_archive(
                                 "name": ret_name,
                                 "path": f"{norm_src_show}/{ret_name}",
                                 "scope": "show_root",
-                                "reason": cleanup_info.get("reason", ""),
+                                "reason": c_reason,
                             })
-                        if cleanup_info.get("status") in ("cleanup_failed", "retained_unknown_attachments"):
+                        if root_state == "root_retained_expected" and c_reason:
+                            r_item["message"] = f"{r_item['message']}（{c_reason}）"
+                        elif root_state == "root_cleanup_pending":
                             r_item["outcome"] = "archived_pending_cleanup"
                             r_item["next_step"] = "check_retained"
-                            r_item["message"] = f"{r_item['message']}（{cleanup_info.get('reason')}）"
+                            r_item["message"] = f"季已归档，外层待收尾：{c_reason}"
                             rec_obj = await db.get(SeasonRecord, r_item["season_record_id"])
                             if rec_obj is not None and rec_obj.status == "archived":
                                 rec_ev = json.loads(rec_obj.evidence_json or "{}")
@@ -3313,11 +3409,41 @@ async def execute_archive(
                                     "archive_target": posixpath.normpath(rec_obj.archive_target_path or ""),
                                 }
                                 rec_ev["source_root_cleanup"] = cleanup_info
+                                rec_ev["root_cleanup_state"] = "root_cleanup_pending"
+                                rec_ev["associated_archived_seasons"] = assoc_seasons_for_show
+                                if r_item["season_record_id"] == primary_pending_id:
+                                    rec_ev["source_root_followup"] = True
+                                    rec_obj.status = "already_archived"
+                                    s_tags = "、".join(f"S{s:02d}" for s in assoc_seasons_for_show)
+                                    rec_obj.status_detail = (
+                                        f"季已归档，外层待收尾（{s_tags} → {norm_target_parent}）：{c_reason}"
+                                        if len(assoc_seasons_for_show) > 1
+                                        else f"季已归档，外层待收尾（{rec_obj.archive_target_path}）：{c_reason}"
+                                    )
+                                else:
+                                    rec_ev["root_cleanup_delegated_to"] = primary_pending_id
                                 rec_obj.evidence_json = json.dumps(rec_ev, ensure_ascii=False)
-                                rec_obj.status = "already_archived"
-                                rec_obj.status_detail = (
-                                    f"本季已归档至 {rec_obj.archive_target_path}，剧集外层待处理：{cleanup_info.get('reason', '')}"
-                                )
+
+                    await record_directory_cleanup_audit(
+                        db,
+                        source_show_path=norm_src_show,
+                        source_scope_root=norm_source_root,
+                        show_name=show_archived_receipts[0].get("show_name") or "",
+                        tmdb_id=show_seasons[0].tmdb_id if show_seasons else None,
+                        action="archive_season",
+                        season_state="season_archived",
+                        root_state=root_state,
+                        archive_target_path=norm_target_parent,
+                        associated_seasons=assoc_seasons_for_show,
+                        detail={
+                            "batch_id": batch_id,
+                            "plan_id": plan_id,
+                            "reason": c_reason,
+                            "migrated_assets": cleanup_info.get("migrated_assets", []),
+                            "retained_items": cleanup_info.get("retained_items", []),
+                        },
+                        origin_task_id=saved_plan.get("task_id") or None,
+                    )
 
                 for receipt in season_results[receipt_start:]:
                     save_receipt(receipt)
@@ -4285,12 +4411,17 @@ async def _verify_deferred_deleted_dirs_batch(
             log.info("父目录 %s 强刷后仍有 %d 个刚删剧根可见 (attempt %d)，短退避复核...", parent_dir, len(still_visible), attempt + 1)
 
         if not still_visible and not read_err_msg:
+            from app.models.directory_audit import SourceDirectoryLedger
             for it in items:
                 d_path = str(it.get("deleted_path") or "")
                 if d_path:
                     await _reconcile_sibling_virtual_shell_records(
                         db, d_path, exclude_record_id=str(it.get("season_record_id") or "")
                     )
+                    for l_row in (await db.scalars(select(SourceDirectoryLedger).where(SourceDirectoryLedger.dir_path == d_path))).all():
+                        l_row.ledger_status = "deleted_verified"
+                        l_row.total_file_count = 0
+                        l_row.video_file_count = 0
             continue
 
         reason_suffix = f"读取父目录核验失败 ({read_err_msg})" if read_err_msg else "源剧根空壳删除后仍可见"
@@ -4538,7 +4669,48 @@ async def _clean_source_redundant_impl(
                 await db.commit()
                 continue
 
-            # 门禁 3: 重新实时获取源端与目标端文件清单，执行集号与独有附件覆盖比对
+            # 门禁 3: 若属于纯剧根外壳或同 ID 嵌套无视频外壳记录，统一走剧根级逐层取证与收尾
+            ev_pre_check = json.loads(rec.evidence_json or "{}")
+            norm_show_dir = posixpath.normpath(show_path) if show_path else ""
+            if (
+                ev_pre_check.get("is_pure_show_root_shell")
+                or (ev_pre_check.get("nested_hierarchy") or {}).get("is_nested_same_id")
+                or (norm_src == norm_show_dir and ev_pre_check.get("source_root_followup"))
+            ):
+                from app.services.show_root_cleanup_service import (
+                    build_show_root_cleanup_preview,
+                    execute_show_root_cleanup_plan,
+                )
+
+                sh_prev = await build_show_root_cleanup_preview(
+                    db,
+                    task_id=rec.task_id,
+                    season_record_ids=[rec.id],
+                    cd2_client=cd2,
+                )
+                if not sh_prev.get("ok") or not sh_prev.get("plan_id"):
+                    blk_msg = (
+                        (sh_prev.get("items") or [{}])[0].get("block_reason")
+                        or sh_prev.get("message")
+                        or "剧根收尾核验未通过"
+                    )
+                    errors.append(f"{rec.show_name}: {blk_msg}")
+                    continue
+                sh_exec = await execute_show_root_cleanup_plan(
+                    db,
+                    plan_id=sh_prev["plan_id"],
+                    cd2_client=cd2,
+                )
+                sh_res0 = (sh_exec.get("results") or [{}])[0]
+                if sh_res0.get("cleaned"):
+                    success_count += 1
+                    affected_tasks.add(rec.task_id)
+                    cleanup_notes.append(f"{rec.show_name}: {sh_res0.get('reason') or '剧集外层已移除'}")
+                else:
+                    errors.append(f"{rec.show_name}: {sh_res0.get('reason') or sh_exec.get('message')}")
+                continue
+
+            # 门禁 3B: 重新实时获取源端与目标端文件清单，执行集号与独有附件覆盖比对
             try:
                 import re
                 expected_target = norm_archive_root + norm_src[len(norm_source_root):]
@@ -4933,11 +5105,27 @@ async def _clean_source_redundant_impl(
                 if shell_cleaned and cleanup_evidence.get("source_root_preservation"):
                     cleanup_evidence["source_root_preservation"]["state"] = "completed"
                 rec.evidence_json = json.dumps(cleanup_evidence, ensure_ascii=False)
-                if cleanup_info.get("status") in {"cleanup_failed", "retained_unknown_attachments"}:
+                if cleanup_info.get("status") in {"cleanup_failed", "retained_unknown_attachments", "blocked_active_download"}:
+                    from app.models.directory_audit import record_directory_cleanup_audit
+
                     rec.status = "already_archived"
-                    rec.status_detail = "本季已清理，剧集外层待处理：" + str(cleanup_info.get("reason", ""))
+                    rec.status_detail = "本季已清理，剧集外层待处理（外层待收尾）：" + str(cleanup_info.get("reason", ""))
                     affected_tasks.add(rec.task_id)
                     errors.append(f"{rec.show_name} S{rec.season_number:02d}: {rec.status_detail}")
+                    await record_directory_cleanup_audit(
+                        db,
+                        source_show_path=show_path,
+                        source_scope_root=norm_source_root,
+                        show_name=rec.show_name or "",
+                        tmdb_id=rec.tmdb_id,
+                        action="clean_source_redundant",
+                        season_state="season_cleaned",
+                        root_state="root_cleanup_pending",
+                        archive_target_path=posixpath.dirname(archive_target),
+                        associated_seasons=[int(rec.season_number or 1)],
+                        detail=cleanup_info,
+                        origin_task_id=rec.task_id,
+                    )
                     db.add(OperationLog(task_id=rec.task_id, season_record_id=rec.id,
                         action="clean_source_redundant", status="partial",
                         detail_json=json.dumps(dict(season_deleted=True, shell_cleaned=False,
@@ -4963,6 +5151,11 @@ async def _clean_source_redundant_impl(
                     await _reconcile_sibling_virtual_shell_records(
                         db, show_path, exclude_record_id=rec.id
                     )
+                    from app.models.directory_audit import SourceDirectoryLedger
+                    for l_row in (await db.scalars(select(SourceDirectoryLedger).where(SourceDirectoryLedger.dir_path == posixpath.normpath(show_path)))).all():
+                        l_row.ledger_status = "deleted_verified"
+                        l_row.total_file_count = 0
+                        l_row.video_file_count = 0
 
                 success_count += 1
                 rec.status = "cleaned_redundant"
@@ -4976,6 +5169,21 @@ async def _clean_source_redundant_impl(
                 rec.status_detail = f"本季已清理，{root_note}；归档已保留{preserved_note}"
                 cleanup_notes.append(f"{rec.show_name} S{rec.season_number:02d}: {root_note}")
                 affected_tasks.add(rec.task_id)
+                from app.models.directory_audit import record_directory_cleanup_audit
+                await record_directory_cleanup_audit(
+                    db,
+                    source_show_path=show_path,
+                    source_scope_root=norm_source_root,
+                    show_name=rec.show_name or "",
+                    tmdb_id=rec.tmdb_id,
+                    action="clean_source_redundant",
+                    season_state="season_cleaned",
+                    root_state="root_cleaned" if shell_cleaned else "root_retained_expected",
+                    archive_target_path=posixpath.dirname(archive_target),
+                    associated_seasons=[int(rec.season_number or 1)],
+                    detail=cleanup_info,
+                    origin_task_id=rec.task_id,
+                )
 
                 op_log = OperationLog(
                     task_id=rec.task_id,
@@ -6839,6 +7047,48 @@ async def _normalize_locked_season_extras(rec, db):
         }
     finally:
         await cd2.close()
+
+
+class ShowRootCleanupPreviewRequest(BaseModel):
+    task_id: str | None = None
+    show_paths: list[str] = []
+    season_record_ids: list[str] = []
+
+
+class ShowRootCleanupExecuteRequest(BaseModel):
+    plan_id: str
+    selected_show_paths: list[str] = []
+
+
+@router.post("/show-root-cleanup/preview")
+async def preview_show_root_cleanup(
+    body: ShowRootCleanupPreviewRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """生成存量纯剧根外壳或同 ID 嵌套外壳的实时取证预览计划（P0存量恢复 / A06 / A08 / A11）."""
+    from app.services.show_root_cleanup_service import build_show_root_cleanup_preview
+
+    return await build_show_root_cleanup_preview(
+        db,
+        task_id=body.task_id,
+        show_paths=body.show_paths,
+        season_record_ids=body.season_record_ids,
+    )
+
+
+@router.post("/show-root-cleanup/execute")
+async def execute_show_root_cleanup(
+    body: ShowRootCleanupExecuteRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """执行已确认预览的剧根收尾计划（支持由内到外逐层清理与父目录强刷核验）."""
+    from app.services.show_root_cleanup_service import execute_show_root_cleanup_plan
+
+    return await execute_show_root_cleanup_plan(
+        db,
+        plan_id=body.plan_id,
+        selected_show_paths=body.selected_show_paths or None,
+    )
 
 
 # 用户主动放弃缺集季与归档已齐清源分离，旧接口门禁不放宽。

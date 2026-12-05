@@ -565,6 +565,45 @@ async def execute_inspection(
             "unscanned_directories": merged_unscanned_dirs,
             "checked_at": now_checked.isoformat(),
         }
+        # R5 / P1.1 / A10: 同步顶层实盘目录账本并记录独立物理指标（不与季数混加）
+        try:
+            from app.services.directory_ledger_service import (
+                query_directory_ledger_and_audits,
+                sync_source_directory_ledger,
+            )
+
+            ledger_items = list(getattr(result, "top_level_ledger", None) or [])
+            if ledger_items or is_full_root_fail:
+                ledger_diffs = await sync_source_directory_ledger(
+                    db,
+                    scope_root= scan_entry_path if is_scoped_retry else norm_task_root,
+                    ledger_payload={
+                        "root_read_failed": is_full_root_fail,
+                        "items": ledger_items,
+                    },
+                    origin_task_id=task_id,
+                    is_partial_scan=bool(is_scoped_retry or is_stopped or has_any_failure or has_unscanned),
+                )
+                await db.flush()
+                live_ledger_view = await query_directory_ledger_and_audits(db, scope_root=norm_task_root)
+                lc = live_ledger_view.get("counts") or {}
+                seed_summary["top_level_dir_count"] = int(lc.get("top_level_dir_count") or 0)
+                seed_summary["physical_season_dir_count"] = int(lc.get("physical_season_dir_count") or 0)
+                seed_summary["total_file_count"] = int(lc.get("total_file_count") or 0)
+                seed_summary["video_file_count"] = int(lc.get("video_file_count") or 0)
+                seed_summary["managed_with_video_count"] = int(lc.get("managed_with_video_count") or 0)
+                seed_summary["attachment_shell_count"] = int(lc.get("attachment_shell_count") or 0)
+                seed_summary["archive_matched_shell_count"] = int(lc.get("archive_matched_shell_count") or 0)
+                seed_summary["unmatched_shell_count"] = int(lc.get("unmatched_shell_count") or 0)
+                seed_summary["nested_same_id_count"] = int(lc.get("nested_same_id_count") or 0)
+                seed_summary["season_attachment_only_count"] = int(lc.get("season_attachment_only_count") or 0)
+                seed_summary["read_failed_dir_count"] = int(lc.get("read_failed_count") or 0)
+                seed_summary["unscanned_dir_count"] = int(lc.get("unscanned_count") or 0)
+                seed_summary["ledger_checked_at"] = now_checked.isoformat()
+                seed_summary["ledger_diffs"] = ledger_diffs
+        except Exception as sync_led_err:
+            import logging
+            logging.getLogger("mediaflow.task_service").warning("同步实盘目录账本失败: %s", sync_led_err)
         task.summary_json = json.dumps(seed_summary, ensure_ascii=False)  # type: ignore[assignment]
         summary_dict = await refresh_task_summary(task_id, db)
 

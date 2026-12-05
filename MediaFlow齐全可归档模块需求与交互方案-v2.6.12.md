@@ -1,10 +1,25 @@
-# MediaFlow「齐全可归档」模块需求与交互方案 v2.6.2
+# MediaFlow「齐全可归档」模块需求与交互方案 v2.6.12
+
+> **当前基线**　MediaFlow v2.6.12，2026-12-05。延续既有验收编号，新增 A28–A32（对应 `v2.6.12` 专项 `A01–A05 / A08 / A11`）。
+
+## v2.6.12 · 分段保留版本归档与同剧多季归档外层自动收尾闭环（2026-12-05）
+
+- **保留全部版本归档（`preserve_versions`）打通剧根自动收尾**　修复分段综艺 `period_ready` 走 `preserve_versions` 整季迁出后永久跳过剧根收尾的问题。单季迁出且源剧根已无其他季与视频时，自动将缺失公共刮削资产（`tvshow.nfo`、`poster.jpg`、`fanart.jpg`、`logo.svg` 等，`size > 0`）补齐至归档剧根、原地销毁同名同大冗余与临时垃圾、删除空源剧根并强刷父目录核减实盘目录数。
+- **同剧多季同批归档 `show_root_plans` 合并收尾**　`POST /api/archive/preview` 按 `show_path` 聚合本批全部选中季计算统一的 `show_root_plans`（记录 `planned_season_record_ids` 与 `will_cleanup_show_root=True`），消除 `S01` 与 `S02` 同批预检或执行时因互见对方季目录而双双跳过删根的死锁；同时兼容单次提交 `[S01, S02]` 与前端批量流水线按季串行提交 `[S01] -> [S02]`，仅在计划内全部季均成功归档后触发一次剧根收尾。
+- **季状态与剧根状态解耦及失败显式转待收尾**　严格区分 `season_state`（`season_archived`）与 `root_state`（`root_cleaned` / `root_retained_expected` / `root_cleanup_pending`）。若仅选部分季或同批他季失败则保留剧根并记 `root_retained_expected`；若预检后新增视频／字幕／子目录／活跃下载临时文件（`.!qb/.aria2/.part` 等），或外层删除失败／父目录强刷后仍可见，本季媒体保持已归档不重搬，但代表记录置为可见 `already_archived`（`source_root_followup=True`，`季已归档，外层待收尾`）留驻「待复核清理」，绝不静默藏入终态 `archived`。
+- **同 ID 祖孙嵌套路径对齐与删任务失效旧计划**　显式同 `[tmdbid=ID]` 嵌套目录（如《死亡游戏》）自动对齐标准一级归档目标并在全部关联季完成后由内到外回收空壳；删除旧任务立即作废 `previewed` 归档计划令牌，同时永久保留 `directory_cleanup_audits` 与 `source_directory_ledgers`。
+
+| 验收 | 操作与预期 |
+|---|---|
+| A28 | 单季 `period_ready` 保留全部版本归档后，自动补齐缺失剧根刮削并删除空源剧根，父目录强刷确认消失（专项 `A01`）。 |
+| A29 | 同剧 `S01 + S02` 同批预检与执行（含单次提交与逐季串行提交）合并收尾 1 次，不再残留空剧根（专项 `A02`）。 |
+| A30 | 同剧含 `S01 + S02` 仅选 `S01` 或 `S02` 失败时，安全保留源剧根与剩余季，审计记 `root_retained_expected`（专项 `A03`）。 |
+| A31 | 预检后源剧根新增 `.!qb` 临时文件或父目录强刷仍见残留时，回执记 `archived_pending_cleanup` / `root_cleanup_pending`，卡片保留在「待复核清理」可见（专项 `A04–A05`）。 |
+| A32 | 同 `[tmdbid]` 祖孙嵌套目录归档路径对齐一级标准剧根并由内到外收尾；删除旧任务作废未执行 `plan_id` 并保留独立审计回执（专项 `A08 / A11`）。 |
 
 ## v2.6.7 补充修订（2026-12-03）
 
 已核实整期口径时，同一期满足资料映射所要求的全部 Part 分段可与其他期整期文件共同覆盖全季。仅有部分分段继续核对，三段期必须满足三段。齐全且播毕的季按现有归档规则分流，跨库内容继续版本核验。新增实际初检入口回归及边界回归通过，生产卡片重算待运行验收。
-
-> **当前基线**　MediaFlow v2.6.2，2026-12-02。既有验收编号延续使用，本次新增 A26–A27。
 
 全局导航展示顺序统一为：**待复核清理 → 异常剧集 → 缺集待补 → 齐全可归档 → 连载留源**。  
 分流短路计算遵循**“清理优先、异常次之、播期先于缺集与归档”**原则：存在同内容可替代副本、同 TMDB ID 多目录规范化归并或归档已齐待清源动作（含同名／异名纯刮削源季与无季剧根外壳）时，优先进入「待复核清理」；具体身份／口径／读取争议进入「异常剧集」；已确认连载或待播季进入「连载留源」；完结且存在真实缺口（含某集仅存孤立残缺单分段、缺少完整正片）进入「缺集待补」；**身份可信、确认已播毕、主集数及正片分段覆盖齐全且源端有待迁入媒体内容的作品季进入本模块**。
@@ -12,7 +27,7 @@
 各模块共用作品身份、期／集／段、内容类别、剪辑版本和技术副本的统一识别结果。CD2 源目录数、作品季数、物理目录记录数、目录组数与计划迁移文件数严格分开统计并实时透明对账，绝不混加。一次归档操作完成后自动执行双端实物后验、源剧根安全收尾、任务摘要刷新与五模块重算，无需另点整任务重新初检。
 
 - **总体架构依据**：[五模块处理流程重构与智能清理方案 v2.5.44](MediaFlow五模块处理流程重构与智能清理方案-v2.5.44.md)
-- **五模块关联方案**：[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.11.md) · [异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.9.md) · [缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.10.md) · [齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.2.md) · [连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.2.md)
+- **五模块关联方案**：[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.12.md) · [异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.12.md) · [缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.12.md) · [齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.12.md) · [连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.12.md)
 - **跨模块联动方案**：[剧集订阅智能清理](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.2.md) · [电影订阅智能清理](MediaFlow电影订阅智能清理需求与交互方案-v2.6.2.md) · [媒体整理智能修复](MediaFlow媒体整理智能修复需求与交互方案-v2.6.4.md)
 
 ---
@@ -138,13 +153,13 @@ $$\text{① 终态与路径边界} \to \text{② 分类/冲突/目录组门禁} 
 | **增量合并／增量去重合并**<br/>（`incremental_merge`，`v2.5.90 ~ v2.5.97`） | 目标剧根下已存在唯一同季目录（含互补目录、上下段跨库互补汇入，或「缺集待补」下载整季包补齐局部已归档季） | 调用 `_plan_cross_library_incremental_merge`：归档库既有正片 100% 保护不删不改；支持同集不同 `segment_part`（如目标有 `Part1`、源端补 `Part2`）无冲突互补汇入；当源端携带新增增量集且重叠集在目标季已完整覆盖、属同一 4D 内容单元时，自动迁入新增分集与独有字幕，并在**强读核验目标季全集正片到位后**自动清理源端重复视频、重叠集分集刮削及同名标准刮削，回收源季空壳 |
 | **保留全部版本归档**<br/>（`preserve_versions`） | `rec.status == "period_ready"`（分段综艺多版本共存就绪） | 执行前实时调用 `run_inspection` 二次复核期段状态与目标路径未漂移，通过后以 `skip_existing=True` 整季迁入，完整保留上下段、整期版及全部伴生文件 |
 
-### 3.3 源剧集根目录矢量／公共刮削同步与外层留痕（v2.5.89 ~ v2.5.96）
+### 3.3 批次聚合 `show_root_plans`、公共刮削同步与双状态收尾留痕（v2.5.89 ~ v2.6.12）
 
-同一部剧在当前批次的所有选中季度处理完毕后，自动执行 `_inspect_and_cleanup_source_show_dir`（优先直读 `show_path`，省去无谓父目录冗余强读）：
+同一部剧在当前批次的所有选中季度处理完毕后（含 `full_season_move`、`incremental_merge` 与 `preserve_versions` 三种模式），按预检聚合的 `show_root_plans` 执行源剧根收尾并写入独立审计表 `directory_cleanup_audits`：
 
-1. **多季留源保护**：若源剧根仍存在其他季度子目录（如连载中的 `Season 2`）或任何视频文件，立即保留源剧根及公共海报／NFO，回执如实写明留源原因。
-2. **末季全白名单公共刮削同步与 UUID 刮削临时垃圾自洁（v2.5.89 ~ v2.5.96）**：若源剧根已无子目录与视频，将归档剧根尚缺失且 `size > 0` 的标准公共刮削资产（含 `logo.svg` 等，严格排除 `SxxEyy` 分集缩略图与 `0B` 坏图）补齐至目标剧根，原地清理刮削临时垃圾（含 Emby 原子保存中断残留的 `<UUID>.jpg/.nfo` 等，绝不迁入归档库），删除空源剧根并强读上级父目录确认物理消失。
-3. **未知附件可恢复留痕（v2.5.89）**：若源剧根存在真实未知非刮削附件（如 `booklet.pdf`）或空壳删除瞬态失败，自动持久化回执并将记录置为 `already_archived`，使其留驻「待复核清理」展示「继续清理剧集外层」按钮，绝不静默消失。
+1. **多季留源与批次完整性保护（v2.6.12）**：若源剧根存在未纳入本批计划的其他季度（如连载中的 `Season 2`）、同批任一关联季未成功落盘或存在任何视频／活跃下载临时文件（`.!qb/.aria2/.part` 等），立即保留源剧根及公共海报／NFO，按实况登记 `root_retained_expected` 或 `root_cleanup_pending`。
+2. **末季全白名单公共刮削同步与同 ID 嵌套由内到外自洁（v2.5.89 ~ v2.6.12）**：若计划内全部季均已归档且源剧根已无子目录与视频，将归档剧根尚缺失且 `size > 0` 的标准公共刮削资产（含 `logo.svg` 等，排除 `SxxEyy` 分集缩略图与 `0B` 坏图）补齐至目标剧根，原地销毁刮削临时垃圾（含 `<UUID>.jpg/.nfo` 等），对同 `[tmdbid]` 祖孙嵌套按由内到外顺序删除空壳并强读上级父目录确认物理消失，同步更新 `source_directory_ledgers` 为 `deleted_verified`。
+3. **未知附件与删根未确认显式留痕（v2.5.89 / v2.6.12）**：若源剧根存在未知附件、预检后新增文件或父目录强刷后仍可见，严禁静默标为终态 `archived`，自动将代表记录置为可见 `already_archived`（`source_root_followup=True`，`季已归档，外层待收尾`），留驻「待复核清理」单卡供「预览收尾」重试。
 
 ---
 
@@ -181,8 +196,8 @@ $$\text{① 终态与路径边界} \to \text{② 分类/冲突/目录组门禁} 
 
 ## 六、核心接口契约与架构模块落点
 
-- **核心 REST 接口**：`POST /api/archive/preview`（只读预检与存量残缺分段自动导流）、`POST /api/archive/execute`（执行归档与异名目录对齐）、`GET /api/archive/last-batch/{task_id}`（查询最近批次回执）、`POST /api/archive/reconcile`（双端对账与断点续传）、`POST /api/tasks/{task_id}/seasons/{record_id}/reconcile-source`（核对源目录是否还在对账）。
-- **核心源码落点**：[app/core/segments.py](app/core/segments.py) · [app/core/episode_parser.py](app/core/episode_parser.py) · [app/core/season_classifier.py](app/core/season_classifier.py) · [app/api/archive.py](app/api/archive.py) · [app/core/directory_governance.py](app/core/directory_governance.py) · [app/core/directory_merge.py](app/core/directory_merge.py) · [app/core/inspector.py](app/core/inspector.py) · [app/core/source_cleanup_assets.py](app/core/source_cleanup_assets.py) · [frontend/index.html](frontend/index.html)。
+- **核心 REST 接口**：`POST /api/archive/preview`（只读预检、批次聚合 `show_root_plans` 与存量残缺分段自动导流）、`POST /api/archive/execute`（执行归档、异名对齐与双状态外层收尾）、`POST /api/archive/show-root-cleanup/preview` & `/execute`（独立剧根收尾预览与执行）、`GET /api/archive/last-batch/{task_id}`（查询最近批次回执）、`POST /api/archive/reconcile`（双端对账与断点续传）、`POST /api/tasks/{task_id}/seasons/{record_id}/reconcile-source`（核对源目录是否还在对账）。
+- **核心源码落点**：[app/core/segments.py](app/core/segments.py) · [app/core/episode_parser.py](app/core/episode_parser.py) · [app/core/season_classifier.py](app/core/season_classifier.py) · [app/api/archive.py](app/api/archive.py) · [app/services/show_root_cleanup_service.py](app/services/show_root_cleanup_service.py) · [app/services/directory_ledger_service.py](app/services/directory_ledger_service.py) · [app/models/directory_audit.py](app/models/directory_audit.py) · [app/core/directory_governance.py](app/core/directory_governance.py) · [app/core/directory_merge.py](app/core/directory_merge.py) · [app/core/inspector.py](app/core/inspector.py) · [app/core/source_cleanup_assets.py](app/core/source_cleanup_assets.py) · [frontend/index.html](frontend/index.html)。
 
 ---
 
@@ -217,6 +232,7 @@ $$\text{① 终态与路径边界} \to \text{② 分类/冲突/目录组门禁} 
 
 ### 7.2 自动化回归测试套件映射
 
+- [tests/test_v2612_directory_ledger_and_root_cleanup.py](tests/test_v2612_directory_ledger_and_root_cleanup.py) · [tests/test_v2612_ledger_ui.js](tests/test_v2612_ledger_ui.js)（A28–A32：`period_ready` 保留全部版本归档删根、`S01+S02` 同批/串行合并收尾、`.!qb` 与假删显式转待收尾、同 ID 嵌套对齐与删任务作废旧计划回归）
 - [tests/test_v262_batch1_inspection_and_sub_gap.py](tests/test_v262_batch1_inspection_and_sub_gap.py) · [tests/test_v262_batch3_large_task_tab_perf.py](tests/test_v262_batch3_large_task_tab_perf.py)（A26–A27：初检超时保留既有齐全记录、单目录重试与跨目录互补归档按需明细一致性回归）
 - [tests/test_v2597_smart_segment_auto_archive.py](tests/test_v2597_smart_segment_auto_archive.py)（A22：衍生分段、整集+分段共存、成套分段、英文篇章副标题自动放行，孤立 `part4` 自动转 `download_needed`、跨库上下段互补与 `Party` 词边界）
 - [tests/test_v2596_uuid_scrape_temp_cleanup.py](tests/test_v2596_uuid_scrape_temp_cleanup.py)（A12：Emby 原子保存残留 UUID 刮削临时文件识别、归档预检剧根过滤与清源收尾）
@@ -229,10 +245,12 @@ $$\text{① 终态与路径边界} \to \text{② 分类/冲突/目录组门禁} 
 
 ---
 
-## 附录：关键版本演进脉络（v2.5.36 ~ v2.6.2）
+## 附录：关键版本演进脉络（v2.5.36 ~ v2.6.12）
 
 | 版本 | 日期 | 本模块关键演进摘要 |
 | :---: | :---: | :--- |
+| **v2.6.12** | 2026-12-05 | **分段保留版本与同剧多季归档外层自动收尾闭环、双状态回执与同 ID 嵌套对齐**：解除 `preserve_versions` 跳过剧根清理限制，新增批次聚合 `show_root_plans` 消除同剧多季互锁，分离 `season_state` 与 `root_state` 杜绝外层未清静默记 `archived`，支持同 ID 祖孙嵌套对齐与删任务失效旧计划 |
+| **v2.6.7** | 2026-12-03 | **整期文件与完整 Part 分段混合覆盖全季核验对齐** |
 | **v2.6.2** | 2026-12-02 | **初检核实范围保护与跨目录互补轻量分类**：目录超时保留上次已核实的齐全可归档记录并支持单目录重试；两阶段分类保留多源目录互补归档判定并按命中页签生成卡片明细 |
 | **v2.6.0** | 2026-12-02 | **归档预检计划绑定、旧译名剧根漂移前置拦截与大批次历史回执顺序恢复** |
 | **v2.5.97** | 2026-12-01 | **智能分段完整性免手动自动归档与残缺单分段自动转「缺集待补」闭环**：废除一刀切 `segment_number` 拦截，统一自动识别并放行衍生分段（加更／福利局）、整期+分段共存、集内／跨集连续配齐分段及英文篇章标题 `Part`（如 `Finale.Part.2`），修复 `Party` 英文词误吸并支持跨库上下段互补合并；孤立残缺单分段（如仅存 `S03E01-part4`）全自动剔除伪齐全并自愈转入「缺集待补」排队补齐；本方案升级至 `v2.5.97` |

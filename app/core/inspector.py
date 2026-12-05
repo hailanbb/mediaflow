@@ -131,6 +131,10 @@ class InspectionResult:
     directory_states: dict[str, dict[str, Any]] = field(default_factory=dict)
     failed_directories: list[dict[str, Any]] = field(default_factory=list)
     unscanned_directories: list[str] = field(default_factory=list)
+    top_level_ledger: list[dict[str, Any]] = field(default_factory=list)
+    physical_season_dir_count: int = 0
+    total_file_count: int = 0
+    video_file_count: int = 0
 
     def compute_summary(self) -> None:
         """根据 seasons 计算汇总统计。"""
@@ -158,18 +162,38 @@ def _classify_dir_read_error(exc: BaseException) -> str:
 
 
 def compute_archive_target(show_path: str, season_path: str, archive_root: str, global_source_root: str = "") -> str:
-    """计算归档目标路径。"""
+    """计算归档目标路径（若存在显式同 TMDB ID 祖孙嵌套，自动对齐至顶层剧根位置，避免复制多余嵌套层）。"""
     if not archive_root:
         return ""
     arch_norm = archive_root.rstrip("/")
     if season_path.startswith(arch_norm + "/") or season_path == arch_norm:
         return season_path
+
+    from app.core.directory_governance import resolve_effective_top_show_path
+
+    norm_season = normalize_dir_path(season_path)
+    norm_show = normalize_dir_path(show_path) if show_path else posixpath.dirname(norm_season)
+    probe_show = posixpath.dirname(norm_season) if (norm_season and norm_season != norm_show) else norm_show
+    top_show = resolve_effective_top_show_path(probe_show, global_source_root, archive_root)
+
+    effective_season_src = season_path
+    if top_show and probe_show and (top_show != probe_show or top_show != norm_show):
+        if norm_season == probe_show or norm_season == norm_show:
+            effective_season_src = top_show
+        elif norm_season.startswith(top_show + "/"):
+            # 折叠同 ID 内层嵌套目录，保留其下的 Season 子目录结构
+            inner_tail = norm_season[len(top_show):].lstrip("/")
+            tail_parts = [p for p in inner_tail.split("/") if p]
+            top_tid = extract_dir_tmdb_id(posixpath.basename(top_show))
+            cleaned_tail = [p for p in tail_parts if not (top_tid and extract_dir_tmdb_id(p) == top_tid)]
+            effective_season_src = f"{top_show}/{'/'.join(cleaned_tail)}" if cleaned_tail else top_show
+
     if global_source_root:
         src_norm = global_source_root.rstrip("/")
-        if season_path.startswith(src_norm + "/") or season_path == src_norm:
-            rel = season_path[len(src_norm):].lstrip("/")
+        if effective_season_src.startswith(src_norm + "/") or effective_season_src == src_norm:
+            rel = effective_season_src[len(src_norm):].lstrip("/")
             return f"{arch_norm}/{rel}"
-    parts = season_path.rstrip("/").split("/")
+    parts = effective_season_src.rstrip("/").split("/")
     if len(parts) >= 2:
         return f"{arch_norm}/{parts[-2]}/{parts[-1]}"
     return f"{arch_norm}/{parts[-1]}"
@@ -1007,8 +1031,15 @@ async def run_inspection(
             })
 
     async def _inspect_single_show(show_item: dict) -> list[SeasonDiagnosis]:
-        show_name = show_item["name"]
-        show_path = show_item["path"]
+        nested_info = show_item.get("nested_hierarchy") if isinstance(show_item.get("nested_hierarchy"), dict) else None
+        inner_show_name = show_item["name"]
+        inner_show_path = show_item["path"]
+        if nested_info and not nested_info.get("has_sibling_other_dirs") and nested_info.get("outer_show_path"):
+            show_name = str(nested_info.get("outer_show_name") or inner_show_name)
+            show_path = str(nested_info.get("outer_show_path") or inner_show_path)
+        else:
+            show_name = inner_show_name
+            show_path = inner_show_path
         norm_show = normalize_dir_path(show_path)
         if cancelled_tasks and task_id and task_id in cancelled_tasks:
             _mark_show_unscanned(show_path, show_name)
@@ -1021,7 +1052,7 @@ async def run_inspection(
             all_items = cached_entries
         else:
             try:
-                all_items = await cd2_client.list_files(show_path)
+                all_items = await cd2_client.list_files(inner_show_path)
                 result.directory_states[norm_show] = {
                     "path": norm_show,
                     "name": show_name,
@@ -1321,6 +1352,8 @@ async def run_inspection(
                     season_files = await mark_verified_auxiliary_folders(season_files, cd2_client)
                 video_items = [f for f in season_files if not f["isDirectory"] and is_video_file(f["name"])]
                 if norm_season and not is_virtual_missing_season:
+                    s_file_cnt = sum(1 for x in season_files if not x.get("isDirectory")) if season_path != show_path else 0
+                    s_vid_cnt = len(video_items) if season_path != show_path else 0
                     async with lock:
                         result.directory_states[norm_season] = {
                             "path": norm_season,
@@ -1329,6 +1362,9 @@ async def run_inspection(
                             "error": "",
                             "error_kind": "",
                             "is_root": norm_season == norm_source_path,
+                            "ledger_kind": "season_dir" if season_path != show_path else "flat_show_season",
+                            "file_count": s_file_cnt,
+                            "video_count": s_vid_cnt,
                         }
             except Exception as e:
                 result.errors.append(f"扫描 {show_name}/S{season_num:02d} 失败: {e}")
@@ -1834,7 +1870,26 @@ async def run_inspection(
                                 arc_parts_map = (info.get("parts") or {}) if info else {}
                                 if any(any(v) for v in arc_parts_map.values()):
                                     arc_p_tot = len(arc_parts_map)
-                                    arc_whole_ver = bool(season_finished and arc_p_tot > 0 and db_tot and db_tot == arc_p_tot)
+                                    if db_tot and db_tot > arc_p_tot and (info.get("bound") or db_tot > (tmdb_tot or 0)):
+                                        arc_p_tot = db_tot
+                                    arc_reg_parsed = [
+                                        parse_episode(it["name"], it["path"], it.get("size", 0))
+                                        for it in archive_items
+                                        if not it["isDirectory"] and is_video_file(it["name"])
+                                    ]
+                                    arc_reg_only = [ep_a for ep_a in arc_reg_parsed if _verified_video(ep_a, season_num)]
+                                    arc_whole_ver = bool(
+                                        season_finished
+                                        and arc_p_tot > 0
+                                        and (
+                                            (db_tot and db_tot == arc_p_tot)
+                                            or (
+                                                len(arc_reg_only) >= arc_p_tot
+                                                and all(ep_a.segment_part is None for ep_a in arc_reg_only)
+                                                and set(range(1, arc_p_tot + 1)) <= {e for ep_a in arc_reg_only for e in ep_a.episode_numbers}
+                                            )
+                                        )
+                                    )
                                     arc_p_struct = diagnose_periods_structured(
                                         archive_items,
                                         season_num,
@@ -1927,7 +1982,17 @@ async def run_inspection(
                             "cross_category_archive": bool(is_cross_category_archive),
                         }
                         if actual:
+                            s0_content_covered = True
+                            if season_num == 0 and parsed_episodes:
+                                src_s0_keys = {ep.content_unit_key for ep in parsed_episodes if ep.file_size_bytes > 0}
+                                arc_s0_keys = {
+                                    parse_episode(it["name"], it["path"], it.get("size", 0)).content_unit_key
+                                    for it in archive_items
+                                    if not it["isDirectory"] and is_video_file(it["name"]) and int(it.get("size") or 0) > 0
+                                }
+                                s0_content_covered = bool(src_s0_keys) and (src_s0_keys <= arc_s0_keys)
                             alias_covered = (alias and archive_verified and source_eps and source_eps <= archived_eps
+                                             and s0_content_covered
                                              and not pending_emby_extras
                                              and not uncertain_source and actual != season_path
                                              and not any(segment_number(i["name"]) for i in season_files + archive_items))
@@ -1935,12 +2000,14 @@ async def run_inspection(
                                 status = "already_archived"
                                 detail = (f"按同一 TMDB ID 和季号核实别名归档目录，已齐 {total_eps}/{total_eps} 集。"
                                           f"源端 {len(source_eps)} 集在归档中均有对应正片，可删除本季源端。")
-                            elif not source_eps or alias or uncertain_source or actual == season_path:
-                                if season_finished or actual == season_path or alias:
+                            elif not source_eps or alias or uncertain_source or actual == season_path or (season_num == 0 and not s0_content_covered):
+                                if season_finished or actual == season_path or alias or (season_num == 0 and not s0_content_covered):
                                     status = "archive_check"
                                     official = f"本季资料共 {total_eps} 集" if expected else "资料总集数未知"
                                     coverage = (f"归档库已核实 {len(expected & archived_eps)}/{total_eps} 集"
                                                 if expected else f"归档库已识别 {len(archived_eps)} 集")
+                                    if season_num == 0 and not s0_content_covered:
+                                        coverage += "（特辑/加更文件名与归档现有特辑内容不同，不可按集号直接当覆盖证据）"
                                     if missing:
                                         coverage += f"，两库尚未核实的集号 {missing}"
                                     if actual == season_path:
@@ -1954,7 +2021,7 @@ async def run_inspection(
                                 if total_eps and any(n > total_eps for n in source_eps):
                                     status = "review_needed"
                                     detail += "。归档前请核对超出资料范围的视频"
-                                elif source_eps <= archived_eps and archive_verified and not pending_emby_extras:
+                                elif source_eps <= archived_eps and archive_verified and s0_content_covered and not pending_emby_extras:
                                     status = "already_archived"
                                     detail = f"归档库已包含源端正片集号 {sorted(source_eps)}，可复核源端重复版本"
                                 elif expected and not missing and not duplicates:
@@ -2294,6 +2361,7 @@ async def run_inspection(
             from app.core.auxiliary_inventory import is_ignorable_junk_or_scrape_temp, is_standard_scrape_asset
             attachments = {".nfo", ".jpg", ".jpeg", ".png", ".webp", ".tbn", ".svg", ".xml"}
             source_root_followup_flag = False
+            pure_show_root_shell_flag = False
 
             def _is_pure_scrape_or_junk(f_item: dict) -> bool:
                 if f_item.get("isDirectory"):
@@ -2307,13 +2375,12 @@ async def run_inspection(
 
             if (
                 status == "archive_check"
-                and archive_verified
                 and season_finished
                 and actual
                 and normalize_dir_path(actual) != normalize_dir_path(season_path)
                 and not parsed_episodes
             ):
-                if is_virtual_missing_season:
+                if is_virtual_missing_season and (archive_verified or len(archived_eps) > 0):
                     root_check_items = [
                         it for it in all_items
                         if not (it.get("isDirectory") and (it.get("name") in _SKIP_DIRS or it.get("name") == "合并保留"))
@@ -2321,11 +2388,39 @@ async def run_inspection(
                     if all(_is_pure_scrape_or_junk(it) for it in root_check_items):
                         status = "already_archived"
                         source_root_followup_flag = True
+                        pure_show_root_shell_flag = True
+                        if archive_verified and total_eps:
+                            detail = (
+                                f"归档库全 {total_eps}/{total_eps} 集正片已齐，本季源目录已清理、仅剩剧集外层刮削外壳，"
+                                "可执行「继续清理剧集外层」回收残留目录。"
+                            )
+                        else:
+                            detail = (
+                                f"本季源目录已移走、仅剩剧集外层标准刮削外壳；同分类归档库已核实存在 {len(archived_eps)} 个有效剧集编号媒体，"
+                                "可生成剧根级收尾预览核验后回收残留目录。"
+                            )
+                elif nested_info and not nested_info.get("has_sibling_other_dirs") and (archive_verified or len(archived_eps) > 0):
+                    outer_files_only = [
+                        it for it in (nested_info.get("outer_entries") or [])
+                        if not it.get("isDirectory")
+                    ]
+                    inner_files_only = [
+                        it for it in all_items
+                        if not it.get("isDirectory")
+                    ]
+                    if (
+                        not loose_files
+                        and all(_is_pure_scrape_or_junk(f) for f in season_files)
+                        and all(_is_pure_scrape_or_junk(f) for f in inner_files_only)
+                        and all(_is_pure_scrape_or_junk(f) for f in outer_files_only)
+                    ):
+                        status = "already_archived"
+                        source_root_followup_flag = True
                         detail = (
-                            f"归档库全 {total_eps}/{total_eps} 集正片已齐，本季源目录已清理、仅剩剧集外层刮削外壳，"
-                            "可执行「继续清理剧集外层」回收残留目录。"
+                            f"同 TMDB ID 祖孙目录嵌套（顶层：{show_name}，内层：{inner_show_name}），"
+                            f"源端内外层均仅剩刮削附件且归档剧根已核实对应季度媒体，可按由内到外顺序预览收尾。"
                         )
-                elif all(_is_pure_scrape_or_junk(f) for f in season_files):
+                elif archive_verified and all(_is_pure_scrape_or_junk(f) for f in season_files):
                     status = "already_archived"
                     if alias:
                         detail = (
@@ -2542,6 +2637,21 @@ async def run_inspection(
                 **({"mp_pack_evidence": mp_pack_ev} if mp_pack_ev else {}),
                 **({"emby_extras_plan": pending_emby_extras} if pending_emby_extras else {}),
                 **({"source_root_followup": True} if source_root_followup_flag else {}),
+                **({"is_pure_show_root_shell": True} if pure_show_root_shell_flag else {}),
+                **(
+                    {
+                        "nested_hierarchy": {
+                            "is_nested_same_id": True,
+                            "outer_show_path": str(nested_info.get("outer_show_path") or show_path),
+                            "outer_show_name": str(nested_info.get("outer_show_name") or show_name),
+                            "inner_show_path": normalize_dir_path(inner_show_path),
+                            "inner_show_name": inner_show_name,
+                            "has_sibling_other_dirs": bool(nested_info.get("has_sibling_other_dirs")),
+                        }
+                    }
+                    if nested_info
+                    else {}
+                ),
             }
 
             if db is not None:
@@ -2803,6 +2913,23 @@ async def run_inspection(
     result.unscanned_directories = sorted(
         k for k, v in result.directory_states.items() if isinstance(v, dict) and v.get("state") == "unscanned"
     )
+    try:
+        from app.services.directory_ledger_service import build_top_level_ledger_from_inspection
+
+        ledger_out = build_top_level_ledger_from_inspection(
+            source_path=norm_source_path,
+            scan_stats=scan_stats,
+            directory_states=result.directory_states,
+            seasons=result.seasons,
+            failed_directories=result.failed_directories,
+        )
+        result.top_level_ledger = list(ledger_out.get("items") or [])
+        l_counts = ledger_out.get("counts") or {}
+        result.physical_season_dir_count = int(l_counts.get("physical_season_dir_count") or 0)
+        result.total_file_count = int(l_counts.get("total_file_count") or 0)
+        result.video_file_count = int(l_counts.get("video_file_count") or 0)
+    except Exception as led_err:
+        log.warning("汇总实盘目录账本异常: %s", led_err)
     log.info(
         "初检完成: %d季 (归档=%d, 复核=%d, 补集=%d, 连载=%d, 已归档=%d)",
         len(result.seasons),
@@ -2846,9 +2973,11 @@ async def _discover_shows(
     cancelled_tasks=None,
     task_id: str | None = None,
     is_root: bool = True,
-    scan_stats: dict[str, int] | None = None,
+    scan_stats: dict[str, Any] | None = None,
     dir_states: dict[str, dict[str, Any]] | None = None,
     failed_dirs_out: list[dict[str, Any]] | None = None,
+    nested_ancestor: dict[str, Any] | None = None,
+    top_dir_key: str = "",
 ) -> None:
     """递归发现剧集目录。
 
@@ -2917,6 +3046,9 @@ async def _discover_shows(
     has_season_dir = False
     has_video = False
     subdirs: list[dict] = []
+    season_dir_count_here = 0
+    file_count_here = 0
+    video_count_here = 0
 
     for item in items:
         name = item["name"]
@@ -2926,15 +3058,46 @@ async def _discover_shows(
             sn = _parse_season_number(name)
             if sn is not None:
                 has_season_dir = True
+                season_dir_count_here += 1
             subdirs.append(item)
         else:
+            file_count_here += 1
             if is_video_file(name):
                 has_video = True
+                video_count_here += 1
+
+    if scan_stats is not None:
+        if is_root:
+            top_entries = []
+            for sub in subdirs:
+                nsub = normalize_dir_path(sub.get("path") or f"{norm_dir}/{sub.get('name','')}")
+                top_entries.append({
+                    "path": nsub,
+                    "name": str(sub.get("name") or posixpath.basename(nsub)),
+                    "cd2_id": str(sub.get("id") or sub.get("fileId") or ""),
+                })
+            scan_stats["top_level_entries"] = top_entries
+            scan_stats.setdefault("top_dir_metrics", {})
+        elif top_dir_key:
+            t_metrics = scan_stats.setdefault("top_dir_metrics", {}).setdefault(
+                top_dir_key,
+                {"files": 0, "videos": 0, "season_dirs": 0, "is_shell": False, "is_nested": False},
+            )
+            t_metrics["files"] += file_count_here
+            t_metrics["videos"] += video_count_here
+            t_metrics["season_dirs"] += season_dir_count_here
 
     labelled_children = any(re.search(r"\[tmdbid[=:]\d+\]|[（(]\d{4}[)）]", sub["name"], re.I)
                             for sub in subdirs)
     dir_name = dir_path.rstrip("/").rsplit("/", 1)[-1] if "/" in dir_path else dir_path
     non_aux_subdirs = [s for s in subdirs if s.get("name") != "合并保留"]
+    outer_tid = extract_dir_tmdb_id(dir_name) if not is_root else ""
+    same_tid_children = [
+        s for s in non_aux_subdirs
+        if outer_tid and extract_dir_tmdb_id(str(s.get("name") or "")) == outer_tid
+    ]
+    other_non_aux_subdirs = [s for s in non_aux_subdirs if s not in same_tid_children]
+
     has_show_scrape_marker = any(
         not item["isDirectory"]
         and (
@@ -2962,23 +3125,35 @@ async def _discover_shows(
                 "error": "",
                 "error_kind": "",
                 "is_root": is_root,
+                "ledger_kind": "attachment_shell" if is_shell_show_dir else "show_root",
+                "file_count": file_count_here,
+                "video_count": video_count_here,
+                "season_dir_count": season_dir_count_here,
             }
+        if scan_stats is not None and top_dir_key and is_shell_show_dir:
+            scan_stats["top_dir_metrics"][top_dir_key]["is_shell"] = True
         # 这是一个剧集目录，携带已列出的目录项供本剧直接消费，避免进入分析后重复 list_files
         item_rec: dict[str, Any] = {"name": dir_name, "path": dir_path, "entries": items}
         if is_shell_show_dir:
             item_rec["is_shell_show_dir"] = True
         if stable_id:
             item_rec["stable_id"] = stable_id
+        if nested_ancestor and outer_tid and outer_tid == str(nested_ancestor.get("outer_tmdb_id") or ""):
+            item_rec["nested_hierarchy"] = dict(nested_ancestor)
         results.append(item_rec)
     else:
         if dir_states is not None and norm_dir:
             dir_states[norm_dir] = {
                 "path": norm_dir,
                 "name": dir_name,
-                "state": "verified_non_empty" if (subdirs or has_video) else "verified_empty",
+                "state": "verified_non_empty" if (subdirs or has_video or file_count_here > 0) else "verified_empty",
                 "error": "",
                 "error_kind": "",
                 "is_root": is_root,
+                "ledger_kind": "nested_same_id" if same_tid_children else ("empty_dir" if (not subdirs and file_count_here == 0) else "category_container"),
+                "nested_children": [normalize_dir_path(c.get("path") or "") for c in same_tid_children] if same_tid_children else [],
+                "file_count": file_count_here,
+                "video_count": video_count_here,
             }
             for sub in subdirs:
                 norm_sub = normalize_dir_path(sub.get("path") or "")
@@ -2991,13 +3166,27 @@ async def _discover_shows(
                         "error_kind": "",
                         "is_root": False,
                     })
+        if scan_stats is not None and top_dir_key and same_tid_children:
+            scan_stats["top_dir_metrics"][top_dir_key]["is_nested"] = True
         if not is_root and not subdirs and not has_video and scan_stats is not None:
             scan_stats["skipped_empty_dirs"] = int(scan_stats.get("skipped_empty_dirs", 0)) + 1
-        # 这是分类目录，继续递归
+        # 这是分类目录或同 ID 嵌套外层目录，继续递归
         for sub in subdirs:
             if cancelled_tasks and task_id and task_id in cancelled_tasks:
                 return
             sub_sid = str(sub.get("id") or sub.get("fileId") or "")
+            norm_sub_p = normalize_dir_path(sub.get("path") or "")
+            child_top_key = norm_sub_p if is_root else top_dir_key
+            child_nested_ctx = None
+            if sub in same_tid_children:
+                child_nested_ctx = nested_ancestor or {
+                    "outer_show_path": norm_dir,
+                    "outer_show_name": dir_name,
+                    "outer_tmdb_id": outer_tid,
+                    "outer_entries": items,
+                    "outer_stable_id": stable_id,
+                    "has_sibling_other_dirs": bool(other_non_aux_subdirs),
+                }
             await _discover_shows(
                 cd2_client,
                 sub["path"],
@@ -3012,6 +3201,8 @@ async def _discover_shows(
                 scan_stats=scan_stats,
                 dir_states=dir_states,
                 failed_dirs_out=failed_dirs_out,
+                nested_ancestor=child_nested_ctx,
+                top_dir_key=child_top_key,
             )
 
 

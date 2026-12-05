@@ -1,8 +1,23 @@
-# MediaFlow「待复核清理」模块需求与交互方案 v2.6.11
+# MediaFlow「待复核清理」模块需求与交互方案 v2.6.12
 
-> **当前基线**　MediaFlow v2.6.11，2026-12-04。
+> **当前基线**　MediaFlow v2.6.12，2026-12-05。新增外层收尾独立预览、同剧多季单卡收敛、同 ID 祖孙嵌套治理与实盘目录账本（R41–R45）。
 
-### 副本清理的内容保护和执行回执
+## v2.6.12 · 剧根外层收尾独立预览、同剧单卡收敛与同 ID 嵌套治理（2026-12-05）
+
+- **单剧单卡收敛与外层收尾独立预览**　同一 `show_path` 下多条仅剩外层外壳待收尾记录（`already_archived` 且无季目录或 `source_root_followup=True`）按 `shell_root:{show_path}` 收敛为单张主卡，避免按季重复展示删根按钮。新增 `POST /api/archive/show-root-cleanup/preview` 与 `/execute`（卡片「预览收尾」），每次按最新 CD2 实盘枚举列出缺失公共刮削补齐、同名同大冗余销毁、同名异大附件字节差异与活跃下载阻断原因。
+- **纯刮削外壳收尾与跨季／无归档硬拦截**　同分类归档已核实存在完整剧集且源端仅剩标准剧级／季级刮削外壳时，确认后安全收尾并强刷父目录核减顶层目录数；同分类无归档目录（如《导演竞技场》）、归档仅有 `S02` 而源端为纯附件 `S01`（如《背包客》`S01`）以及存在未收录独立内容键的 `Specials / Season 0`（如《半熟恋人》）一律阻断删源，严禁用归档他季核销源端本季。
+- **同 ID 祖孙目录嵌套与双源目录归并保护**　显式同 `[tmdbid=ID]` 的外层／内层嵌套目录（如《死亡游戏》）自动上溯真实顶层目录对齐分类与归档路径，卡片同屏展示「真实顶层」与「嵌套内层」路径并标 `同ID目录嵌套`；收尾预览展示内外层同名附件字节差异，严格按 `Season -> 内层剧根 -> 外层剧根` 由内到外逐层清理且零覆盖归档已有文件，显式异 ID 子目录严格保护。同 ID 双源目录合并（如《开播！短剧季》）完整保留互补集与独立内容版本；提供只读接口 `GET /api/tasks/audit/orphan-directory-groups` 诊断孤立目录组，默认零自动删改。
+- **实盘顶层目录账本与删任务审计留存**　任务顶栏与侧栏提供「实盘目录账本」原生 `<dialog id="directoryLedgerDialog">` 弹窗，严格分列「CD2 实盘顶层目录数」与「五模块作品季数」，待办为 `0` 时提示「待办为 0 不代表网盘已清空」。删除旧任务自动作废未执行的 `previewed` 预览令牌，同时保留 `directory_cleanup_audits` 收尾回执与 `source_directory_ledgers` 实盘账本。
+
+| 验收 | 操作与预期 |
+|---|---|
+| R41 | 同剧多季归档后仅剩外层待收尾时合并渲染为 1 张外层卡片；点击「预览收尾」实时重读 CD2，列出补齐与删除明细，预览后新增视频、字幕、子目录或 `.!qb/.aria2/.part` 临时文件立即阻断。 |
+| R42 | 同分类归档已齐的纯刮削外壳确认收尾后父目录强刷消失、顶层实盘目录数同步核减；《导演竞技场》（无同分类归档）、《背包客》`S01`（归档仅 `S02`）与《半熟恋人》`Specials` 严格保留。 |
+| R43 | 《死亡游戏》同 `[tmdbid=312586]` 祖孙嵌套目录同屏展示顶层与内层路径及同名附件字节差异，确认后按 `Season 2 -> 内层 -> 外层` 由内到外收尾且不覆盖归档已有附件；异 ID 子目录不穿透。 |
+| R44 | 同 ID 多目录归并保留互补集与独立衍生版本；`/api/tasks/audit/orphan-directory-groups` 仅只读返回脱离活跃任务的目录组清单，不执行自动写入。 |
+| R45 | 删除旧任务后历史预览令牌失效报错，而 `directory_cleanup_audits` 与 `source_directory_ledgers` 完整保留并支持从最新实盘重建外层待办。 |
+
+## v2.6.11 · 副本清理的内容保护和执行回执（2026-12-04）
 
 - R38　正片与同号的“萌娃当家”或集号后标记 Kids 的衍生节目分别保留。其专属刮削文件也须保留。普通与强制预览使用同一判断。
 - R39　清理规则更新后，旧清单须重新预览。执行时继续核对文件身份和本次确认的保留、删除范围。
@@ -14,7 +29,7 @@
 各模块共用作品身份、期／集／段、内容类别、剪辑版本和技术副本的统一识别结果。**CD2 源目录数、作品季数、目录组数、物理记录数与文件数严格分开统计并实时透明对账，绝不混加。** 一次确认执行后自动完成双端核验、网盘目录合并刷新与五模块重算分流，无需重新跑整任务初检。
 
 - **总体架构依据**：[五模块处理流程重构与智能清理方案 v2.5.44](MediaFlow五模块处理流程重构与智能清理方案-v2.5.44.md)
-- **五模块关联方案**：[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.11.md) · [异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.9.md) · [缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.10.md) · [齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.2.md) · [连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.2.md)
+- **五模块关联方案**：[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.12.md) · [异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.12.md) · [缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.12.md) · [齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.12.md) · [连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.12.md)
 
 ---
 
@@ -182,10 +197,10 @@
    - 在多记录 `_clean_source_redundant_impl` 及「批量冗余清理」作业中启用 `defer_parent_refresh=True`：单剧删除执行期间跳过对公共分类父目录（如 `/115/.../日本剧集`）及零写入 `archive_target` 的逐次重复强刷；
    - 待本批次全部删除动作执行完毕后，由 `_verify_deferred_deleted_dirs_batch` 对去重后的公共父目录**集中执行 1 次 `force_refresh=True` 强读后验**（若遇网盘短暂缓存延迟，自动执行 `0.5s → 1.0s` 短退避重读）；
    - **防假删除安全兜底**：若退避重读后某源剧根／源季目录仍在父目录中可见，系统精准将该单条记录从 `cleaned_redundant` **回退为 `already_archived`** 并写明 *“删除后仍可见，保留待复核重试”*，绝不把假删除误标为已结案；在 50+ 季批量清源场景下累计减少超过 `250` 次远程强读请求，根治 115 / CloudDrive2 高频强刷限流卡顿。
-4. **三态真实回执**：
-   - `本季已清理，剧集外层已移除`：源季与源剧根均已核验消失，彻底结案；
-   - `本季已清理，剧集外层保留`：源剧根因存在其他季或视频合理保留，本季结案；
-   - `本季已清理，剧集外层待处理`：外层刮削补齐、未知附件核查或空壳删除未完成，记录保留在本模块且按钮切换为 **「继续清理剧集外层」**。
+4. **三态真实回执与独立审计账本（v2.6.12 升级）**：
+   - `本季已清理，剧集外层已移除`（`root_state="root_cleaned"`）：源季与源剧根均已强刷核验消失，同步更新 `source_directory_ledgers` 为 `deleted_verified`；
+   - `本季已清理，剧集外层保留`（`root_state="root_retained_expected"`）：源剧根因存在其他季或视频合理保留，本季结案；
+   - `本季已清理，剧集外层待处理（外层待收尾）`（`root_state="root_cleanup_pending"`）：外层刮削补齐、未知附件核查、活跃下载临时文件或空壳删除未完成，记录按 `shell_root:{show_path}` 单卡保留在本模块，提供 **「预览收尾」** 与 **「继续清理剧集外层」**。
 
 ---
 
@@ -285,10 +300,12 @@
   - 多目录索引与目标候选治理：[app/core/directory_governance.py](app/core/directory_governance.py)
   - 同 ID 全季归并、归并后即时重算与退避清理引擎：[app/core/directory_merge.py](app/core/directory_merge.py)
   - 五模块互斥分流与源目录对账统计：[app/core/season_classifier.py](app/core/season_classifier.py) · [app/services/gap_fill_tracker.py](app/services/gap_fill_tracker.py)
-  - 单条目录组预览／执行／离线重算升级接口：[app/api/tasks.py](app/api/tasks.py)
-  - 双模式批量预览／异步执行／合并单次刷新清源接口：[app/api/archive.py](app/api/archive.py)
-  - 前端源目录对账条、卡片交互与弹窗视图：[frontend/index.html](frontend/index.html)
+  - 独立清理审计回执与实盘顶层目录账本：[app/models/directory_audit.py](app/models/directory_audit.py) · [app/services/directory_ledger_service.py](app/services/directory_ledger_service.py) · [app/services/show_root_cleanup_service.py](app/services/show_root_cleanup_service.py)
+  - 单条目录组预览／执行／离线重算升级／实盘目录账本接口：[app/api/tasks.py](app/api/tasks.py)
+  - 双模式批量预览／异步执行／外层收尾预览与执行接口：[app/api/archive.py](app/api/archive.py)
+  - 前端源目录对账条、实盘目录账本 `<dialog>` 弹窗与卡片交互：[frontend/index.html](frontend/index.html)
 - **关键自动化回归套件**：
+  - [tests/test_v2612_directory_ledger_and_root_cleanup.py](tests/test_v2612_directory_ledger_and_root_cleanup.py) · [tests/test_v2612_ledger_ui.js](tests/test_v2612_ledger_ui.js)（外层收尾独立预览、15 外壳收尾核减、跨季/无归档/Specials 保护、同 ID 嵌套由内到外清理、删任务令牌失效与实盘账本原生弹窗契约）
   - [tests/test_v265_segmented_clean_and_merge_nfo_drift.py](tests/test_v265_segmented_clean_and_merge_nfo_drift.py)（综艺成对分段与拆分版清源覆盖核验、同剧外层季联动结案、异名改名免源快照与目标目录刮削刷新豁免回归）
   - [tests/test_v262_batch1_inspection_and_sub_gap.py](tests/test_v262_batch1_inspection_and_sub_gap.py) · [tests/test_v262_batch3_large_task_tab_perf.py](tests/test_v262_batch3_large_task_tab_perf.py)（初检目录超时保留上次有效结果、单目录增量重试与跨目录归并按需明细一致性回归）
   - [tests/test_v2596_uuid_scrape_temp_cleanup.py](tests/test_v2596_uuid_scrape_temp_cleanup.py)（Emby UUID 刮削临时文件精准识别与边界防护、外层继续收尾原地销毁不污染归档、归档预检与 `.tmp` 防误拦回归）
@@ -300,10 +317,12 @@
 
 ---
 
-## 附录：关键版本演进脉络（v2.5.29 ~ v2.6.5）
+## 附录：关键版本演进脉络（v2.5.29 ~ v2.6.12）
 
 | 版本 | 日期 | 本模块关键演进摘要 |
 | :---: | :---: | :--- |
+| **v2.6.12** | 2026-12-05 | **外层收尾独立预览、同剧单卡收敛、同 ID 祖孙嵌套治理与独立实盘目录账本**：按 `shell_root:{show_path}` 收敛同剧外层待收尾卡，新增 `show-root-cleanup` 预览／执行接口、同 ID 嵌套由内到外逐层清理、只读孤立目录组检查、`source_directory_ledgers` 实盘账本与 `directory_cleanup_audits` 跨任务审计留存 |
+| **v2.6.11** | 2026-12-04 | **衍生节目（萌娃当家 / Kids）独立保留保护与单季清理部分执行回执** |
 | **v2.6.5** | 2026-12-03 | **综艺分段与拆分版清源覆盖核验对齐、同剧外层收敛及归并刮削刷新豁免**：清源核验对齐 `count_effective_segmented_units` 成对分段折算与 `is_split_edition` 整期覆盖，移除源剧根后同步结案同剧其余虚拟外层季记录；异名归档改名免采源快照，多源合并豁免目标规范目录无碰撞后台 `.nfo` 刷新 |
 | **v2.6.2** | 2026-12-02 | **初检核实范围增量更新保护、单目录重试与大任务两阶段按需明细**：区分「核实为空」「读取失败」「尚未扫描」，目录超时保留既有待复核季与目录组并提供「重试此目录」；季列表先完成跨目录轻量归并筛选，仅对命中作品季生成完整明细 |
 | **v2.6.0** | 2026-12-02 | **单季与勾选清理持久化计划绑定、预检后文件指纹漂移拦截与连载活跃下载核验保护** |

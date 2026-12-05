@@ -1,4 +1,16 @@
-# MediaFlow「异常剧集」模块需求与交互方案 v2.6.9
+# MediaFlow「异常剧集」模块需求与交互方案 v2.6.12
+
+## v2.6.12 同 ID 祖孙嵌套自愈、Specials 内容核验与实盘读取异常分列（2026-12-05）
+
+- **同 ID 祖孙目录嵌套路径对齐免误报（A08）**　源端外层与内层目录显式携带相同 `[tmdbid=ID]` 形成祖孙嵌套（如《死亡游戏》`.../综艺/死亡游戏 (2026) [tmdbid=312586]/死亡游戏 (2026) [tmdbid=312586]/Season 2`）时，`resolve_effective_top_show_path` 与 `compute_archive_target` 自动上溯剥离重复同 ID 中间层，将其分类键对齐至 `cat:电视剧/综艺`、归档目标对齐至标准一级剧根，避免因多算一层目录导致归档路径错位而误入 `archive_check`；显式异 `[tmdbid]` 子目录严格不合并，保留冲突核实。
+- **无归档纯外壳、`Specials` 特辑内容键与整期分段核验边界（A07）**　源端仅含刮削附件但同分类归档库无匹配剧集目录（如《导演竞技场》`[tmdbid=259092]`），或 `Specials / Season 0` 存在归档库未收录的独立特辑内容单元（如《半熟恋人》VIP 加更与先导片区分内容键），按真实播期与覆盖保留核实或待补，绝不静默伪标 `already_archived` 误删源端；`arc_whole_ver` 整期覆盖核验同步纳入成对 `Part` 分段与整期混合覆盖。
+- **实盘目录账本读取异常独立单列（A10）**　独立实盘账本 `source_directory_ledgers` 与对账弹窗将 CD2 读取超时或异常目录单列为 `scan_failed` / `unscanned`，绝不误计为空目录或已清理，并与异常页「待核实」及顶栏「重试此目录」保持一致。
+
+| 验收 | 操作与预期 |
+|---|---|
+| E34 | 《死亡游戏》同 `[tmdbid=312586]` 两层剧根嵌套挂 `Season 2` 时，分类键与归档目标自动对齐一级标准剧根，不误报 `archive_check`；异 `[tmdbid]` 嵌套仍按冲突隔离。 |
+| E35 | 同分类无归档目标的《导演竞技场》纯附件目录及含独有内容键的《半熟恋人》`Specials` 不误转 `already_archived`，零文件误删。 |
+| E36 | CD2 子目录扫描超时在实盘目录账本单列为 `scan_failed`，顶栏目录数与季数分列且保留「重试此目录」。 |
 
 ## v2.6.9 核查结果可解释回执（2026-12-04）
 
@@ -31,13 +43,13 @@
 
 已核实整期口径时，同一期满足资料映射所要求的全部 Part 分段可与其他期整期文件共同覆盖全季。仅有部分分段继续核对，三段期必须满足三段。齐全且播毕的季按现有归档规则分流，跨库内容继续版本核验。新增实际初检入口回归及边界回归通过，生产卡片重算待运行验收。
 
-> **当前基线**　MediaFlow v2.6.9，2026-12-04。既有验收编号延续使用，v2.6.2 的 E27–E28 保留，本次补充整期与完整分段混合覆盖验收。
+> **当前基线**　MediaFlow v2.6.12，2026-12-05。既有验收编号延续使用，新增 E34–E36。
 
 全局导航展示顺序统一为：**待复核清理 → 异常剧集 → 缺集待补 → 齐全可归档 → 连载留源**。
 分流短路计算遵循**“清理优先、播期先于补缺、物理实盘为唯一真相源”**原则：存在已证实同内容冗余副本、同分类同 TMDB ID 多目录规范化归并或归档已齐待清源（含同名／异名纯刮削源季、分段综艺已齐源壳、无季剧根外壳及跨二级分类核实归档已齐的源端残留空壳）时，优先在「待复核清理」治理；存在真实身份／季号／口径争议、目录读取失败或物理文件与外部索引不一致时进入「异常剧集」；其余再按已核实播期（连载留源优先）与集数覆盖（缺集待补／齐全可归档）互斥分流。
 
 - **总体架构依据**：[五模块处理流程重构与智能清理方案 v2.5.44](MediaFlow五模块处理流程重构与智能清理方案-v2.5.44.md)
-- **五模块关联方案**：[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.11.md) · [异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.9.md) · [缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.10.md) · [齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.2.md) · [连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.2.md)
+- **五模块关联方案**：[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.12.md) · [异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.12.md) · [缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.12.md) · [齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.12.md) · [连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.12.md)
 
 ---
 
@@ -167,9 +179,11 @@ CD2 目录发现与季扫描逐路径记录核实结果，严格区分「成功�
   - 初检引擎、站点整季包探针、归档分段验证与越界花絮规划：[app/core/inspector.py](app/core/inspector.py)
   - 发行文件名取证与中文+拼音／英文译名桥接：[app/core/identity_resolver.py](app/core/identity_resolver.py)
   - 归档迁移、Emby `extras` 自动落盘与原地整理接口：[app/api/archive.py](app/api/archive.py)
+  - 同 ID 祖孙嵌套路径治理与独立实盘目录账本：[app/core/directory_governance.py](app/core/directory_governance.py) · [app/services/directory_ledger_service.py](app/services/directory_ledger_service.py)
   - 任务远程重查缺席对账、手动复核与脱敏系统配置：[app/api/tasks.py](app/api/tasks.py) · [app/api/system.py](app/api/system.py)
-  - 前端详情弹窗、手动复核工作台与 CD2 目录直达按钮：[frontend/index.html](frontend/index.html)
+  - 前端详情弹窗、手动复核工作台、实盘账本弹窗与 CD2 目录直达按钮：[frontend/index.html](frontend/index.html)
 - **专项回归测试套件**：
+  - [tests/test_v2612_directory_ledger_and_root_cleanup.py](tests/test_v2612_directory_ledger_and_root_cleanup.py) · [tests/test_v269_recheck_receipts.py](tests/test_v269_recheck_receipts.py) · [tests/test_v268_anomaly_recheck.py](tests/test_v268_anomaly_recheck.py)（同 ID 嵌套对齐、无归档外壳与 Specials 边界、实盘读取失败单列及逐季可解释回执回归）
   - [tests/test_v262_batch1_inspection_and_sub_gap.py](tests/test_v262_batch1_inspection_and_sub_gap.py) · [tests/test_v262_batch3_large_task_tab_perf.py](tests/test_v262_batch3_large_task_tab_perf.py)（CD2 根目录/子目录超时保留旧记录、单目录重试与大任务异常页签按需明细回归）
   - [tests/test_v2598_variety_anomalies_and_cd2_links.py](tests/test_v2598_variety_anomalies_and_cd2_links.py)（全量覆盖七大综艺异常案例、Emby 花絮智能改名、MP 整季包探针、中拼英桥接与 CD2 直达链接契约）
   - [tests/test_v2595_reconcile_batch_and_undated_tail.py](tests/test_v2595_reconcile_batch_and_undated_tail.py) · [tests/test_v2592_manual_review_buttons_and_discard.py](tests/test_v2592_manual_review_buttons_and_discard.py) · [tests/test_v2588_anomaly_and_cross_archive.py](tests/test_v2588_anomaly_and_cross_archive.py)
@@ -177,10 +191,13 @@ CD2 目录发现与季扫描逐路径记录核实结果，严格区分「成功�
 
 ---
 
-## 附录：关键版本演进脉络（v2.5.37 ~ v2.6.2）
+## 附录：关键版本演进脉络（v2.5.37 ~ v2.6.12）
 
 | 版本 | 日期 | 本模块关键演进摘要 |
 | :---: | :---: | :--- |
+| **v2.6.12** | 2026-12-05 | **同 ID 祖孙嵌套路径自愈、Specials 内容键核验与实盘目录账本异常分列**：剥离显式同 `[tmdbid]` 重复嵌套中间层消除 `archive_check` 误报，保护无归档纯外壳与独有 `Specials`，账本单列 `scan_failed / unscanned` |
+| **v2.6.9** | 2026-12-04 | **「自动取证并重新分流」逐季真实模块去向与可解释分组回执** |
+| **v2.6.7–8** | 2026-12-03 | **整期与完整分段混合覆盖核验、异常页「智能核对所选」与已核实连载仅附件季分流** |
 | **v2.6.2** | 2026-12-02 | **初检核实范围保护、单目录重试卡片与异常页签按需明细**：修复目录读取超时覆盖旧季记录问题，新增失败目录定向重试与沿用旧结果标注；大任务空页签完整明细生成降为 0 次 |
 | **v2.6.0** | 2026-12-02 | **主卡与页签统一子分类计数、无 ID 整季包作品年代核验与可信来源计数冲突保留待核实** |
 | **v2.5.98** | 2026-12-01 | **综艺七大类异常系统治理 + Emby 花絮智能命名 + 站点整季包探针 + CD2 目录直达**：修复 `S03.E07` 点分隔集号误吸花絮、归档 `PartA/PartB` 折算与解除 `segmented` 阻塞、越界彩蛋自动按 Emby 规范移入 `extras/`、MoviePilot 整季包提取 `全N期` 完结依据、认可纯享／加更并存与独立占号、中拼英发行名桥接、远程重查自动收敛外部已删源目录，并在详情与手动复核新增 CD2 目录一键直达按钮 |

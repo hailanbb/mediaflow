@@ -380,6 +380,23 @@ def _empty_work_counts() -> dict[str, int]:
     }
 
 
+def _is_pure_outer_shell_followup(rec: Any) -> bool:
+    """判断记录是否为本季已移走/清理、仅剩源剧根外层待收尾的记录（用于同剧根合并展示，消除重复季级删根按钮）。"""
+    status = str(get_record_field(rec, "status") or "")
+    if status != "already_archived":
+        return False
+    if int(get_record_field(rec, "local_episode_count") or 0) > 0:
+        return False
+    ev = _safe_json(get_record_field(rec, "evidence_json", None) or get_record_field(rec, "evidence", None), {})
+    if not isinstance(ev, dict):
+        return False
+    return bool(
+        ev.get("source_root_followup")
+        or ev.get("is_pure_show_root_shell")
+        or (ev.get("source_season_cleanup") or {}).get("verified")
+    )
+
+
 def plan_work_season_groups(
     records: Sequence[Any],
     pending_dir_group_ids: set[str] | None = None,
@@ -388,9 +405,22 @@ def plan_work_season_groups(
     if not records:
         return []
 
+    # R3: 若同一源剧根下全部活跃记录均为“季已清理/归档、仅剩外层外壳待收尾”，合并为单一剧根待办项
+    by_show_path: dict[str, list[Any]] = {}
+    for r in records:
+        sp = str(get_record_field(r, "show_path") or "").strip().rstrip("/")
+        if sp and get_record_field(r, "status") not in TERMINAL_STATUSES:
+            by_show_path.setdefault(sp, []).append(r)
+    pure_shell_show_paths = {
+        sp
+        for sp, r_list in by_show_path.items()
+        if len(r_list) > 1 and all(_is_pure_outer_shell_followup(x) for x in r_list)
+    }
+
     groups: dict[str, list[tuple[Any, str, str]]] = {}
     for r in records:
-        key = build_work_key(r)
+        sp = str(get_record_field(r, "show_path") or "").strip().rstrip("/")
+        key = f"shell_root:{sp}" if sp in pure_shell_show_paths else build_work_key(r)
         cat, act = classify_single_record(r, pending_dir_group_ids)
         groups.setdefault(key, []).append((r, cat, act))
 
@@ -516,6 +546,7 @@ def plan_work_season_groups(
                 "airing_protected": airing_protected,
                 "show_name": str(get_record_field(primary_rec, "show_name") or ""),
                 "season_number": int(get_record_field(primary_rec, "season_number") or 1),
+                "is_show_root_shell_group": work_key.startswith("shell_root:"),
             }
         )
 
@@ -718,6 +749,17 @@ def materialize_work_season_group(
         base_dict["status_detail"] = (
             f"多源互补目录合计全 {len(union_pos_eps)} 集已齐（涉及 {len(active_items)} 个源目录），可归档"
         )
+    elif plan.get("is_show_root_shell_group") and len(active_items) > 1:
+        shell_seasons = sorted({int(get_record_field(it[0], "season_number") or 1) for it in active_items})
+        ev_merged = dict(base_dict.get("evidence") or {})
+        ev_merged["source_root_followup"] = True
+        ev_merged["is_show_root_shell_group"] = True
+        ev_merged["associated_archived_seasons"] = shell_seasons
+        base_dict["evidence"] = ev_merged
+        season_tags = "、".join(f"S{s:02d}" for s in shell_seasons)
+        cur_detail = str(base_dict.get("status_detail") or "")
+        if season_tags not in cur_detail:
+            base_dict["status_detail"] = f"季已归档（关联 {season_tags}），剧集外层待收尾。{cur_detail}".strip()
     elif best_cat == "airing":
         airing_view = _build_airing_view(enriched_active, base_dict)
         base_dict["airing_view"] = airing_view

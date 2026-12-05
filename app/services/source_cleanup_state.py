@@ -8,7 +8,7 @@ from app.models.operation import OperationLog
 async def pending_root_cleanup_ids(db, records):
     candidates, pending = [], set()
     for rec in records:
-        if rec.status != "cleaned_redundant":
+        if rec.status not in ("cleaned_redundant", "archived"):
             continue
         try:
             state = json.loads(rec.evidence_json or "{}").get("source_root_cleanup") or {}
@@ -18,8 +18,9 @@ async def pending_root_cleanup_ids(db, records):
         if state.get("cleaned") is True or state.get("status") == "retained_expected":
             continue
         if state:
-            pending.add(rec.id)
-        else:
+            if state.get("cleaned") is False:
+                pending.add(rec.id)
+        elif rec.status == "cleaned_redundant":
             candidates.append(rec.id)
     if not candidates:
         return pending

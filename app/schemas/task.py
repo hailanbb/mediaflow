@@ -36,6 +36,21 @@ class TaskSummary(BaseModel):
     legacy_sidecar_season_count: int = 0
     legacy_sidecar_dir_count: int = 0
     skipped_empty_dirs: int = 0
+    # 独立实盘物理目录账本指标（与作品季数严格分离，不混加）
+    top_level_dir_count: int = 0
+    physical_season_dir_count: int = 0
+    total_file_count: int = 0
+    video_file_count: int = 0
+    managed_with_video_count: int = 0
+    attachment_shell_count: int = 0
+    archive_matched_shell_count: int = 0
+    unmatched_shell_count: int = 0
+    nested_same_id_count: int = 0
+    season_attachment_only_count: int = 0
+    read_failed_dir_count: int = 0
+    unscanned_dir_count: int = 0
+    ledger_checked_at: str | None = None
+    ledger_diffs: dict[str, Any] | None = None
     inspection_integrity: dict[str, Any] | None = None
 
 

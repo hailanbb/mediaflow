@@ -1332,6 +1332,18 @@ def compute_directory_reconciliation(
         "legacy_sidecar_season_count": len(legacy_vc_rows),
         "legacy_sidecar_dir_count": len(legacy_vc_dirs),
         "skipped_empty_dirs": skipped_empty,
+        "top_level_dir_count": int(prev.get("top_level_dir_count") or 0),
+        "physical_season_dir_count": int(prev.get("physical_season_dir_count") or 0),
+        "total_file_count": int(prev.get("total_file_count") or 0),
+        "video_file_count": int(prev.get("video_file_count") or 0),
+        "managed_with_video_count": int(prev.get("managed_with_video_count") or 0),
+        "attachment_shell_count": int(prev.get("attachment_shell_count") or 0),
+        "archive_matched_shell_count": int(prev.get("archive_matched_shell_count") or 0),
+        "unmatched_shell_count": int(prev.get("unmatched_shell_count") or 0),
+        "nested_same_id_count": int(prev.get("nested_same_id_count") or 0),
+        "season_attachment_only_count": int(prev.get("season_attachment_only_count") or 0),
+        "read_failed_dir_count": int(prev.get("read_failed_dir_count") or 0),
+        "unscanned_dir_count": int(prev.get("unscanned_dir_count") or 0),
     }
 
 
@@ -1578,9 +1590,39 @@ async def refresh_task_summary(task_id: str, db: AsyncSession) -> dict[str, Any]
         **reconcile_stats,
         "inspection_integrity": integrity_summary,
     }
-    if isinstance(prev_summary, dict) and prev_summary.get("last_airing_transitions"):
-        summary["last_airing_transitions"] = prev_summary["last_airing_transitions"]
-        summary["still_airing_count"] = counts["airing"]
+    if isinstance(prev_summary, dict):
+        if prev_summary.get("last_airing_transitions"):
+            summary["last_airing_transitions"] = prev_summary["last_airing_transitions"]
+            summary["still_airing_count"] = counts["airing"]
+        if prev_summary.get("ledger_checked_at"):
+            summary["ledger_checked_at"] = prev_summary["ledger_checked_at"]
+        if prev_summary.get("ledger_diffs"):
+            summary["ledger_diffs"] = prev_summary["ledger_diffs"]
+
+    # 若数据库已维护本任务源路径的独立实盘账本，实时同步最新顶层物理目录计数（如清理外壳后 228 -> 213）
+    if task and getattr(task, "source_path", None) and isinstance(db, AsyncSession):
+        try:
+            from app.services.directory_ledger_service import query_directory_ledger_and_audits
+
+            live_led = await query_directory_ledger_and_audits(db, scope_root=task.source_path)
+            lc = live_led.get("counts") or {}
+            if int(lc.get("top_level_dir_count") or 0) > 0 or live_led.get("checked_at"):
+                summary["top_level_dir_count"] = int(lc.get("top_level_dir_count") or 0)
+                summary["physical_season_dir_count"] = int(lc.get("physical_season_dir_count") or 0)
+                summary["total_file_count"] = int(lc.get("total_file_count") or 0)
+                summary["video_file_count"] = int(lc.get("video_file_count") or 0)
+                summary["managed_with_video_count"] = int(lc.get("managed_with_video_count") or 0)
+                summary["attachment_shell_count"] = int(lc.get("attachment_shell_count") or 0)
+                summary["archive_matched_shell_count"] = int(lc.get("archive_matched_shell_count") or 0)
+                summary["unmatched_shell_count"] = int(lc.get("unmatched_shell_count") or 0)
+                summary["nested_same_id_count"] = int(lc.get("nested_same_id_count") or 0)
+                summary["season_attachment_only_count"] = int(lc.get("season_attachment_only_count") or 0)
+                summary["read_failed_dir_count"] = int(lc.get("read_failed_count") or 0)
+                summary["unscanned_dir_count"] = int(lc.get("unscanned_count") or 0)
+                if live_led.get("checked_at"):
+                    summary["ledger_checked_at"] = live_led["checked_at"]
+        except Exception:
+            pass
     if task:
         task.summary_json = json.dumps(summary, ensure_ascii=False)  # type: ignore[assignment]
     return summary

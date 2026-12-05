@@ -1,5 +1,12 @@
 # MediaFlow 版本管理
 
+## v2.6.12 归档剧根收尾闭环、同 ID 嵌套治理与独立实盘目录账本（2026-12-05）
+
+- **分段保留版本与同剧多季归档外层自动收尾（R1–R3，A01–A05）**　解除 `preserve_versions`（`period_ready` 保留全部版本归档）跳过源剧根收尾的限制，单季迁出且无他季时自动同步缺失公共刮削资产、清理空壳并强刷父目录确认。`/api/archive/preview` 新增按 `show_path` 聚合的 `show_root_plans`，消除同剧 `S01` 与 `S02` 同批归档因互见对方季目录而双双跳过删根的死锁，兼容单次多季提交与前端流水线按季串行提交。收尾过程显式区分 `season_state`（`season_archived`）与 `root_state`（`root_cleaned` / `root_retained_expected` / `root_cleanup_pending`）；遇未知附件、活跃下载临时文件（`.!qb`、`.aria2`、`.part` 等）或删除后父目录强读仍可见时，不隐藏为终态 `archived`，保留单张 `shell_root:{show_path}` 可见卡片（`already_archived` + `source_root_followup=True`）留驻「待复核清理」。
+- **独立实盘顶层目录账本与存量外壳分级收尾（R5，A06–A10）**　新增 `source_directory_ledgers` 实盘顶层目录账本（`directory_ledger_service.py`）与原生 `<dialog id="directoryLedgerDialog">` 对账弹窗，严格分列「CD2 实盘顶层目录数」与「五模块作品季数」；前四模块待办为 `0` 且实盘仍有留源目录时显式提示「待办为 0 不代表网盘已清空」，读取超时或异常目录单列为 `scan_failed` / `unscanned` 绝不标空。新增 `POST /api/archive/show-root-cleanup/preview` 与 `/execute`（`show_root_cleanup_service.py`），每次基于最新实盘核验执行纯刮削外壳收尾；严格保护同分类无归档目录的外壳（如《导演竞技场》）、归档仅存他季的纯附件季（如《背包客》`S01`，绝不用归档他季核销源端本季）以及存在未收录独立内容键的 `Specials / Season 0`（如《半熟恋人》），同时补齐整期核验对成对分段的覆盖识别。
+- **同 ID 祖孙嵌套治理、只读孤立目录组检查与删任务审计留存（R4 / R6，A08–A11）**　`resolve_effective_top_show_path` 与 `compute_archive_target` 自动识别显式同 `[tmdbid=ID]` 的外层／内层目录嵌套（如《死亡游戏》，严格保护显式异 ID 子作品），对齐分类键与标准一级归档路径；卡片同屏展示真实顶层与嵌套内层路径，收尾预览列出内外层同名附件字节差异，按 `Season -> 内层剧根 -> 外层剧根` 由内到外逐层核验清理且零覆盖归档已有文件。新增 `directory_cleanup_audits` 独立收尾审计表与只读诊断接口 `GET /api/tasks/audit/orphan-directory-groups`；`DELETE /api/tasks/{id}` 自动作废未执行的 `previewed` 预览令牌（防陈旧快照复用），解除已完成 `OperationLog` 的级联删除并永久保留实盘目录账本与清理回执。
+- **验证与文档同步**　新增 `tests/test_v2612_directory_ledger_and_root_cleanup.py`（覆盖 A01–A11）与 `tests/test_v2612_ledger_ui.js` 并纳入 `tests/run_all_tests.py`；五份治理模块需求与交互方案统一升级至 `v2.6.12`。本次均在隔离测试环境验证，未自动改动生产数据库与真实网盘文件。
+
 ## v2.6.11 衍生节目清理保护与部分执行回执（2026-12-04）
 
 清理规则升级到 v2.6.11。根据发行名的“萌娃当家”或集号后的 Kids 标记独立保留衍生节目及其附件。历史删除记录也须按当前内容分类核对。旧预览需重新生成。单季已发生部分删除且仍有问题时，逐季日志和汇总均显示“部分执行”。网盘异常消息为空时显示异常类型。

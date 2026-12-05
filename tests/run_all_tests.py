@@ -85,6 +85,8 @@ SUITES = [
     {"name": "20. 离线 P0 安全探针 (8/8 核心防线)", "cmd": [sys.executable, "-B", "p0_probe.py", "."], "type": "python"},
     {"name": "21. 五模块流程重构与智能清理验收 (v2.5.45 G01-G28)", "cmd": [sys.executable, "tests/test_v2545_five_module_refactor.py"], "type": "python"},
     {"name": "24. 异常误报桥接、跨分类归档定位与详情TMDB外链验收 (v2.5.88)", "cmd": [sys.executable, "tests/test_v2588_anomaly_and_cross_archive.py"], "type": "python"},
+    {"name": "25. 剧根收尾闭环、同ID嵌套治理与实盘目录账本验收 (v2.6.12 A01-A11)", "cmd": [sys.executable, "tests/test_v2612_directory_ledger_and_root_cleanup.py"], "type": "python"},
+    {"name": "26. 实盘账本原生弹窗与外层待收尾前端契约验收 (v2.6.12)", "cmd": ["node", "tests/test_v2612_ledger_ui.js"], "type": "node"},
 ]
 
 LIVE_SUITES = [

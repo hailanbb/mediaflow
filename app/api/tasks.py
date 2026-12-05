@@ -180,6 +180,52 @@ async def create_task(
     return _task_to_out(task)
 
 
+class DirectoryLedgerRefreshRequest(BaseModel):
+    scope_root: str = ""
+
+
+@router.get("/audit/directory-ledger")
+async def get_global_directory_ledger(
+    scope_root: str = "",
+    include_deleted: bool = False,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """读取独立于初检任务的实盘物理目录账本与清理审计回执（即使任务删除后仍可查阅，R5/R6/P2）."""
+    from app.services.directory_ledger_service import query_directory_ledger_and_audits
+
+    return await query_directory_ledger_and_audits(
+        db, scope_root=scope_root, include_deleted=include_deleted
+    )
+
+
+@router.post("/audit/directory-ledger/refresh")
+async def refresh_global_directory_ledger_endpoint(
+    body: DirectoryLedgerRefreshRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """直接读取 CD2 实时刷新指定源目录范围的顶层物理目录账本（R5/A10/A11）."""
+    from app.services.directory_ledger_service import refresh_live_directory_ledger
+
+    settings = get_settings()
+    target_scope = body.scope_root or settings.source_root or ""
+    if not target_scope:
+        raise HTTPException(status_code=400, detail="请指定需要盘点的源目录路径")
+    try:
+        return await refresh_live_directory_ledger(db, scope_root=target_scope)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/audit/orphan-directory-groups")
+async def get_orphan_directory_groups_audit(
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """只读核查存量孤儿 DirectoryGroup 记录及其引用关系，不修改数据库 (P2.2)."""
+    from app.services.directory_ledger_service import inspect_orphan_directory_groups
+
+    return await inspect_orphan_directory_groups(db)
+
+
 @router.get("/{task_id}", response_model=TaskOut)
 async def get_task(task_id: str, db: AsyncSession = Depends(get_db)) -> TaskOut:
     """获取单个任务."""
@@ -217,15 +263,65 @@ async def delete_task(
     TASK_CANCELLED.discard(task_id)
     TASK_PROGRESS.pop(task_id, None)
 
-    # 显式执行原子批量删除，避免级联触发 ORM 单条反序列化开销与数据格式瑕疵导致的阻断
+    # R6 / P2.1 / A11: 任务删除只结束扫描视图：
+    # 1) 作废并清除短期预览计划令牌，防止已删任务的旧预览令牌被复用为执行授权；
+    # 2) 已执行的真实媒体操作回执保留（解除 task_id / season_record_id 绑定，不删除审计历史），
+    #    同时独立表 DirectoryCleanupAudit 与 SourceDirectoryLedger 完整留存。
+    await db.execute(
+        delete(OperationLog).where(
+            OperationLog.task_id == task_id,
+            OperationLog.status == "previewed",
+        )
+    )
+    await db.execute(
+        update(OperationLog)
+        .where(OperationLog.task_id == task_id)
+        .values(task_id=None, season_record_id=None)
+    )
     await db.execute(delete(SeasonRecord).where(SeasonRecord.task_id == task_id))
     await db.execute(delete(DirectoryGroup).where(DirectoryGroup.task_id == task_id))
-    await db.execute(delete(OperationLog).where(OperationLog.task_id == task_id))
     await db.execute(delete(GapFillEpisode).where(GapFillEpisode.task_id == task_id))
     await db.execute(delete(GapFillSeasonRun).where(GapFillSeasonRun.task_id == task_id))
     await db.execute(delete(Task).where(Task.id == task_id))
     await db.commit()
-    return StatusResponse(ok=True, message="任务已删除")
+    return StatusResponse(ok=True, message="扫描任务视图已删除（独立目录账本与历史清理审计回执已保留）")
+
+
+@router.get("/{task_id}/directory-ledger")
+async def get_task_directory_ledger(
+    task_id: str,
+    include_deleted: bool = False,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """读取当前任务范围的独立实盘物理目录账本与清理审计记录."""
+    task = await db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    from app.services.directory_ledger_service import query_directory_ledger_and_audits
+
+    return await query_directory_ledger_and_audits(
+        db, scope_root=task.source_path, include_deleted=include_deleted
+    )
+
+
+@router.post("/{task_id}/directory-ledger/refresh")
+async def refresh_task_directory_ledger_endpoint(
+    task_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """实时强读 CD2 刷新本任务源路径的顶层物理目录账本，并同步更新任务头部实盘统计."""
+    task = await db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    from app.services.directory_ledger_service import refresh_live_directory_ledger
+
+    view = await refresh_live_directory_ledger(
+        db, scope_root=task.source_path, task_id=task.id
+    )
+    summary = await refresh_task_summary(task.id, db)
+    await db.commit()
+    view["task_summary"] = summary
+    return view
 
 
 class RetryDirectoryRequest(BaseModel):

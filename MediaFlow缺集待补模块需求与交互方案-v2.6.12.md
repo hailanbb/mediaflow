@@ -1,6 +1,18 @@
-# MediaFlow「缺集待补」模块需求与交互方案 v2.6.10
+# MediaFlow「缺集待补」模块需求与交互方案 v2.6.12
 
-> **当前基线**　MediaFlow v2.6.10，2026-12-04。本次新增 D23–D26。
+> **当前基线**　MediaFlow v2.6.12，2026-12-05。延续既有验收编号，新增 D27–D29。
+
+## v2.6.12 跨季归档防误核销、活跃下载删根拦截与实盘目录分列（2026-12-05）
+
+- **严禁用归档他季核销源端本季缺集／纯附件目录（A07）**　源端存在已完结但仅含刮削附件无视频的季度（如《背包客》`[tmdbid=196452]` `Season 1` 无视频、而归档库仅有 `Season 2`），或同分类尚无归档目录的纯刮削外壳（如《导演竞技场》），初检、批量清源与外层收尾预览均严格按**同作品 + 同季号**核对覆盖，保留在「缺集待补」（或对应核实态）等待补齐或由用户显式执行「放弃补缺并删除源端」，绝不因归档库存在其他季而误标 `already_archived` 自动删源。
+- **补缺在途活跃下载临时文件硬阻断删根（A04）**　源季或同剧根下检测到 `.!qb`、`.aria2`、`.part`、`.downloading`、`.crdownload`、`.td`、`.bc!` 等下载器临时写入文件，或 MoviePilot 存在关联在途任务时，任何外层收尾与删源动作一律硬阻断留源。
+- **缺集清零后的实盘目录透明分列与旧任务令牌失效（A10–A11）**　顶栏源目录对账条与「实盘目录账本」弹窗严格分列「CD2 实盘顶层目录数」与「五模块作品季数」；删除旧任务时作废未执行的 `previewed` 预览令牌，同时保留独立清理审计与实盘账本。
+
+| 验收 | 预期结果 |
+|---|---|
+| D27 | 源端《背包客》`Season 1` 仅含 `season.nfo`、归档库仅有 `Season 2` 时，保留 `Season 1` 待补缺或人工显式放弃，外层收尾预览拒绝删除。 |
+| D28 | 源剧根或季目录出现 `.!qb` / `.aria2` / `.part` 活跃下载临时文件时，删根与收尾立即阻断保留。 |
+| D29 | 待办季数归零时页面显式分列实盘顶层目录数并提示「待办为 0 不代表网盘已清空」；删任务后旧预览令牌不可复用。 |
 
 ## v2.6.10 综艺期数、发行编号与尾项取证（2026-12-04）
 
@@ -21,7 +33,7 @@
 各模块共用作品身份、期／集／段、内容类别、剪辑版本和技术副本的统一识别结果。**CD2 源目录数、作品季数、目录组数、逐集台账数与实际下载任务数严格分开统计并实时透明对账，绝不混加。** 一次操作完成后自动核验、刷新并重算五模块去向，无需重新跑整任务初检。
 
 - **总体架构依据**：[五模块处理流程重构与智能清理方案 v2.5.44](MediaFlow五模块处理流程重构与智能清理方案-v2.5.44.md)
-- **五模块关联方案**：[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.11.md) · [异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.9.md) · [缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.10.md) · [齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.2.md) · [连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.2.md)
+- **五模块关联方案**：[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.12.md) · [异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.12.md) · [缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.12.md) · [齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.12.md) · [连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.12.md)
 - **跨模块联动方案**：[剧集订阅智能清理](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.2.md) · [电影订阅智能清理](MediaFlow电影订阅智能清理需求与交互方案-v2.6.2.md) · [媒体整理智能修复](MediaFlow媒体整理智能修复需求与交互方案-v2.6.4.md)
 
 ---
@@ -209,8 +221,9 @@ $$\text{① 硬条件门禁} \succ \text{② 策略阶段（整包 vs 散集）}
 
 ### 7.2 源码与自动化测试映射索引
 
-- **核心实现落点**：[app/models/gap_fill_site_rule.py](app/models/gap_fill_site_rule.py) · [app/models/gap_fill.py](app/models/gap_fill.py) · [app/clients/moviepilot.py](app/clients/moviepilot.py) · [app/core/inspector.py](app/core/inspector.py) · [app/core/segments.py](app/core/segments.py) · [app/core/directory_merge.py](app/core/directory_merge.py) · [app/core/season_classifier.py](app/core/season_classifier.py) · [app/services/download_service.py](app/services/download_service.py) · [app/services/gap_fill_tracker.py](app/services/gap_fill_tracker.py) · [app/services/post_download_review.py](app/services/post_download_review.py) · [app/api/source_discard.py](app/api/source_discard.py) · [app/api/moviepilot.py](app/api/moviepilot.py) · [app/api/tasks.py](app/api/tasks.py) · [frontend/index.html](frontend/index.html)。
+- **核心实现落点**：[app/models/gap_fill_site_rule.py](app/models/gap_fill_site_rule.py) · [app/models/gap_fill.py](app/models/gap_fill.py) · [app/models/directory_audit.py](app/models/directory_audit.py) · [app/clients/moviepilot.py](app/clients/moviepilot.py) · [app/core/inspector.py](app/core/inspector.py) · [app/core/segments.py](app/core/segments.py) · [app/core/directory_merge.py](app/core/directory_merge.py) · [app/core/season_classifier.py](app/core/season_classifier.py) · [app/services/download_service.py](app/services/download_service.py) · [app/services/gap_fill_tracker.py](app/services/gap_fill_tracker.py) · [app/services/show_root_cleanup_service.py](app/services/show_root_cleanup_service.py) · [app/services/directory_ledger_service.py](app/services/directory_ledger_service.py) · [app/services/post_download_review.py](app/services/post_download_review.py) · [app/api/source_discard.py](app/api/source_discard.py) · [app/api/moviepilot.py](app/api/moviepilot.py) · [app/api/tasks.py](app/api/tasks.py) · [frontend/index.html](frontend/index.html)。
 - **关键自动化回归套件**：
+  - [tests/test_v2612_directory_ledger_and_root_cleanup.py](tests/test_v2612_directory_ledger_and_root_cleanup.py) · [tests/test_v2610_gap_basis.py](tests/test_v2610_gap_basis.py)（跨季归档防误核销《背包客》S01、活跃下载临时文件阻断删根、综艺期段尾项口径与实盘目录分列回归）
   - [tests/test_v262_batch3_large_task_tab_perf.py](tests/test_v262_batch3_large_task_tab_perf.py) · [tests/test_v262_batch1_inspection_and_sub_gap.py](tests/test_v262_batch1_inspection_and_sub_gap.py)（200 季空页签零明细生成、跨目录补缺分桶及部分推送回执一致性、初检范围保护回归）
   - [tests/test_v2599_partial_exhausted_gap_routing.py](tests/test_v2599_partial_exhausted_gap_routing.py)（部分在途余集无源自动归入 `pushed_pending`、阻断批量删源、核对入库后免重搜直转 `no_resource`、多目录未搜守卫、新增缺号子筛选与单卡「重搜余集」契约）
   - [tests/test_v2598_variety_anomalies_and_cd2_links.py](tests/test_v2598_variety_anomalies_and_cd2_links.py) · [tests/test_v2597_smart_segment_auto_archive.py](tests/test_v2597_smart_segment_auto_archive.py)（点分隔集号、MP 站点整季包完结探针、CD2 目录直达与孤立残缺单分段自动转缺集待补）
@@ -220,10 +233,12 @@ $$\text{① 硬条件门禁} \succ \text{② 策略阶段（整包 vs 散集）}
 
 ---
 
-## 附录：关键版本演进脉络（v2.5.27 ~ v2.6.2）
+## 附录：关键版本演进脉络（v2.5.27 ~ v2.6.12）
 
 | 版本 | 日期 | 本模块关键演进摘要 |
 | :---: | :---: | :--- |
+| **v2.6.12** | 2026-12-05 | **跨季归档防误核销本季缺集、活跃下载删根拦截与实盘目录账本分列**：严格按同作品同季核对纯附件季覆盖（保护《背包客》S01 与《导演竞技场》），识别 `.!qb/.aria2/.part` 阻断删根，删任务作废旧预览令牌 |
+| **v2.6.10** | 2026-12-04 | **综艺期数与连续分段编号口径对齐、无日期尾项暂缓补缺及缺号区间展示** |
 | **v2.6.2** | 2026-12-02 | **大任务先分类再生成页签明细与初检范围保护**：重构 `get_task_seasons` 与 `season_classifier` 两阶段流水线，200 季连载访问 `no_resource` 空页签完整明细生成从 200 降至 0（耗时缩短逾 55%）；初检目录读取超时保留既有缺集记录并支持单目录重试 |
 | **v2.6.0** | 2026-12-02 | **三页签服务端筛选对齐、剧根删源独立授权与台账分批预取** |
 | **v2.5.99** | 2026-12-02 | **部分在途且余集确认无源自动归入等待回执、入库后免重搜收口无资源与子筛选校准**：根治「综艺」等长篇任务部分分集已推在途、余集已搜过无源时仍卡在「缺集待补」虚增待搜计数并反复无效陪跑重搜的问题；新增 `partial_exhausted` 状态自动归入 `pushed_pending`（严格隔离批量删源并提供单卡「重搜余集」），待在途集核对入库后无需二次重搜直接收口至 `no_resource`；`未搜索` 子筛选自动覆盖新增单分段未搜缺号实现零黑盒孤儿项；本方案文档同步升级更名为 `v2.5.99` |

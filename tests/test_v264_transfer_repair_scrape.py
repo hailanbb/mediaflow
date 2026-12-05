@@ -131,7 +131,7 @@ class TestV264TransferRepairScrape(unittest.IsolatedAsyncioTestCase):
 
     async def test_scrape_and_folder_flags_forwarded_from_target_path(self):
         """验证 preview 与 execute 均从 MP target-path 自动提取并透传 scrape / library_*_folder（覆盖上游默认 False）。"""
-        self.assertEqual(VERSION, "2.6.4")
+        self.assertGreaterEqual(tuple(int(x) for x in VERSION.split(".")), (2, 6, 4))
         for expected_scrape in (True, False):
             mp = ScrapeAwareMockMP(scrape_cfg=expected_scrape)
             await get_or_create_baseline(self.db, mp)
