@@ -617,6 +617,62 @@ class TestV2614AutoArchiveAndRootCleanup(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rec_row.status, "already_archived")
             self.assertIn(f"{src_show}/booklet.pdf", cd2.files)
 
+    async def test_07_cross_batch_historical_pending_not_masked_by_newer_batch(self) -> None:
+        """当后续执行了新的全成功归档批次时，last-batch 仍通过 historical_pending 透出更早批次未收尾项."""
+        async with self.Session() as db:
+            db.add(Task(id="t_cross", name="跨批次不遮蔽", source_path=SRC_CAT, media_type="tv", status="completed"))
+            db.add_all([
+                SeasonRecord(
+                    id="r_old_pend", task_id="t_cross", show_name="前序待收尾番 [tmdbid=700001]",
+                    show_path=f"{SRC_CAT}/前序待收尾番 [tmdbid=700001]", tmdb_id="700001", season_number=1,
+                    season_path=f"{SRC_CAT}/前序待收尾番 [tmdbid=700001]/Season 1",
+                    archive_target_path=f"{ARC_CAT}/前序待收尾番 [tmdbid=700001]/Season 1",
+                    total_episodes=1, local_episode_count=1, recognized_episodes_json="[1]",
+                    missing_episodes_json="[]", duplicate_episodes_json="[]",
+                    status="already_archived", season_finished=True,
+                    evidence_json=json.dumps({"root_cleanup_state": "root_cleanup_pending", "source_root_followup": True}),
+                ),
+                SeasonRecord(
+                    id="r_new_done", task_id="t_cross", show_name="后续全成功番 [tmdbid=700002]",
+                    show_path=f"{SRC_CAT}/后续全成功番 [tmdbid=700002]", tmdb_id="700002", season_number=1,
+                    season_path=f"{SRC_CAT}/后续全成功番 [tmdbid=700002]/Season 1",
+                    archive_target_path=f"{ARC_CAT}/后续全成功番 [tmdbid=700002]/Season 1",
+                    total_episodes=1, local_episode_count=1, recognized_episodes_json="[1]",
+                    missing_episodes_json="[]", duplicate_episodes_json="[]",
+                    status="archived", season_finished=True,
+                ),
+            ])
+            db.add(
+                OperationLog(
+                    task_id="t_cross", season_record_id="r_old_pend",
+                    action="archive_receipt", status="archived_pending",
+                    detail_json=json.dumps({
+                        "season_record_id": "r_old_pend", "task_id": "t_cross",
+                        "show_name": "前序待收尾番 [tmdbid=700001]", "season_number": 1,
+                        "outcome": "archived_pending_cleanup", "batch_id": "batch_older",
+                    }, ensure_ascii=False),
+                )
+            )
+            await db.flush()
+            db.add(
+                OperationLog(
+                    task_id="t_cross", season_record_id="r_new_done",
+                    action="archive_receipt", status="archived",
+                    detail_json=json.dumps({
+                        "season_record_id": "r_new_done", "task_id": "t_cross",
+                        "show_name": "后续全成功番 [tmdbid=700002]", "season_number": 1,
+                        "outcome": "archived", "batch_id": "batch_newer",
+                    }, ensure_ascii=False),
+                )
+            )
+            await db.commit()
+
+            lb = await get_last_archive_batch("t_cross", db)
+            self.assertEqual(lb["batch_id"], "batch_newer")
+            self.assertEqual(len(lb["results"]), 1)
+            self.assertEqual(len(lb["historical_pending"]), 1)
+            self.assertEqual(lb["historical_pending"][0]["season_record_id"], "r_old_pend")
+
 
 if __name__ == "__main__":
     unittest.main()

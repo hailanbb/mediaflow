@@ -3532,12 +3532,61 @@ async def get_last_archive_batch(
         }
     results = list(by_record.values())
 
+    # 额外捞取同任务更早批次中尚未收尾的历史回执（防止后续新归档批次遮蔽前序未收尾项）
+    historical_pending: list[dict] = []
+    pend_stmt = (
+        select(OperationLog)
+        .where(
+            OperationLog.task_id == task_id,
+            OperationLog.action == "archive_receipt",
+            OperationLog.status != "archived",
+        )
+        .order_by(OperationLog.created_at.desc(), literal_column("rowid DESC"))
+    )
+    pend_logs = list((await db.scalars(pend_stmt)).all())
+    cand_by_rid: dict[str, dict] = {}
+    for plg in pend_logs:
+        rid = plg.season_record_id or ""
+        if not rid or rid in by_record or rid in cand_by_rid:
+            continue
+        try:
+            p_detail = json.loads(plg.detail_json or "{}")
+        except ValueError:
+            continue
+        if isinstance(p_detail, dict) and p_detail.get("outcome") in (
+            "archived_pending_cleanup",
+            "partial_archived",
+            "archive_unverified",
+        ):
+            cand_by_rid[rid] = p_detail
+
+    if cand_by_rid:
+        from app.core.season_classifier import TERMINAL_STATUSES
+
+        rec_rows = list(
+            (await db.scalars(select(SeasonRecord).where(SeasonRecord.id.in_(list(cand_by_rid.keys()))))).all()
+        )
+        for r_obj in rec_rows:
+            try:
+                ev = json.loads(r_obj.evidence_json or "{}")
+            except Exception:
+                ev = {}
+            src_clean = ev.get("source_root_cleanup") or {}
+            still_pending = (
+                r_obj.status not in TERMINAL_STATUSES
+                or ev.get("root_cleanup_state") == "root_cleanup_pending"
+                or (src_clean.get("cleaned") is False and src_clean.get("status") != "retained_expected")
+            )
+            if still_pending:
+                historical_pending.append(cand_by_rid[r_obj.id])
+
     return {
         "ok": True,
-        "has_batch": bool(results),
+        "has_batch": bool(results or historical_pending),
         "batch_id": target_batch_id,
         "task_id": task_id,
         "results": results,
+        "historical_pending": historical_pending,
     }
 
 

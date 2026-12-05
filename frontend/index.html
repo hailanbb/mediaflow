@@ -3507,7 +3507,7 @@
           if (fetchSeq !== _selectTaskSeq || currentTaskId !== taskId) return;
           task._seasonsLoadError = false;
           if (typeof _lastArchiveBatchByTask !== 'undefined') {
-            if (lastBatchResp && lastBatchResp.has_batch && Array.isArray(lastBatchResp.results)) {
+            if (lastBatchResp && lastBatchResp.has_batch && (Array.isArray(lastBatchResp.results) || Array.isArray(lastBatchResp.historical_pending))) {
               _lastArchiveBatchByTask[taskId] = lastBatchResp;
             } else {
               delete _lastArchiveBatchByTask[taskId];
@@ -5021,15 +5021,32 @@
           </button>`;
         const lastBatch = (typeof _lastArchiveBatchByTask !== 'undefined' && currentTaskId) ? _lastArchiveBatchByTask[currentTaskId] : null;
         let lastBatchHtml = '';
-        if (lastBatch && Array.isArray(lastBatch.results) && lastBatch.results.length > 0) {
+        const latestResults = Array.isArray(lastBatch?.results) ? lastBatch.results : [];
+        const histPending = Array.isArray(lastBatch?.historical_pending) ? lastBatch.historical_pending : [];
+        if (latestResults.length > 0 || histPending.length > 0) {
           const outcomeLabels = {archived: '完成', archived_pending_cleanup: '季已归档，外层待收尾', partial_archived: '部分归档', archive_unverified: '待核验', blocked: '受阻', cancelled_not_started: '未开始'};
           const outcomeCounts = new Map();
-          for (const row of lastBatch.results) {
+          for (const row of latestResults) {
             const label = outcomeLabels[row.outcome] || '待核对结果';
             outcomeCounts.set(label, (outcomeCounts.get(label) || 0) + 1);
           }
-          const resultText = [...outcomeCounts].map(([label, count]) => `${count} 季${label}`).join('、');
-          const pendingItems = lastBatch.results.filter(r => r.outcome === 'partial_archived' || r.outcome === 'archive_unverified' || r.outcome === 'archived_pending_cleanup');
+          const resultText = latestResults.length > 0
+            ? `上次归档结果：共 ${latestResults.length} 季，${[...outcomeCounts].map(([label, count]) => `${count} 季${label}`).join('、')}`
+            : '历史批次存在未收尾归档项';
+          const histNote = histPending.length > 0 && latestResults.length > 0
+            ? `（另有前序批次 ${histPending.length} 季外层待收尾）`
+            : '';
+          const seenPendingIds = new Set();
+          const pendingItems = [];
+          for (const r of [...latestResults, ...histPending]) {
+            if (r.outcome === 'partial_archived' || r.outcome === 'archive_unverified' || r.outcome === 'archived_pending_cleanup') {
+              const key = r.season_record_id || `${r.show_name}_${r.season_number}`;
+              if (!seenPendingIds.has(key)) {
+                seenPendingIds.add(key);
+                pendingItems.push(r);
+              }
+            }
+          }
           const pendingHtml = pendingItems.map(p => {
             const btnLabel = p.outcome === 'partial_archived' ? '核对剩余项' : (p.outcome === 'archive_unverified' ? '核对两端' : '复查收尾');
             const resumeFlag = p.outcome === 'partial_archived' ? 'true' : 'false';
@@ -5038,11 +5055,11 @@
               ${p.season_record_id ? `<button type="button" onclick="reconcileArchiveSeason('${escapeHtml(p.season_record_id)}', ${resumeFlag})" class="px-1.5 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold">${btnLabel}</button>` : ''}
             </span>`;
           }).join(' ');
-          const batchReconcileBtn = pendingItems.length > 1
-            ? `<button type="button" onclick="reconcileAllPendingArchiveSeasons()" class="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold shadow-sm transition">一键全部收尾 (${pendingItems.length})</button>`
+          const batchReconcileBtn = pendingItems.length > 0
+            ? `<button type="button" onclick="reconcileAllPendingArchiveSeasons()" class="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold shadow-sm transition">一键全部收尾 (${pendingItems.length})</button>`
             : '';
           lastBatchHtml = `<div class="mt-1.5 pt-1.5 border-t border-emerald-200/70 dark:border-emerald-800/50 flex items-center gap-2 flex-wrap text-[11px]">
-            <span class="font-semibold text-emerald-800 dark:text-emerald-300">上次归档结果：共 ${lastBatch.results.length} 季，${resultText}</span>
+            <span class="font-semibold text-emerald-800 dark:text-emerald-300">${resultText}${histNote}</span>
             ${batchReconcileBtn}
             ${pendingHtml}
           </div>`;
@@ -5060,7 +5077,15 @@
         const pendingDirGroupCount = Array.isArray(task?.directoryGroups)
           ? task.directoryGroups.filter(g => g.status === 'pending_confirm').length
           : 0;
+        const pendingShellCount = Array.isArray(task?.categories?.review)
+          ? task.categories.review.filter(it => it.actionText === '继续清理剧集外层' || it.evidence?.source_root_followup || it.evidence?.root_cleanup_state === 'root_cleanup_pending').length
+          : 0;
         batchContainer.innerHTML = `
+          ${pendingShellCount > 0 ? `
+          <button type="button" id="batchFinishShellBtn" onclick="reconcileAllPendingArchiveSeasons()" class="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-md shadow-emerald-600/20 transition flex items-center space-x-1.5" title="一键将已归档剧集的缺失公共刮削迁入归档库并清除源端残留空壳目录">
+            <i class="fa-solid fa-circle-check text-xs"></i>
+            <span>一键全部收尾 (${pendingShellCount})</span>
+          </button>` : ''}
           <button type="button" id="batchMergeDirectoryBtn" onclick="openRecommendedBatchModal('merge_directory')" class="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-md shadow-amber-600/20 transition flex items-center space-x-1.5" title="批量智能合并同 TMDB 多目录并自动回收空壳目录">
             <i class="fa-solid fa-code-merge text-xs"></i>
             <span>批量处理多目录问题${pendingDirGroupCount > 0 ? ` (${pendingDirGroupCount})` : ''}</span>
@@ -9575,12 +9600,20 @@
       }
     }
 
-    async function reconcileAllPendingArchiveSeasons() {
+    async function reconcileAllPendingArchiveSeasons(explicitIds = null) {
       const tid = currentTaskId;
-      const lastBatch = (typeof _lastArchiveBatchByTask !== 'undefined' && tid) ? _lastArchiveBatchByTask[tid] : null;
-      const pendingIds = (lastBatch?.results || [])
-        .filter(r => r.season_record_id && (r.outcome === 'partial_archived' || r.outcome === 'archive_unverified' || r.outcome === 'archived_pending_cleanup'))
-        .map(r => r.season_record_id);
+      let pendingIds = Array.isArray(explicitIds) ? explicitIds.filter(Boolean) : [];
+      if (!pendingIds.length) {
+        const lastBatch = (typeof _lastArchiveBatchByTask !== 'undefined' && tid) ? _lastArchiveBatchByTask[tid] : null;
+        const fromBatch = [...(lastBatch?.results || []), ...(lastBatch?.historical_pending || [])]
+          .filter(r => r.season_record_id && (r.outcome === 'partial_archived' || r.outcome === 'archive_unverified' || r.outcome === 'archived_pending_cleanup'))
+          .map(r => r.season_record_id);
+        const task = taskList.find(t => t.id === tid);
+        const fromReview = (task?.categories?.review || [])
+          .filter(it => it.id && (it.actionText === '继续清理剧集外层' || it.evidence?.source_root_followup || it.evidence?.root_cleanup_state === 'root_cleanup_pending'))
+          .map(it => it.id);
+        pendingIds = [...new Set([...fromBatch, ...fromReview])];
+      }
       if (!pendingIds.length) return;
       try {
         const res = await api('/api/archive/reconcile', {
