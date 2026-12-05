@@ -22,9 +22,9 @@ from app.clients.clouddrive2 import CloudDrive2Client
 from app.config import get_settings
 from app.core import media_plans
 from app.core.auxiliary_inventory import (
-    ROOT_ATTACHMENT_RULES_VERSION,
-    classify_root_attachment_pair,
+    is_disposable_legacy_aux_file,
     is_ignorable_junk_or_scrape_temp,
+    is_scrape_artwork_subdir,
     is_standard_scrape_asset,
 )
 from app.core.directory_governance import extract_dir_tmdb_id, normalize_dir_path
@@ -33,6 +33,7 @@ from app.core.episode_parser import is_subtitle_file, is_video_file
 from app.core.inspector import _parse_season_number
 from app.core.source_cleanup_assets import (
     checked_listing,
+    read_auxiliary_tree,
     sync_missing_root_assets_and_clean_shell,
 )
 from app.models.directory_audit import (
@@ -61,6 +62,72 @@ def is_active_download_temp_file(name: str | None) -> bool:
     if not s:
         return False
     return any(s.endswith(suf) for suf in _ACTIVE_DL_TEMP_SUFFIXES)
+
+
+async def sync_archive_receipts_for_show_root(
+    db: AsyncSession,
+    season_record_ids: list[str],
+    *,
+    root_state: str,
+    reason: str = "",
+    migrated_assets: list[str] | None = None,
+    retained_items: list[str] | None = None,
+) -> int:
+    """同步更新关联季度的最近批次回执 (archive_receipt)，确保「齐全可归档」顶栏横幅实时反映收尾完成状态."""
+    if not season_record_ids or not callable(getattr(db, "scalars", None)):
+        return 0
+    rows = list(
+        (
+            await db.scalars(
+                select(OperationLog).where(
+                    OperationLog.action == "archive_receipt",
+                    OperationLog.season_record_id.in_(season_record_ids),
+                )
+            )
+        ).all()
+    )
+    updated = 0
+    for lg in rows:
+        try:
+            detail = json.loads(lg.detail_json or "{}")
+        except Exception:
+            continue
+        if not isinstance(detail, dict):
+            continue
+        if detail.get("outcome") not in ("archived", "archived_pending_cleanup"):
+            continue
+        cr = dict(detail.get("cleanup_result") or {})
+        cr["show_root_cleaned"] = root_state == "root_cleaned"
+        cr["root_state"] = root_state
+        cr["reason"] = reason
+        if migrated_assets is not None:
+            cr["migrated_assets"] = list(migrated_assets)
+        if retained_items is not None:
+            cr["retained_root_items"] = list(retained_items)
+        detail["cleanup_result"] = cr
+        detail["root_state"] = root_state
+        if root_state in ("root_cleaned", "root_retained_expected"):
+            detail["outcome"] = "archived"
+            detail["next_step"] = "done"
+            detail["retained_items"] = [
+                it for it in (detail.get("retained_items") or [])
+                if isinstance(it, dict) and it.get("scope") != "show_root"
+            ]
+            target_p = detail.get("target_path") or ""
+            base_msg = f"已成功归档至 {target_p}" if target_p else "已完成归档"
+            if root_state == "root_retained_expected" and reason:
+                base_msg = f"{base_msg}（{reason}）"
+            detail["message"] = base_msg
+            lg.status = "archived"
+        else:
+            detail["outcome"] = "archived_pending_cleanup"
+            detail["next_step"] = "check_retained"
+            if reason:
+                detail["message"] = f"季已归档，外层待收尾：{reason}"
+            lg.status = "archived_pending"
+        lg.detail_json = json.dumps(detail, ensure_ascii=False)
+        updated += 1
+    return updated
 
 
 def consolidate_archive_preview_show_roots(
@@ -98,7 +165,13 @@ def consolidate_archive_preview_show_roots(
             for d in show_items
             if d.get("isDirectory")
             and str(d.get("name") or "") != "合并保留"
+            and not is_scrape_artwork_subdir(str(d.get("name") or ""))
             and str(d.get("name") or "").lower() not in vacated_subdirs_lower
+        ]
+        artwork_subdirs = [
+            str(d.get("name") or "")
+            for d in show_items
+            if d.get("isDirectory") and is_scrape_artwork_subdir(str(d.get("name") or ""))
         ]
         root_files = [
             f for f in show_items if not f.get("isDirectory") and f.get("name")
@@ -115,7 +188,7 @@ def consolidate_archive_preview_show_roots(
             str(rf.get("name") or "")
             for rf in root_files
             if is_known_public_asset_fn(str(rf.get("name") or ""))
-        ]
+        ] + artwork_subdirs
         unknown_root = [
             rf
             for rf in root_files
@@ -326,99 +399,16 @@ async def _resolve_unique_archive_show_root(
     return resolved_arc_show, arc_root_entries, season_video_counts, ""
 
 
-async def sync_archive_receipts_for_show_root(
-    db: AsyncSession,
-    associated_record_ids: list[str],
-    *,
-    root_state: str,
-    reason: str,
-    migrated_assets: list[str] | None = None,
-    retained_items: list[str] | None = None,
-) -> int:
-    """同步更新关联季在最近批次中的 archive_receipt 回执，确保顶栏「上次归档结果」与真实剧根收尾状态一致 (P1.5)."""
-    if not associated_record_ids or not callable(getattr(db, "scalars", None)):
-        return 0
-    rows = list(
-        (
-            await db.scalars(
-                select(OperationLog).where(
-                    OperationLog.action == "archive_receipt",
-                    OperationLog.season_record_id.in_(associated_record_ids),
-                )
-            )
-        ).all()
-    )
-    updated = 0
-    for lg in rows:
-        try:
-            detail = json.loads(lg.detail_json or "{}")
-        except Exception:
-            continue
-        if not isinstance(detail, dict):
-            continue
-        if detail.get("outcome") not in ("archived", "archived_pending_cleanup"):
-            continue
-        cleanup_res = dict(detail.get("cleanup_result") or {})
-        cleanup_res.update(
-            {
-                "show_root_cleaned": root_state == "root_cleaned",
-                "show_root_status": "cleaned" if root_state == "root_cleaned" else "pending",
-                "season_state": "season_archived",
-                "root_state": root_state,
-                "reason": reason,
-                "retained_root_items": list(retained_items or []),
-                "migrated_assets": list(migrated_assets or cleanup_res.get("migrated_assets") or []),
-            }
-        )
-        detail["cleanup_result"] = cleanup_res
-        detail["root_state"] = root_state
-        non_root_retained = [
-            x for x in (detail.get("retained_items") or []) if isinstance(x, dict) and x.get("scope") != "show_root"
-        ]
-        if root_state == "root_cleaned":
-            lg.status = "archived"
-            detail["outcome"] = "archived"
-            detail["next_step"] = "done"
-            detail["retained_items"] = non_root_retained
-            tgt = detail.get("target_path") or ""
-            detail["message"] = f"已核验归档至 {tgt}（源剧集外层已收尾移除）" if tgt else "已核验归档且源剧集外层已收尾移除"
-        elif root_state == "root_retained_expected":
-            lg.status = "archived"
-            detail["outcome"] = "archived"
-            detail["next_step"] = "done"
-            detail["message"] = f"已归档（{reason}）"
-        else:
-            lg.status = "archived_pending"
-            detail["outcome"] = "archived_pending_cleanup"
-            detail["next_step"] = "check_retained"
-            show_p = str(detail.get("source_path") or "").rsplit("/", 1)[0]
-            detail["retained_items"] = non_root_retained + [
-                {"name": rn, "path": f"{show_p}/{rn}" if show_p else rn, "scope": "show_root", "reason": reason}
-                for rn in (retained_items or [])
-            ]
-            detail["message"] = f"季已归档，外层待收尾：{reason}"
-        lg.detail_json = json.dumps(detail, ensure_ascii=False)
-        updated += 1
-    return updated
-
-
 async def build_show_root_cleanup_preview(
     db: AsyncSession,
     *,
     task_id: str | None = None,
     show_paths: list[str] | None = None,
     season_record_ids: list[str] | None = None,
-    same_size_policy: str = "verify_size_keep_archive",
-    conflict_policy: str = "preserve_both",
     cd2_client: CloudDrive2Client | None = None,
 ) -> dict[str, Any]:
-    """为存量纯剧根外壳或同 ID 嵌套无视频剧根生成全新核验预览计划（v2.6.13 细化三类附件清单与差异保全）."""
+    """为存量纯剧根外壳或同 ID 嵌套无视频剧根生成全新核验预览计划（P0存量恢复 / A06 / A07 / A08 / A11）."""
     from app.core.directory_governance import resolve_effective_top_show_path
-
-    if same_size_policy not in ("verify_size_keep_archive", "preserve_both"):
-        same_size_policy = "verify_size_keep_archive"
-    if conflict_policy not in ("preserve_both", "keep_archive_clean_source"):
-        conflict_policy = "preserve_both"
 
     settings = get_settings()
     norm_source_root = (
@@ -480,13 +470,22 @@ async def build_show_root_cleanup_preview(
         )
         for r in rows:
             ev = json.loads(r.evidence_json or "{}")
-            is_pending_shell = (
-                ev.get("source_root_followup")
-                or ev.get("is_pure_show_root_shell")
-                or ev.get("root_cleanup_state") == "root_cleanup_pending"
-                or (r.status == "already_archived" and (ev.get("source_season_cleanup") or {}).get("verified"))
+            is_pending_archived = (
+                r.status == "archived"
+                and (
+                    ev.get("root_cleanup_state") == "root_cleanup_pending"
+                    or (ev.get("source_root_cleanup") or {}).get("cleaned") is False
+                )
+                and (ev.get("source_root_cleanup") or {}).get("status") != "retained_expected"
             )
-            if is_pending_shell:
+            if (
+                r.status == "already_archived"
+                and (
+                    ev.get("source_root_followup")
+                    or ev.get("is_pure_show_root_shell")
+                    or (ev.get("source_season_cleanup") or {}).get("verified")
+                )
+            ) or is_pending_archived:
                 top_sp = resolve_effective_top_show_path(
                     r.show_path or "", norm_source_root
                 )
@@ -529,18 +528,13 @@ async def build_show_root_cleanup_preview(
                 "cleanup_layers": [],
                 "archived_season_videos": {},
                 "assets_to_migrate": [],
-                "same_size_assets": [],
-                "conflict_assets": [],
                 "duplicate_assets_to_clean": [],
                 "attachment_diffs": [],
                 "blocking_items": [],
                 "associated_season_record_ids": [r.id for r in assoc_recs],
                 "executable": False,
-                "will_remove_root": False,
-                "execution_mode": "blocked",
                 "block_reason": "",
                 "layer_snapshots": {},
-                "archive_root_snapshot": [],
             }
 
             if not (
@@ -673,13 +667,13 @@ async def build_show_root_cleanup_preview(
                                 or is_active_download_temp_file(sf_name)
                                 or not (
                                     is_standard_scrape_asset(sf_name)
-                                    or is_ignorable_junk_or_scrape_temp(sf_name)
+                                    or is_disposable_legacy_aux_file(sf_name)
                                 )
                             ):
                                 blocking_items.append(
                                     {
                                         "path": sf.get("path") or f"{in_sub_path}/{sf_name}",
-                                        "reason": f"内层季目录含视频/字幕或未知附件 ({sf_name})",
+                                        "reason": f"内层季目录含视频/字幕或非刮削文件 ({sf_name})",
                                     }
                                 )
                         layers_inner_to_outer.append(
@@ -703,6 +697,13 @@ async def build_show_root_cleanup_preview(
                             "sync_to_archive_root": True,
                         }
                     )
+                elif is_scrape_artwork_subdir(sub_name):
+                    try:
+                        await read_auxiliary_tree(cd2, sub_path)
+                    except Exception as art_err:
+                        blocking_items.append(
+                            {"path": sub_path, "reason": f"刮削附属目录核验未通过 ({sub_name}): {art_err}"}
+                        )
                 elif sub_sn is not None:
                     # 源端仍有物理季目录（如《背包客》S01 仅附件，归档仅 S02）：严格核查同季归档！
                     blocking_items.append(
@@ -731,36 +732,32 @@ async def build_show_root_cleanup_preview(
                 }
             )
 
-            # 对由外到内优先选取不冲突公共资产（外层规范中文剧根附件优先补齐至归档，同名差异显式分流保全）
+            # 对由外到内优先选取不冲突公共资产（外层规范中文剧根附件优先补齐至归档，同名差异显式列出）
             for layer in reversed(layers_inner_to_outer):
                 l_path = layer["path"]
                 for f_it in layer["files"]:
                     fname = str(f_it.get("name") or "")
                     fsize = int(f_it.get("size") or 0)
                     cf = fname.casefold()
-                    arc_existing = arc_files_by_cf.get(cf)
-                    cls_info = classify_root_attachment_pair(
-                        f_it,
-                        arc_existing,
-                        is_active_dl=is_active_download_temp_file(fname),
-                        is_media_or_sub=(is_video_file(fname) or is_subtitle_file(fname)),
-                    )
-                    kind = cls_info["kind"]
-                    f_full_path = f_it.get("path") or f"{l_path}/{fname}"
-
-                    if kind == "blocked_active_download":
-                        blocking_items.append({"path": f_full_path, "reason": "活跃下载临时文件"})
-                        continue
-                    if kind == "blocked_media_or_sub":
-                        blocking_items.append({"path": f_full_path, "reason": "存在视频或外挂字幕"})
-                        continue
-                    if kind in ("ignorable_temp", "zero_byte_invalid"):
-                        item_plan["duplicate_assets_to_clean"].append(
-                            {"name": fname, "path": f_full_path, "reason": "刮削临时/系统垃圾或空字节文件"}
+                    if is_active_download_temp_file(fname):
+                        blocking_items.append(
+                            {"path": f_it.get("path") or f"{l_path}/{fname}", "reason": "活跃下载临时文件"}
                         )
                         continue
-                    if kind == "unknown_attachment":
-                        blocking_items.append({"path": f_full_path, "reason": f"未知附件 ({fname})"})
+                    if is_video_file(fname) or is_subtitle_file(fname):
+                        blocking_items.append(
+                            {"path": f_it.get("path") or f"{l_path}/{fname}", "reason": "存在视频或外挂字幕"}
+                        )
+                        continue
+                    if is_ignorable_junk_or_scrape_temp(fname):
+                        item_plan["duplicate_assets_to_clean"].append(
+                            {"name": fname, "path": f_it.get("path") or f"{l_path}/{fname}", "reason": "刮削临时/系统垃圾"}
+                        )
+                        continue
+                    if not is_standard_scrape_asset(fname):
+                        blocking_items.append(
+                            {"path": f_it.get("path") or f"{l_path}/{fname}", "reason": f"未知附件 ({fname})"}
+                        )
                         continue
 
                     if cf in seen_asset_sizes:
@@ -769,83 +766,35 @@ async def build_show_root_cleanup_preview(
                             item_plan["attachment_diffs"].append(
                                 {
                                     "name": fname,
-                                    "diff_scope": "nested_source_layers",
                                     "primary_path": f"{prev_layer_path}/{fname}",
                                     "primary_size": prev_sz,
-                                    "secondary_path": f_full_path,
+                                    "secondary_path": f"{l_path}/{fname}",
                                     "secondary_size": fsize,
-                                    "resolution": "保留外层规范版本，不覆盖已有文件",
+                                    "resolution": "保留归档/外层版本，不覆盖已有文件",
+                                }
+                            )
+                    else:
+                        seen_asset_sizes[cf] = (l_path, fsize)
+
+                    if cf in arc_files_by_cf:
+                        arc_sz = int(arc_files_by_cf[cf].get("size") or 0)
+                        if arc_sz != fsize:
+                            item_plan["attachment_diffs"].append(
+                                {
+                                    "name": fname,
+                                    "primary_path": f"{arc_show_path}/{fname}",
+                                    "primary_size": arc_sz,
+                                    "secondary_path": f"{l_path}/{fname}",
+                                    "secondary_size": fsize,
+                                    "resolution": "归档已存在同名资产，零覆盖保护保留归档原件",
                                 }
                             )
                         item_plan["duplicate_assets_to_clean"].append(
-                            {"name": fname, "path": f_full_path, "reason": "内层同名冗余刮削元数据"}
+                            {"name": fname, "path": f_it.get("path") or f"{l_path}/{fname}", "reason": "归档已存在同名资产"}
                         )
-                        continue
-
-                    seen_asset_sizes[cf] = (l_path, fsize)
-
-                    if kind == "same_name_conflict":
-                        arc_sz = int((arc_existing or {}).get("size") or 0)
-                        resolution_txt = (
-                            "已确认保留归档原件并清理源冲突副本"
-                            if conflict_policy == "keep_archive_clean_source"
-                            else "同名但大小/哈希不同，默认保留双方（不覆盖目标、不默认删源）"
-                        )
-                        diff_entry = {
-                            "name": fname,
-                            "diff_scope": "source_vs_archive",
-                            "primary_path": f"{arc_show_path}/{fname}",
-                            "primary_size": arc_sz,
-                            "secondary_path": f_full_path,
-                            "secondary_size": fsize,
-                            "resolution": resolution_txt,
-                        }
-                        item_plan["attachment_diffs"].append(diff_entry)
-                        item_plan["conflict_assets"].append(
-                            {
-                                "name": fname,
-                                "source_path": f_full_path,
-                                "source_size": fsize,
-                                "target_path": f"{arc_show_path}/{fname}",
-                                "target_size": arc_sz,
-                                "policy": conflict_policy,
-                                "will_keep_both": conflict_policy == "preserve_both",
-                            }
-                        )
-                        if conflict_policy == "keep_archive_clean_source":
-                            item_plan["duplicate_assets_to_clean"].append(
-                                {"name": fname, "path": f_full_path, "reason": "已确认保留归档原件并清理源差异副本"}
-                            )
-                    elif kind in ("same_content_verified", "same_size_unverified"):
-                        arc_sz = int((arc_existing or {}).get("size") or 0)
-                        item_plan["same_size_assets"].append(
-                            {
-                                "name": fname,
-                                "source_path": f_full_path,
-                                "target_path": f"{arc_show_path}/{fname}",
-                                "size": fsize,
-                                "content_verified": kind == "same_content_verified",
-                                "note": (
-                                    "双端内容哈希核验一致"
-                                    if kind == "same_content_verified"
-                                    else "同名同大小（字节一致，内容哈希未核实）"
-                                ),
-                                "will_clean_source": (
-                                    True if kind == "same_content_verified" else same_size_policy == "verify_size_keep_archive"
-                                ),
-                            }
-                        )
-                        if kind == "same_content_verified" or same_size_policy == "verify_size_keep_archive":
-                            item_plan["duplicate_assets_to_clean"].append(
-                                {
-                                    "name": fname,
-                                    "path": f_full_path,
-                                    "reason": "归档已有同名同大小资产（执行前复核字节数）",
-                                }
-                            )
                     elif (
-                        kind == "missing_migrate"
-                        and layer["sync_to_archive_root"]
+                        layer["sync_to_archive_root"]
+                        and is_standard_scrape_asset(fname)
                         and fsize > 0
                         and cf not in planned_migrate_cf
                     ):
@@ -853,14 +802,14 @@ async def build_show_root_cleanup_preview(
                         item_plan["assets_to_migrate"].append(
                             {
                                 "name": fname,
-                                "source_path": f_full_path,
+                                "source_path": f_it.get("path") or f"{l_path}/{fname}",
                                 "target_path": f"{arc_show_path}/{fname}",
                                 "size": fsize,
                             }
                         )
                     else:
                         item_plan["duplicate_assets_to_clean"].append(
-                            {"name": fname, "path": f_full_path, "reason": "内层季级冗余刮削元数据"}
+                            {"name": fname, "path": f_it.get("path") or f"{l_path}/{fname}", "reason": "冗余刮削元数据"}
                         )
 
             for layer in layers_inner_to_outer:
@@ -870,54 +819,18 @@ async def build_show_root_cleanup_preview(
                 item_plan["layer_snapshots"][layer["path"]] = _directory_inventory_snapshot(
                     layer["files"]
                 )
-            item_plan["archive_root_snapshot"] = _directory_inventory_snapshot(
-                [f for f in arc_root_entries if not f.get("isDirectory")]
-            )
-
-            has_retained_conflicts = bool(
-                item_plan["conflict_assets"] and conflict_policy == "preserve_both"
-            )
-            has_retained_same_size = bool(
-                any(not x["will_clean_source"] for x in item_plan["same_size_assets"])
-            )
-            has_actionable_work = bool(
-                item_plan["assets_to_migrate"] or item_plan["duplicate_assets_to_clean"]
-            )
 
             item_plan["blocking_items"] = blocking_items
             if blocking_items:
                 item_plan["block_reason"] = blocking_items[0]["reason"]
-                item_plan["execution_mode"] = "blocked"
                 blocked_paths.append(top_show_path)
-            elif has_retained_conflicts or has_retained_same_size:
-                if has_actionable_work:
-                    item_plan["executable"] = True
-                    item_plan["will_remove_root"] = False
-                    item_plan["execution_mode"] = "migrate_missing_keep_conflicts"
-                    executable_paths.append(top_show_path)
-                else:
-                    c_names = ", ".join(
-                        f"{c['name']}({c['source_size']}B vs {c['target_size']}B)"
-                        for c in item_plan["conflict_assets"][:2]
-                    ) or "同名待核验附件"
-                    item_plan["executable"] = False
-                    item_plan["will_remove_root"] = False
-                    item_plan["execution_mode"] = "conflict_pending"
-                    item_plan["block_reason"] = f"存在同名差异或待核验附件 ({c_names})，默认保留双方不删源"
-                    blocked_paths.append(top_show_path)
             else:
                 item_plan["executable"] = True
-                item_plan["will_remove_root"] = True
-                item_plan["execution_mode"] = "full_cleanup"
                 executable_paths.append(top_show_path)
             preview_items.append(item_plan)
     finally:
         if owns_cd2:
             await cd2.close()
-
-    total_missing_migrate = sum(len(it["assets_to_migrate"]) for it in preview_items)
-    total_same_size = sum(len(it["same_size_assets"]) for it in preview_items)
-    total_conflicts = sum(len(it["conflict_assets"]) for it in preview_items)
 
     plan_id = ""
     if executable_paths:
@@ -925,9 +838,6 @@ async def build_show_root_cleanup_preview(
         payload = {
             "task_id": task_id or "",
             "created_at": datetime.now(timezone.utc).isoformat(),
-            "attachment_rules_version": ROOT_ATTACHMENT_RULES_VERSION,
-            "same_size_policy": same_size_policy,
-            "conflict_policy": conflict_policy,
             "items_by_path": {
                 it["source_show_path"]: it for it in preview_items if it["executable"]
             },
@@ -939,23 +849,9 @@ async def build_show_root_cleanup_preview(
 
     return {
         "ok": len(executable_paths) > 0,
-        "message": (
-            f"剧根收尾预览完成：{len(executable_paths)} 个可处理，{len(blocked_paths)} 个保留保护"
-            f"（缺同名候选迁移 {total_missing_migrate} 项 · 同名同大小待核验 {total_same_size} 项 · 同名差异冲突保全 {total_conflicts} 项）"
-        ),
+        "message": f"剧根收尾预览完成：{len(executable_paths)} 个可执行，{len(blocked_paths)} 个受阻保护",
         "plan_id": plan_id,
         "task_id": task_id or "",
-        "attachment_rules_version": ROOT_ATTACHMENT_RULES_VERSION,
-        "same_size_policy": same_size_policy,
-        "conflict_policy": conflict_policy,
-        "summary_counts": {
-            "missing_migrate_count": total_missing_migrate,
-            "same_size_unverified_count": total_same_size,
-            "conflict_preserve_count": total_conflicts,
-            "missing_migrate": total_missing_migrate,
-            "same_size_unverified": total_same_size,
-            "same_name_conflict": total_conflicts,
-        },
         "executable_count": len(executable_paths),
         "blocked_count": len(blocked_paths),
         "executable_paths": executable_paths,
@@ -979,16 +875,6 @@ async def execute_show_root_cleanup_plan(
             "message": "剧根收尾计划无效或已过期（旧任务删除后须重新生成预览），请重新预览",
             "results": [],
         }
-    if saved.get("attachment_rules_version") != ROOT_ATTACHMENT_RULES_VERSION:
-        return {
-            "ok": False,
-            "message": "附件分类或保全规则已更新，旧预览计划已失效，请重新生成收尾预览",
-            "results": [],
-        }
-    saved_same_size_policy = (
-        "preserve_both" if saved.get("same_size_policy") == "preserve_both" else "clean_source"
-    )
-    saved_conflict_policy = str(saved.get("conflict_policy") or "preserve_both")
 
     items_by_path: dict[str, dict[str, Any]] = saved["items_by_path"]
     target_paths = (
@@ -1039,6 +925,7 @@ async def execute_show_root_cleanup_plan(
                     for d in live_items
                     if d.get("isDirectory")
                     and d.get("name") != "合并保留"
+                    and not is_scrape_artwork_subdir(str(d.get("name") or ""))
                     and posixpath.normpath(d["path"]) not in expected_layer_paths
                 ]
                 if live_subdirs:
@@ -1049,26 +936,17 @@ async def execute_show_root_cleanup_plan(
                     is_video_file(f.get("name", ""))
                     or is_subtitle_file(f.get("name", ""))
                     or is_active_download_temp_file(f.get("name", ""))
+                    or (
+                        layer["layer_kind"] != "nested_season_shell"
+                        and not (
+                            is_standard_scrape_asset(f.get("name", ""))
+                            or is_ignorable_junk_or_scrape_temp(f.get("name", ""))
+                        )
+                    )
                     for f in live_files
                 ):
-                    drift_reason = "预览后目录内出现视频、字幕或活跃下载文件，阻断删根"
+                    drift_reason = "预览后目录内出现视频、字幕、活跃下载或未知文件，阻断删根"
                     break
-                if _directory_inventory_snapshot(live_files) != layer_snapshots.get(l_path):
-                    drift_reason = f"目录文件清单较预览时已变化 ({l_path})，请更新预览"
-                    break
-
-            # 同步复查归档剧根附件快照（防止预览后目标同名 NFO/图片被外部修改 - P0.5 / 验收第 8 条）
-            if not drift_reason and "archive_root_snapshot" in plan_item:
-                try:
-                    arc_check_items = checked_listing(
-                        await cd2.list_files(arc_show_path, force_refresh=True),
-                        arc_show_path,
-                    )
-                    live_arc_files = [f for f in arc_check_items if not f.get("isDirectory")]
-                    if _directory_inventory_snapshot(live_arc_files) != plan_item.get("archive_root_snapshot"):
-                        drift_reason = f"归档剧根附件较预览时已变化 ({arc_show_path})，请重新生成预览"
-                except Exception as arc_chk_err:
-                    drift_reason = f"复查归档剧根失败 ({arc_show_path}): {arc_chk_err}"
 
             if drift_reason:
                 await record_directory_cleanup_audit(
@@ -1098,10 +976,6 @@ async def execute_show_root_cleanup_plan(
 
             # 2. 严格由外层优先保全缺失公共资产、再由内到外逐层清理空壳（绝不直接递归删外层 - A08）
             migrated_all: list[str] = []
-            outer_migrated_cf: set[str] = set()
-            retained_conflict_items: list[dict[str, Any]] = []
-            retained_root_names: list[str] = []
-            all_layers_cleaned = True
             exec_err = ""
             try:
                 # 若存在内外两层同 ID 剧根，先将外层独有的缺失公共资产补齐至归档（确保外层中文剧根资产优先于内层原名资产）
@@ -1132,18 +1006,7 @@ async def execute_show_root_cleanup_plan(
                             )
                             if not isinstance(mv_o, dict) or mv_o.get("success") is not True:
                                 raise ValueError(f"迁入外层公共资产失败: {oname}")
-                            after_arc_o = checked_listing(
-                                await cd2.list_files(arc_show_path, force_refresh=True),
-                                arc_show_path,
-                            )
-                            arr_o = next(
-                                (x for x in after_arc_o if not x.get("isDirectory") and x.get("name") == oname),
-                                None,
-                            )
-                            if arr_o is None or int(arr_o.get("size") or 0) != int(of.get("size") or 0):
-                                raise ValueError(f"外层公共资产迁入归档后核验不一致: {oname}")
                             arc_names_cf.add(oname.casefold())
-                            outer_migrated_cf.add(oname.casefold())
                             migrated_all.append(oname)
 
                 for layer in layers:
@@ -1178,20 +1041,10 @@ async def execute_show_root_cleanup_plan(
                             cd2,
                             l_path,
                             arc_show_path,
-                            conflict_policy=saved_conflict_policy,
-                            same_size_policy=saved_same_size_policy,
-                            allowed_inner_conflict_names=(
-                                outer_migrated_cf if l_kind == "nested_inner_show_root" else None
-                            ),
                         )
                         for ma in shell_res.get("migrated_assets") or []:
                             if ma not in migrated_all:
                                 migrated_all.append(ma)
-                        if not shell_res.get("root_cleaned", False):
-                            all_layers_cleaned = False
-                            retained_conflict_items.extend(shell_res.get("retained_conflicts") or [])
-                            retained_root_names.extend(shell_res.get("retained_items") or [])
-                            break
             except Exception as exc:
                 exec_err = str(exc)
 
@@ -1225,6 +1078,8 @@ async def execute_show_root_cleanup_plan(
                 )
                 continue
 
+            cleaned_count += 1
+            # 3. 更新关联季记录、实盘目录账本与独立清理审计回执
             assoc_ids = list(plan_item.get("associated_season_record_ids") or [])
             all_match_paths = {top_path, *(plan_item.get("nested_inner_paths") or [])}
             sib_stmt = select(SeasonRecord).where(
@@ -1236,123 +1091,44 @@ async def execute_show_root_cleanup_plan(
             for r_obj in sib_rows:
                 seen_rids.add(r_obj.id)
                 assoc_seasons.append(int(r_obj.season_number or 1))
-
-            if not all_layers_cleaned:
-                # 缺失资产已安全迁入归档，但存在保留双方的同名差异冲突文件（如《冻牌》tvshow.nfo） -> 保持可见待收尾
-                conf_desc = ", ".join(
-                    f"{c['name']}({c['source_size']}B vs {c['target_size']}B)"
-                    for c in retained_conflict_items[:3]
-                ) or ", ".join(retained_root_names[:3])
-                pending_reason = (
-                    f"已保全迁入 {len(migrated_all)} 个缺失附件；保留同名差异/待核文件 ({conf_desc}) 未删源"
-                    if migrated_all
-                    else f"保留同名差异/待核文件 ({conf_desc}) 未删源"
-                )
-                primary_rid = sib_rows[-1].id if sib_rows else ""
-                for r_obj in sib_rows:
-                    if r_obj.status in ("already_archived", "cleaned_redundant", "archived"):
-                        ev_r = json.loads(r_obj.evidence_json or "{}")
-                        ev_r["source_root_cleanup"] = {
-                            "cleaned": False,
-                            "status": "retained_conflict_attachments",
-                            "reason": pending_reason,
-                            "retained_items": retained_root_names,
-                            "migrated_assets": migrated_all,
-                        }
-                        ev_r["root_cleanup_state"] = "root_cleanup_pending"
-                        if r_obj.id == primary_rid:
-                            ev_r["source_root_followup"] = True
-                            r_obj.status = "already_archived"
-                            r_obj.status_detail = f"季已归档，外层待收尾：{pending_reason}"
-                        r_obj.evidence_json = json.dumps(ev_r, ensure_ascii=False)
-                        if r_obj.task_id:
-                            affected_tasks.add(r_obj.task_id)
-
-                await sync_archive_receipts_for_show_root(
-                    db,
-                    sorted(seen_rids | set(assoc_ids)),
-                    root_state="root_cleanup_pending",
-                    reason=pending_reason,
-                    migrated_assets=migrated_all,
-                    retained_items=retained_root_names,
-                )
-                await record_directory_cleanup_audit(
-                    db,
-                    source_show_path=top_path,
-                    source_scope_root=norm_source_root,
-                    show_name=plan_item.get("show_name") or "",
-                    tmdb_id=plan_item.get("tmdb_id"),
-                    action="show_root_cleanup",
-                    season_state="season_archived",
-                    root_state="root_cleanup_pending",
-                    archive_target_path=arc_show_path,
-                    associated_seasons=assoc_seasons,
-                    detail={
-                        "reason": pending_reason,
-                        "migrated_assets": migrated_all,
-                        "retained_conflicts": retained_conflict_items,
-                        "plan_id": plan_id,
-                    },
-                    origin_task_id=saved.get("task_id") or None,
-                )
-                results.append(
-                    {
-                        "source_show_path": top_path,
-                        "show_name": plan_item.get("show_name") or "",
-                        "cleaned": False,
-                        "partial_preserved": bool(migrated_all),
-                        "root_state": "root_cleanup_pending",
-                        "reason": pending_reason,
-                        "migrated_assets": migrated_all,
-                        "retained_conflicts": retained_conflict_items,
-                    }
-                )
-                continue
-
-            cleaned_count += 1
-            # 3. 更新关联季记录、实盘目录账本、批次回执与独立清理审计回执
-            clean_reason = "已按剧根收尾计划核验保全公共资产并移除空壳目录"
-            archived_rids: set[str] = set()
-            if sib_rows:
-                sib_ids = [r.id for r in sib_rows if r.id]
-                if sib_ids:
-                    archived_rids = set(
-                        (
-                            await db.scalars(
-                                select(OperationLog.season_record_id).where(
-                                    OperationLog.season_record_id.in_(sib_ids),
-                                    OperationLog.action.in_(("archive", "archive_incremental_merge", "archive_receipt")),
-                                )
-                            )
-                        ).all()
-                    )
-            for r_obj in sib_rows:
                 if r_obj.status in ("already_archived", "cleaned_redundant", "archived"):
                     ev_r = json.loads(r_obj.evidence_json or "{}")
+                    ev_r.pop("source_root_followup", None)
                     ev_r["source_root_cleanup"] = {
                         "cleaned": True,
                         "status": "cleaned",
-                        "reason": clean_reason,
+                        "reason": "已按剧根收尾计划核验保全公共资产并移除空壳目录",
                         "retained_items": [],
                         "migrated_assets": migrated_all,
                     }
                     ev_r["root_cleanup_state"] = "root_cleaned"
-                    ev_r.pop("source_root_followup", None)
                     r_obj.evidence_json = json.dumps(ev_r, ensure_ascii=False)
                     if r_obj.status == "already_archived":
-                        r_obj.status = "archived" if r_obj.id in archived_rids else "cleaned_redundant"
+                        has_arc_log = (
+                            await db.scalars(
+                                select(OperationLog.id)
+                                .where(
+                                    OperationLog.season_record_id == r_obj.id,
+                                    OperationLog.action.in_(("archive", "archive_incremental_merge", "archive_receipt")),
+                                )
+                                .limit(1)
+                            )
+                        ).first()
+                        r_obj.status = "archived" if has_arc_log else "cleaned_redundant"
                     r_obj.status_detail = "季已归档，源剧集外层已核验移除；归档完整保留"
                     if r_obj.task_id:
                         affected_tasks.add(r_obj.task_id)
 
-            await sync_archive_receipts_for_show_root(
-                db,
-                sorted(seen_rids | set(assoc_ids)),
-                root_state="root_cleaned",
-                reason=clean_reason,
-                migrated_assets=migrated_all,
-                retained_items=[],
-            )
+            all_assoc_ids = sorted(seen_rids | set(assoc_ids))
+            if all_assoc_ids:
+                await sync_archive_receipts_for_show_root(
+                    db,
+                    all_assoc_ids,
+                    root_state="root_cleaned",
+                    reason="缺失公共刮削已补齐至归档剧根，源剧集外层目录已移除",
+                    migrated_assets=migrated_all,
+                    retained_items=[],
+                )
 
             ledger_rows = list(
                 (
@@ -1418,9 +1194,9 @@ async def execute_show_root_cleanup_plan(
                 }
             )
 
-        # 消费后立即将本次计划令牌置为已消费，防旧快照重复提交
+        # 消费成功后使本次计划令牌置为已执行，防重复误用
         plan_row = await db.get(OperationLog, plan_id)
-        if plan_row is not None and (cleaned_count > 0 or any(r.get("partial_preserved") for r in results)):
+        if plan_row is not None and cleaned_count == len(target_paths):
             plan_row.status = "completed"
 
         if affected_tasks:
@@ -1433,21 +1209,15 @@ async def execute_show_root_cleanup_plan(
         if owns_cd2:
             await cd2.close()
 
-    partial_preserved_cnt = sum(1 for r in results if r.get("partial_preserved"))
     return {
-        "ok": (cleaned_count > 0 and cleaned_count == len(target_paths)) or (cleaned_count + partial_preserved_cnt == len(target_paths) and (cleaned_count + partial_preserved_cnt) > 0),
-        "partial_success": 0 < cleaned_count < len(target_paths) or partial_preserved_cnt > 0,
+        "ok": cleaned_count > 0 and cleaned_count == len(target_paths),
+        "partial_success": 0 < cleaned_count < len(target_paths),
         "cleaned_count": cleaned_count,
-        "partial_preserved_count": partial_preserved_cnt,
         "total_count": len(target_paths),
         "message": (
             f"剧根收尾完成：{cleaned_count}/{len(target_paths)} 个源剧根已安全回收"
             if cleaned_count == len(target_paths)
-            else (
-                f"剧根收尾分步完成：{cleaned_count} 个已回收，{partial_preserved_cnt} 个已补齐缺失附件并保留差异冲突项待决"
-                if partial_preserved_cnt > 0
-                else f"剧根收尾部分执行：{cleaned_count}/{len(target_paths)} 个已回收，其余保留待核实"
-            )
+            else f"剧根收尾部分执行：{cleaned_count}/{len(target_paths)} 个已回收，其余保留待核实"
         ),
         "results": results,
     }

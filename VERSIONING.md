@@ -1,11 +1,11 @@
 # MediaFlow 版本管理
 
-## v2.6.13 公共背景刮削统一保全、同名差异零删源与只读复查收尾对齐（2026-12-05）
+## v2.6.14 符合归档条件剧集全量移入归档库、源剧根自动清除与一键收尾闭环（2026-12-05）
 
-- **公共刮削分类单一事实源与背景图完整保全（R1–R2，C01 / C04）**　收拢 `app/core/auxiliary_inventory.py`、`app/core/source_cleanup_assets.py`、`app/services/show_root_cleanup_service.py` 与 `app/api/archive.py` 的剧根公共刮削判定入口（`_is_known_show_public_asset` 统一委托 `is_standard_scrape_asset`），新增精确匹配图片扩展名的 `background.<img_ext>`、`show4kbackground.<img_ext>` 与 `seasonXX-background.<img_ext>`（严禁 `*background*` 通配符或 `.mkv/.srt/.zip` 放宽）。移除剧根顶层对 `is_disposable_legacy_aux_file` 的复用，未知 `.jpg/.txt/.nfo` 在动任何子目录前零写入阻断，彻底杜绝将未识别背景图按遗留辅助图片误删。
-- **同名附件四级核验分流与差异冲突默认双端保留（R2，C02–C03）**　新增 `classify_root_attachment_pair`，严格区分 `missing_migrate`（归档缺同名，迁入并强读核对字节数）、`same_content_verified`（哈希一致）、`same_size_unverified`（无哈希仅字节数一致，界面与回执明确标注不单独等同内容相同）与 `same_name_conflict`（同名但字节数或哈希不同，如《冻牌》`tvshow.nfo` 源 `2581B` vs 归档 `2577B`）。默认 `conflict_policy="preserve_both"` 先补齐缺失附件并完整保留双方冲突副本与可见待办（零覆盖、零默认删源）；用户切换处理策略时前端自动重新生成新 `plan_id` 预览令牌。
-- **`POST /api/archive/reconcile` 只读复查分离、五处状态同步与证据收紧（R3–R4，C05–C09）**　修复复查接口对 `archived_pending_cleanup` 直接写死 `rec.status = "archived"` 导致待收尾剧根（如《冻牌》）从待办消失的问题。存在剧根残留附件时，复查保持只读检查（零私自移图/删源），统一回写 `SeasonRecord`（`already_archived` + `source_root_followup=True` + `root_cleanup_state="root_cleanup_pending"`，完整保留原 `evidence_json` 字段）、`DirectoryCleanupAudit`、`SourceDirectoryLedger` 与批次 `archive_receipt`，并在工作台引导打开剧根收尾预览。收紧对账证据：`OperationLog` 改为按 `created_at DESC, rowid DESC` 定位最新计划，源季仅在明确 `NOT_FOUND` 且父目录强读确认不存在时才视为已移走（超时/异常返回 `archive_unverified`），并校验全量 `planned_files` 到位；归档与剧根收尾执行同时校验 `ROOT_ATTACHMENT_RULES_VERSION` 与归档剧根附件快照防漂移。
-- **验证与文档同步（C01–C10，A33–A37）**　新增 `tests/test_v2613_anime_root_attachments_and_reconcile.py`（完整回放日韩动漫 5 剧根 53 附件全链路）并纳入 `tests/run_all_tests.py`；《MediaFlow齐全可归档模块需求与交互方案》升级至 `v2.6.13`。全部验证在隔离测试环境执行，零触碰生产数据库与真实网盘。
+- **回退 `v2.6.13` 繁琐冲突策略并基于 `v2.6.12` 重构无感归档收尾**　按用户实际操作流回退 `v2.6.13` 引入的多步骤冲突下拉策略与只读预览阻断，恢复“符合归档条件且无其它未就绪季目录时，一次归档直接全量迁入归档库并清除源端剧集目录”的高效闭环。
+- **公共刮削资产与附属图目录统一自动迁入及同名冗余免阻断清源**　统一 `_is_known_show_public_asset` 与 `is_standard_scrape_asset` 单一事实源，完整覆盖 `background.<img_ext>`、`show4kbackground.<img_ext>`、`show4kposter`、`4kbackground`、`*-4k`、`seasonXX-background`、`cover`、`discart`、`theme.mp3` 等刮削资产及 `.actors`、`extrafanart`、`extrathumbs`、`backdrops` 纯图片刮削附属子目录。归档剧根缺失的资产原名迁入并单次强刷核验字节一致，归档剧根已存在同名刮削资产的（含 `tvshow.nfo` 等字节差异）保持归档原件零覆盖并直接清理源端冗余刮削，彻底消除因背景图未识别或刮削 NFO 字节差异导致的源剧根残留（存在未满足归档条件的其它季目录时仍严格保护留源）；同时豁免批次执行期间后台刮削重写 `.nfo` 引起的无害快照漂移。
+- **一键「复查收尾 / 一键全部收尾」自动补齐清源与全链路回执同步**　升级 `POST /api/archive/reconcile`（支持单季 `season_record_id` 与批量 `season_record_ids` 合并父目录强刷）：核实目标季正片与计划文件齐全且无其它未归档季目录时，直接一步完成缺失公共刮削补齐、源剧集空壳清除，并统一回写 `SeasonRecord`（`archived`，真实未收尾时保持 `already_archived` 绝不误标终态）、`OperationLog`（`archive_receipt`）、`SourceDirectoryLedger` 与 `DirectoryCleanupAudit`。「齐全可归档」进入任务自动加载最近批次回执，并在存在多条待收尾项时提供「一键全部收尾 (N)」按钮，单次点击即可收敛存量待收尾剧集。
+- **验证与文档同步**　新增 `tests/test_v2614_auto_archive_root_cleanup.py`（完整回放日韩动漫 5 部剧集 53 附件一次归档清源、多季保护、刮削附属目录及 89 季存量批次一键收尾）并纳入 `tests/run_all_tests.py`，连同 18 套前后端回归套件全量通过；升级《MediaFlow齐全可归档模块需求与交互方案》至 `v2.6.14`。
 
 ## v2.6.12 归档剧根收尾闭环、同 ID 嵌套治理与独立实盘目录账本（2026-12-05）
 

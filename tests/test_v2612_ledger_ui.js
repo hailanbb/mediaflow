@@ -72,7 +72,5 @@ assert(barHtml.includes('同ID嵌套 1'));
 assert(barHtml.includes('季仅附件 1'));
 assert(barHtml.includes('五模块已分类 210 季'));
 assert(barHtml.includes('待办为 0 不代表网盘已清空（实盘仍有 228 个顶层目录）'));
-assert.match(html, /同名同大小不单独代表内容相同；同名大小不同默认保留双方不删源/);
-assert.match(html, /updateShowRootCleanupPolicy\('conflictPolicy'/);
 
-console.log('PASS: v2.6.13 directory ledger dialog, root attachment policy preview, and zero-todo guard verified');
+console.log('PASS: v2.6.12 directory ledger dialog, nested dual-path UI, and zero-todo guard verified');

@@ -13,9 +13,8 @@ from typing import Any
 
 from app.core.auxiliary_inventory import (
     _AUX_EXTENSIONS,
-    classify_root_attachment_pair,
-    is_disposable_legacy_aux_file,
     is_ignorable_junk_or_scrape_temp,
+    is_scrape_artwork_subdir,
     is_standard_scrape_asset,
 )
 
@@ -156,29 +155,31 @@ async def sync_missing_root_assets_and_clean_shell(
     extensions=None,
     before_move=None,
     defer_parent_refresh: bool = False,
-    conflict_policy: str = "preserve_both",
-    same_size_policy: str = "clean_source",
-    allowed_inner_conflict_names: set[str] | None = None,
 ) -> dict[str, Any]:
-    """清理源剧集外层外壳（v2.6.13 统一附件保全与差异分流）：
+    """清理源剧集外层外壳（v2.6.14 全量刮削资产自动补齐与清源）：
     1. 若源剧根含遗留「合并保留」，强读核验纯刮削后原地销毁（绝不搬入归档库）；
-    2. 源剧根顶层仅允许标准公共刮削资产与临时垃圾，任何未知 .jpg/.txt/.nfo 均严格阻断；
-    3. 归档剧根缺失的标准公共刮削资产（含 background.jpg / show4kbackground.jpg）原名迁入归档剧根并强读核验字节数一致；
-    4. 同名但大小/哈希不同的附件默认保留双方（conflict_policy='preserve_both'），绝不覆盖归档文件、绝不默认删源；
-    5. 仅当核验源剧根彻底为空时删除源剧根并复查父目录。
+    2. 若源剧根含纯刮削附属图目录（.actors / extrafanart / backdrops 等），强读核验无视频/字幕后，归档缺失的整体迁入归档剧根，归档已有的原地清理；
+    3. 源剧根顶层仅放行标准公共刮削资产（含 background / show4kbackground / theme 等）与刮削临时垃圾，未知非刮削附件零写入阻断（绝不按旧辅助文件误删）；
+    4. 归档剧根缺失的标准公共刮削资产原名迁入归档剧根并强读核验字节数一致；归档剧根已存在同名刮削资产的（含 NFO/海报字节差异）保持归档原件零覆盖，直接清理源端冗余刮削；
+    5. 核验源剧根彻底为空后删除源剧根并复查父目录（批量模式下支持延迟合并刷新父目录）。
     """
     norm_source = source_show.rstrip("/")
     norm_archive = archive_show.rstrip("/")
     source_items = checked_listing(await client.list_files(norm_source, force_refresh=True), norm_source)
     archive_items = checked_listing(await client.list_files(norm_archive, force_refresh=True), norm_archive)
     archive_names_cf = {f["name"].casefold(): f for f in archive_items if not f["isDirectory"]}
-    allowed_inner_cf = {s.casefold() for s in (allowed_inner_conflict_names or set())}
+    archive_dirs_cf = {f["name"].casefold(): f for f in archive_items if f["isDirectory"]}
 
-    # 在执行任何子目录或文件改动前，先预检顶层是否存在未知附件，确保存在未知附件时整组剧根 0 写入停止
+    # 首个写入前完成顶层全量预检与附属子目录内容核验，确保存在未预期子目录或未知附件时 0 写入停止
+    verified_sub_inventories: dict[str, dict[str, dict[str, Any]]] = {}
     for pre_it in source_items:
         if pre_it["isDirectory"]:
-            if pre_it["name"] != "合并保留":
-                raise ValueError(f"源剧根仍有非预期子目录：{pre_it['name']}")
+            dname = pre_it["name"]
+            if dname != "合并保留" and not is_scrape_artwork_subdir(dname):
+                raise ValueError(f"源剧根仍有非预期子目录：{dname}")
+            verified_sub_inventories[pre_it["path"]] = await read_auxiliary_tree(
+                client, pre_it["path"], extensions=extensions
+            )
             continue
         pre_name = pre_it["name"]
         if is_ignorable_junk_or_scrape_temp(pre_name):
@@ -191,112 +192,92 @@ async def sync_missing_root_assets_and_clean_shell(
 
     cleaned_hebing_files = 0
     had_subdir = False
+    migrated_names: list[str] = []
+    deleted_redundant_names: list[str] = []
+
     for it in source_items:
-        if it["isDirectory"]:
-            had_subdir = True
-            if it["name"] != "合并保留":
-                raise ValueError(f"源剧根仍有非预期子目录：{it['name']}")
-            inv = await read_auxiliary_tree(client, it["path"], extensions=extensions)
+        if not it["isDirectory"]:
+            continue
+        had_subdir = True
+        dname = it["name"]
+        inv = verified_sub_inventories[it["path"]]
+        if dname == "合并保留" or dname.casefold() in archive_dirs_cf or not inv:
             hb_res = await clean_legacy_auxiliary_folder(client, it["path"], inv)
             cleaned_hebing_files += int(hb_res.get("file_count") or 0)
+        else:
+            mv_dir = await client.move_file(it["path"], norm_archive, skip_existing=True)
+            if not isinstance(mv_dir, dict) or mv_dir.get("success") is not True:
+                raise ValueError(f"迁入剧根刮削图片子目录失败：{dname}")
+            after_arc_dirs = checked_listing(await client.list_files(norm_archive, force_refresh=True), norm_archive)
+            arrived_dir = next((x for x in after_arc_dirs if x["isDirectory"] and x["name"].casefold() == dname.casefold()), None)
+            if arrived_dir is None:
+                raise ValueError(f"剧根刮削图片子目录迁入后未核验到：{dname}")
+            archive_dirs_cf[dname.casefold()] = arrived_dir
+            migrated_names.append(dname)
 
-    # 仅在清理过子目录后才需重新强读源剧根，否则直接复用刚强读的顶层清单，避免无意义二次强刷
+    # 仅在清理或迁移过子目录后才需重新强读源剧根，否则直接复用刚强读的顶层清单
     top_files = (
         checked_listing(await client.list_files(norm_source, force_refresh=True), norm_source)
         if had_subdir
         else source_items
     )
-    migrated_names: list[str] = []
-    deleted_redundant_names: list[str] = []
-    retained_conflicts: list[dict[str, Any]] = []
-    retained_same_size: list[str] = []
 
-    receipt: dict[str, Any] = {
+    receipt = {
         "source_path": norm_source,
         "target_path": norm_archive,
         "cleaned_in_place": True,
-        "root_cleaned": False,
         "file_count": len(top_files) + cleaned_hebing_files,
         "migrated_assets": migrated_names,
     }
     if before_move is not None:
         await before_move(receipt)
 
+    files_to_migrate: list[dict[str, Any]] = []
+    files_to_delete: list[dict[str, Any]] = []
     for f_it in top_files:
         if f_it["isDirectory"]:
             raise ValueError(f"源剧根仍有未清空子目录：{f_it['name']}")
         fname = f_it["name"]
-        ext = posixpath.splitext(fname)[1].lower()
-        if not is_ignorable_junk_or_scrape_temp(fname) and extensions is not None and ext not in extensions:
-            raise ValueError(f"源剧根存在待核对未知附件：{fname}")
-
-        cls_info = classify_root_attachment_pair(f_it, archive_names_cf.get(fname.casefold()))
-        kind = cls_info["kind"]
-
-        if kind == "ignorable_temp" or kind == "zero_byte_invalid":
-            del_r = await client.delete_file(f_it["path"])
-            if not isinstance(del_r, dict) or del_r.get("success") is not True:
-                raise ValueError(f"清理源剧根临时或空字节文件失败：{fname}")
-            deleted_redundant_names.append(fname)
+        if is_ignorable_junk_or_scrape_temp(fname):
+            files_to_delete.append(f_it)
             continue
-
-        if kind == "unknown_attachment" or kind.startswith("blocked_"):
+        ext = posixpath.splitext(fname)[1].lower()
+        if extensions is not None and ext not in extensions:
+            raise ValueError(f"源剧根存在待核对未知附件：{fname}")
+        if not is_standard_scrape_asset(fname):
             raise ValueError(f"源剧根存在未知附件：{fname}")
+        if int(f_it.get("size") or 0) > 0 and fname.casefold() not in archive_names_cf:
+            files_to_migrate.append(f_it)
+        else:
+            files_to_delete.append(f_it)
 
-        if kind == "missing_migrate":
+    # 先全部迁入缺失的公共刮削资产并单次强刷目标剧根核验到位，确认无误后再清理源端同名冗余刮削
+    if files_to_migrate:
+        moved_batch: list[dict[str, Any]] = []
+        for f_it in files_to_migrate:
+            fname = f_it["name"]
             mv = await client.move_file(f_it["path"], norm_archive, skip_existing=True)
             if not isinstance(mv, dict) or mv.get("success") is not True:
                 raise ValueError(f"补齐公共刮削资产至归档剧根未确认成功：{fname}")
-            after_arc = checked_listing(await client.list_files(norm_archive, force_refresh=True), norm_archive)
-            arrived = next((x for x in after_arc if not x["isDirectory"] and x["name"] == fname), None)
+            moved_batch.append(f_it)
+        after_arc = checked_listing(await client.list_files(norm_archive, force_refresh=True), norm_archive)
+        after_arc_cf = {x["name"].casefold(): x for x in after_arc if not x["isDirectory"]}
+        for f_it in moved_batch:
+            fname = f_it["name"]
+            arrived = after_arc_cf.get(fname.casefold())
             if arrived is None or int(arrived.get("size") or 0) != int(f_it.get("size") or 0):
                 raise ValueError(f"公共刮削资产迁入归档剧根后核验不一致：{fname}")
             archive_names_cf[fname.casefold()] = arrived
             migrated_names.append(fname)
-            continue
 
-        if kind == "same_content_verified":
-            del_r = await client.delete_file(f_it["path"])
-            if not isinstance(del_r, dict) or del_r.get("success") is not True:
-                raise ValueError(f"清理源剧根已核实同内容刮削文件失败：{fname}")
-            deleted_redundant_names.append(fname)
-            continue
-
-        if kind == "same_size_unverified":
-            if same_size_policy == "preserve_both":
-                retained_same_size.append(fname)
-                continue
-            del_r = await client.delete_file(f_it["path"])
-            if not isinstance(del_r, dict) or del_r.get("success") is not True:
-                raise ValueError(f"清理源剧根同名同大小刮削文件未确认成功：{fname}")
-            deleted_redundant_names.append(fname)
-            continue
-
-        if kind == "same_name_conflict":
-            if fname.casefold() in allowed_inner_cf or conflict_policy == "keep_archive_clean_source":
-                del_r = await client.delete_file(f_it["path"])
-                if not isinstance(del_r, dict) or del_r.get("success") is not True:
-                    raise ValueError(f"清理已确认源剧根冲突附件失败：{fname}")
-                deleted_redundant_names.append(fname)
-                continue
-            retained_conflicts.append({
-                "name": fname,
-                "source_size": cls_info["source_size"],
-                "target_size": cls_info["target_size"],
-            })
-            continue
+    for f_it in files_to_delete:
+        fname = f_it["name"]
+        del_r = await client.delete_file(f_it["path"])
+        if not isinstance(del_r, dict) or del_r.get("success") is not True:
+            raise ValueError(f"清理源剧根冗余刮削或临时文件未确认成功：{fname}")
+        deleted_redundant_names.append(fname)
 
     rem_after = checked_listing(await client.list_files(norm_source, force_refresh=True), norm_source)
-    if retained_conflicts or retained_same_size:
-        receipt["cleaned_in_place"] = False
-        receipt["root_cleaned"] = False
-        receipt["migrated_assets"] = migrated_names
-        receipt["deleted_redundant_assets"] = deleted_redundant_names
-        receipt["retained_conflicts"] = retained_conflicts
-        receipt["retained_same_size"] = retained_same_size
-        receipt["retained_items"] = [f["name"] for f in rem_after if f.get("name")]
-        return receipt
-
     if rem_after:
         raise ValueError("源剧根刮削文件处理后仍非空")
     del_show = await client.delete_file(norm_source)
@@ -314,9 +295,6 @@ async def sync_missing_root_assets_and_clean_shell(
         if any(f["path"] == norm_source for f in siblings):
             raise ValueError("源剧根空壳删除后仍可见")
 
-    receipt["root_cleaned"] = True
     receipt["migrated_assets"] = migrated_names
     receipt["deleted_redundant_assets"] = deleted_redundant_names
-    receipt["retained_conflicts"] = []
-    receipt["retained_same_size"] = []
     return receipt

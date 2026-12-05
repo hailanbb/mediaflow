@@ -5038,8 +5038,12 @@
               ${p.season_record_id ? `<button type="button" onclick="reconcileArchiveSeason('${escapeHtml(p.season_record_id)}', ${resumeFlag})" class="px-1.5 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold">${btnLabel}</button>` : ''}
             </span>`;
           }).join(' ');
+          const batchReconcileBtn = pendingItems.length > 1
+            ? `<button type="button" onclick="reconcileAllPendingArchiveSeasons()" class="px-2 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold shadow-sm transition">一键全部收尾 (${pendingItems.length})</button>`
+            : '';
           lastBatchHtml = `<div class="mt-1.5 pt-1.5 border-t border-emerald-200/70 dark:border-emerald-800/50 flex items-center gap-2 flex-wrap text-[11px]">
             <span class="font-semibold text-emerald-800 dark:text-emerald-300">上次归档结果：共 ${lastBatch.results.length} 季，${resultText}</span>
+            ${batchReconcileBtn}
             ${pendingHtml}
           </div>`;
         }
@@ -9560,20 +9564,36 @@
           method: 'POST',
           body: JSON.stringify({ season_record_id: recordId, resume_remaining: Boolean(resumeRemaining) }),
         });
+        alert(res.message || '收尾核对完成');
         const tid = currentTaskId;
         const task = taskList.find(t => t.id === tid);
         if (task) task._seasonsLoaded = false;
         await loadTasks();
         if (tid) await selectTask(tid);
-        if (res && res.outcome === 'archived_pending_cleanup' && res.requires_root_preview) {
-          if (confirm(`${res.message || '源季已归档，剧根仍有附件待收尾'}\n\n是否立即打开剧根附件收尾预览进行核验与处理？`)) {
-            await openShowRootCleanupFromCard(recordId);
-          }
-        } else {
-          alert(res.message || '核对完成');
-        }
       } catch (err) {
         alert(`核对失败: ${err.message || String(err)}`);
+      }
+    }
+
+    async function reconcileAllPendingArchiveSeasons() {
+      const tid = currentTaskId;
+      const lastBatch = (typeof _lastArchiveBatchByTask !== 'undefined' && tid) ? _lastArchiveBatchByTask[tid] : null;
+      const pendingIds = (lastBatch?.results || [])
+        .filter(r => r.season_record_id && (r.outcome === 'partial_archived' || r.outcome === 'archive_unverified' || r.outcome === 'archived_pending_cleanup'))
+        .map(r => r.season_record_id);
+      if (!pendingIds.length) return;
+      try {
+        const res = await api('/api/archive/reconcile', {
+          method: 'POST',
+          body: JSON.stringify({ season_record_ids: pendingIds, resume_remaining: true }),
+        });
+        alert(res.message || '批量收尾完成');
+        const task = taskList.find(t => t.id === tid);
+        if (task) task._seasonsLoaded = false;
+        await loadTasks();
+        if (tid) await selectTask(tid);
+      } catch (err) {
+        alert(`批量收尾失败: ${err.message || String(err)}`);
       }
     }
 
@@ -13432,7 +13452,7 @@
       }
     })();
 
-    // ── 14. 独立实盘物理目录账本、跨任务清理审计与剧根收尾预览控制器 (v2.6.13) ──
+    // ── 14. 独立实盘物理目录账本、跨任务清理审计与剧根收尾预览控制器 (v2.6.12) ──
     let _ledgerState = {
       globalMode: false,
       scopeRoot: '',
@@ -13440,9 +13460,6 @@
       data: null,
       selectedShellPaths: new Set(),
       activePreviewPlan: null,
-      lastPreviewTarget: null,
-      sameSizePolicy: 'verify_size_keep_archive',
-      conflictPolicy: 'preserve_both',
     };
 
     function _ensureLedgerLightDismissFallback() {
@@ -13553,50 +13570,37 @@
       renderDirectoryLedgerContent();
     }
 
-    async function requestShowRootCleanupPreview(targetPayload) {
-      const zone = document.getElementById('directoryLedgerPreviewZone');
-      if (zone) zone.innerHTML = '<div class="p-3 rounded-xl bg-purple-50 dark:bg-purple-950/30 text-xs text-purple-700 dark:text-purple-300"><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>正在实时读取源剧根与归档剧根生成收尾预览...</div>';
+    async function openShowRootCleanupFromCard(recordId) {
+      await openDirectoryLedgerDialog(false, 'attachment_shell');
+      const bodyEl = document.getElementById('directoryLedgerPreviewZone');
+      if (bodyEl) bodyEl.innerHTML = '<div class="p-3 rounded-xl bg-purple-50 dark:bg-purple-950/30 text-xs text-purple-700 dark:text-purple-300"><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>正在实时读取源剧根与归档剧根生成收尾预览...</div>';
       try {
         const prev = await api('/api/archive/show-root-cleanup/preview', {
           method: 'POST',
-          body: JSON.stringify({
-            task_id: currentTaskId || null,
-            same_size_policy: _ledgerState.sameSizePolicy || 'verify_size_keep_archive',
-            conflict_policy: _ledgerState.conflictPolicy || 'preserve_both',
-            ...targetPayload,
-          }),
+          body: JSON.stringify({ task_id: currentTaskId || null, season_record_ids: [recordId] }),
         });
         _ledgerState.activePreviewPlan = prev;
         renderShowRootPreviewZone();
       } catch (err) {
-        if (zone) zone.innerHTML = `<div class="p-3 rounded-xl bg-rose-50 text-xs text-rose-600">生成预览失败：${escapeHtml(err.message || String(err))}</div>`;
+        if (bodyEl) bodyEl.innerHTML = `<div class="p-3 rounded-xl bg-rose-50 text-xs text-rose-600">生成预览失败：${escapeHtml(err.message || String(err))}</div>`;
       }
-    }
-
-    async function updateShowRootCleanupPolicy(field, value) {
-      if (field !== 'sameSizePolicy' && field !== 'conflictPolicy') return;
-      _ledgerState[field] = value;
-      _ledgerState.activePreviewPlan = null;
-      if (_ledgerState.lastPreviewTarget) {
-        await requestShowRootCleanupPreview(_ledgerState.lastPreviewTarget);
-      }
-    }
-
-    async function openShowRootCleanupFromCard(recordId) {
-      await openDirectoryLedgerDialog(false, 'attachment_shell');
-      _ledgerState.sameSizePolicy = 'verify_size_keep_archive';
-      _ledgerState.conflictPolicy = 'preserve_both';
-      _ledgerState.lastPreviewTarget = { season_record_ids: [recordId] };
-      await requestShowRootCleanupPreview(_ledgerState.lastPreviewTarget);
     }
 
     async function previewSelectedLedgerShells() {
       const paths = Array.from(_ledgerState.selectedShellPaths);
       if (!paths.length) { alert('请先勾选需要生成剧根收尾预览的无视频外壳或同ID嵌套目录'); return; }
-      _ledgerState.sameSizePolicy = 'verify_size_keep_archive';
-      _ledgerState.conflictPolicy = 'preserve_both';
-      _ledgerState.lastPreviewTarget = { show_paths: paths };
-      await requestShowRootCleanupPreview(_ledgerState.lastPreviewTarget);
+      const zone = document.getElementById('directoryLedgerPreviewZone');
+      if (zone) zone.innerHTML = '<div class="p-3 rounded-xl bg-purple-50 dark:bg-purple-950/30 text-xs text-purple-700 dark:text-purple-300"><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>正在逐项强读源端与归档库生成剧根级收尾预览...</div>';
+      try {
+        const prev = await api('/api/archive/show-root-cleanup/preview', {
+          method: 'POST',
+          body: JSON.stringify({ task_id: currentTaskId || null, show_paths: paths }),
+        });
+        _ledgerState.activePreviewPlan = prev;
+        renderShowRootPreviewZone();
+      } catch (err) {
+        if (zone) zone.innerHTML = `<div class="p-3 rounded-xl bg-rose-50 text-xs text-rose-600">预览生成失败：${escapeHtml(err.message || String(err))}</div>`;
+      }
     }
 
     function renderShowRootPreviewZone() {
@@ -13605,20 +13609,12 @@
       const p = _ledgerState.activePreviewPlan;
       if (!p) { zone.innerHTML = ''; return; }
       const items = p.items || [];
-      const sc = p.summary_counts || {};
-      const curSamePolicy = p.same_size_policy || _ledgerState.sameSizePolicy || 'verify_size_keep_archive';
-      const curConflictPolicy = p.conflict_policy || _ledgerState.conflictPolicy || 'preserve_both';
       const rowsHtml = items.map(it => {
         const migNames = (it.assets_to_migrate || []).map(a => a.name).join('、') || '无缺失需迁';
-        const sameCnt = (it.same_size_assets || it.duplicate_assets_to_clean || []).length;
+        const dupCnt = (it.duplicate_assets_to_clean || []).length;
         const arcSeasons = Object.entries(it.archived_season_videos || {}).map(([k, v]) => `${k}: ${v}视频`).join('；') || '未见视频';
-        const isKeepConflictMode = it.executable && it.execution_mode === 'migrate_missing_keep_conflicts';
-        const badgeCls = !it.executable
-          ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
-          : (isKeepConflictMode ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300' : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300');
-        const badgeLabel = !it.executable ? '受阻保护' : (isKeepConflictMode ? '先补齐缺失 · 保留冲突待办' : '可安全收尾');
         const diffsHtml = (it.attachment_diffs || []).length > 0
-          ? `<div class="text-[11px] text-amber-700 dark:text-amber-300 mt-1">• 同名差异冲突：${it.attachment_diffs.map(d => `${escapeHtml(d.name)} (源 ${d.primary_size}B vs 归档 ${d.secondary_size}B → ${escapeHtml(d.resolution)})`).join('；')}</div>`
+          ? `<div class="text-[11px] text-amber-700 dark:text-amber-300 mt-1">• 同名附件差异零覆盖保护：${it.attachment_diffs.map(d => `${escapeHtml(d.name)} (${d.primary_size}B vs ${d.secondary_size}B → ${escapeHtml(d.resolution)})`).join('；')}</div>`
           : '';
         const nestedHtml = it.is_nested_same_id
           ? `<div class="text-[11px] text-amber-600 dark:text-amber-400 mt-0.5">• 同ID嵌套由内到外顺序：${(it.cleanup_layers || []).map(l => escapeHtml(l.path)).join(' → ')}</div>`
@@ -13627,11 +13623,11 @@
           <div class="p-3 rounded-xl border ${it.executable ? 'border-purple-200 dark:border-purple-800 bg-purple-50/50 dark:bg-purple-950/20' : 'border-rose-200 dark:border-rose-900 bg-rose-50/50 dark:bg-rose-950/20'} space-y-1 text-xs">
             <div class="flex items-center justify-between gap-2 flex-wrap">
               <span class="font-bold text-slate-900 dark:text-white">${escapeHtml(it.show_name || it.source_show_path)}</span>
-              <span class="px-2 py-0.5 rounded text-[11px] font-semibold ${badgeCls}">${badgeLabel}</span>
+              <span class="px-2 py-0.5 rounded text-[11px] font-semibold ${it.executable ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'}">${it.executable ? '可安全收尾' : '受阻保护'}</span>
             </div>
             <div class="font-mono text-[11px] text-slate-500 break-all">源：${escapeHtml(it.source_show_path)} → 归档：${escapeHtml(it.target_show_path || '未匹配')}（${escapeHtml(arcSeasons)}）</div>
             ${it.executable
-              ? `<div class="text-[11px] text-slate-600 dark:text-slate-300">• 候选迁移缺失附件：${escapeHtml(migNames)} · 同名同大小已核对：${sameCnt} 项${isKeepConflictMode ? ' · 源剧根将因保留冲突副本维持待办' : ''}</div>`
+              ? `<div class="text-[11px] text-slate-600 dark:text-slate-300">• 补齐缺失公共资产：${escapeHtml(migNames)} · 清理同名冗余刮削：${dupCnt} 项</div>`
               : `<div class="text-[11px] text-rose-600 dark:text-rose-400 font-semibold">✗ 阻断原因：${escapeHtml(it.block_reason || '未满足条件')}</div>`}
             ${nestedHtml}
             ${diffsHtml}
@@ -13648,28 +13644,6 @@
                 确认执行已核验剧根收尾 (${p.executable_count} 个)
               </button>
             ` : ''}
-          </div>
-          <div class="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-2 text-[11px]">
-            <div class="flex items-center justify-between flex-wrap gap-2 text-slate-700 dark:text-slate-300">
-              <span>附件分类汇总：缺同名候选迁移 <b>${sc.missing_migrate_count ?? sc.missing_migrate ?? 0}</b> 项 · 同名同大小待核验 <b>${sc.same_size_unverified_count ?? sc.same_size_unverified ?? 0}</b> 项 · 同名差异冲突 <b>${sc.conflict_preserve_count ?? sc.same_name_conflict ?? 0}</b> 项</span>
-              <span class="text-amber-700 dark:text-amber-300">核验口径：同名同大小不单独代表内容相同；同名大小不同默认保留双方不删源</span>
-            </div>
-            <div class="flex items-center gap-3 flex-wrap text-slate-600 dark:text-slate-300">
-              <label class="inline-flex items-center gap-1.5">
-                <span class="font-semibold">同名同大小：</span>
-                <select onchange="updateShowRootCleanupPolicy('sameSizePolicy', this.value)" class="px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px]">
-                  <option value="verify_size_keep_archive" ${curSamePolicy === 'verify_size_keep_archive' ? 'selected' : ''}>核对字节一致后保留归档副本并清源 (默认)</option>
-                  <option value="preserve_both" ${curSamePolicy === 'preserve_both' ? 'selected' : ''}>保留双方暂不清源</option>
-                </select>
-              </label>
-              <label class="inline-flex items-center gap-1.5">
-                <span class="font-semibold">同名大小不同：</span>
-                <select onchange="updateShowRootCleanupPolicy('conflictPolicy', this.value)" class="px-2 py-1 rounded border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px]">
-                  <option value="preserve_both" ${curConflictPolicy === 'preserve_both' ? 'selected' : ''}>保留双方并展示差异 (默认零删源)</option>
-                  <option value="keep_archive_clean_source" ${curConflictPolicy === 'keep_archive_clean_source' ? 'selected' : ''}>人工确认保留归档副本并清理源冲突副本</option>
-                </select>
-              </label>
-            </div>
           </div>
           <div class="space-y-2 max-h-60 overflow-y-auto pr-1">${rowsHtml}</div>
         </div>

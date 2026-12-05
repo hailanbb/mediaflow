@@ -29,16 +29,28 @@ _EMBY_EXTRA_ALLOWED_EXTS = frozenset({
     ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif", ".tbn", ".svg", ".xml", ".txt",
 })
 
-_SCRAPE_IMAGE_EXT_PATTERN = r"(?:jpg|jpeg|png|webp|avif|bmp|gif|tbn|svg)"
+# 剧根纯刮削图片附属子目录（如演员头像、附加剧照/背景图目录；内部须经强读核验 100% 为刮削图片/NFO/临时垃圾，绝不含视频或字幕）
+SCRAPE_ARTWORK_SUBDIR_NAMES = frozenset({
+    ".actors",
+    "actors",
+    "extrafanart",
+    "extrathumbs",
+    "backdrops",
+})
 
-# 剧根与季外壳公共附件分类及保全规则版本（规则更新后旧预览令牌自动失效，须重新生成预览）
-ROOT_ATTACHMENT_RULES_VERSION = "v2.6.13"
+_SCRAPE_IMAGE_EXT_PATTERN = r"(?:jpg|jpeg|png|webp|avif|bmp|gif|tbn|svg)"
+_SCRAPE_AUDIO_EXT_PATTERN = r"(?:mp3|flac|m4a|aac|ogg|wav)"
+_SCRAPE_ART_ROLE_PATTERN = (
+    r"(?:poster\d*|backdrop\d*|background\d*|fanart\d*|banner\d*|clearlogo\d*|logo\d*|clearart\d*|"
+    r"landscape\d*|thumb\d*|folder|cover\d*|default|show|disc\d*|discart\d*|characterart\d*|keyart\d*|theme\d*|"
+    r"(?:show)?4k(?:background|backdrop|poster|fanart|banner|landscape|thumb|cover)\d*|"
+    r"(?:poster|backdrop|background|fanart|banner|landscape|thumb|cover)[-_]4k)"
+)
 
 # 匹配 Emby/Jellyfin/MP/115 刮削原子写中断产生的临时文件（如 .tvshow.nfo.6TlXQz、poster.cpt54r、Emby Guid.NewGuid() 临时刮削 <uuid>.jpg/.nfo）及 AppleDouble (._*)
 _SCRAPE_STEM_PATTERN = (
-    r"(?:tvshow|series|season(?:\d+|-specials|-all)?|movie|poster|fanart\d*|backdrop\d*|background|show4kbackground|"
-    r"banner|logo|clearlogo|clearart|landscape|thumb|folder|disc|characterart|keyart|theme|"
-    r"season(?:\d+|-specials|-all)-(?:poster|fanart|backdrop|background|banner|clearlogo|logo|clearart|landscape|thumb))"
+    rf"(?:tvshow|series|season(?:\d+|-specials|-all)?|movie|{_SCRAPE_ART_ROLE_PATTERN}|"
+    r"season(?:\d+|-specials|-all)-(?:poster|fanart|backdrop|background|banner|clearlogo|logo|clearart|landscape|thumb|cover|disc|discart|characterart|keyart)\d*)"
 )
 _UUID_SCRAPE_TEMP_STEM_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _PROTECTED_MEDIA_OR_SUB_EXTS = frozenset({
@@ -50,20 +62,27 @@ _SCRAPE_TEMP_FILE_RE = re.compile(
     rf"(?i)^(?:"
     rf"\._.+|"
     rf"\.{_SCRAPE_STEM_PATTERN}(?:\.[a-z0-9]{{2,6}})?\.[a-z0-9_-]{{4,24}}|"
-    rf"{_SCRAPE_STEM_PATTERN}(?:\.(?:nfo|xml|{_SCRAPE_IMAGE_EXT_PATTERN}))?\.(?:tmp|temp|bak|(?=[a-z0-9_-]*\d)[a-z0-9_-]{{5,24}})|"
+    rf"{_SCRAPE_STEM_PATTERN}(?:\.(?:nfo|xml|{_SCRAPE_IMAGE_EXT_PATTERN}|{_SCRAPE_AUDIO_EXT_PATTERN}))?\.(?:tmp|temp|bak|(?=[a-z0-9_-]*\d)[a-z0-9_-]{{5,24}})|"
     rf"\.?[{{]?{_UUID_SCRAPE_TEMP_STEM_PATTERN}[}}]?\.(?:nfo|xml|tmp|temp|bak|{_SCRAPE_IMAGE_EXT_PATTERN})(?:\.(?:tmp|temp|bak))?"
     rf")$"
 )
 
-# 标准剧根及季级公共刮削元数据文件（精确兼容 background / show4kbackground 图片，禁止泛化为任意 *background* 或非图片扩展名）
+# 标准剧根及季级公共刮削元数据文件（含 background / show4kbackground / 4k 海报背景 / 主题音乐等）
 _STANDARD_SCRAPE_ASSET_RE = re.compile(
     rf"(?i)^(?:"
     rf"(?:tvshow|series|season(?:\d+|-specials|-all)?|movie)\.(?:nfo|xml)|"
-    rf"(?:poster|backdrop\d*|background|show4kbackground|fanart\d*|banner|clearlogo|logo|clearart|landscape|thumb|folder|disc|characterart|keyart|theme)\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
-    rf"season(?:\d+|-specials|-all)-(?:poster|backdrop|background|fanart|banner|clearlogo|logo|clearart|landscape|thumb)\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
-    rf"(?!.*(?<![a-z0-9])s\d{{1,2}}e\d{{1,4}}).+-(?:poster|fanart|banner|logo|clearart|clearlogo|landscape|backdrop)\.{_SCRAPE_IMAGE_EXT_PATTERN}"
+    rf"{_SCRAPE_ART_ROLE_PATTERN}\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
+    rf"season(?:\d+|-specials|-all)-(?:poster|backdrop|background|fanart|banner|clearlogo|logo|clearart|landscape|thumb|cover|disc|discart|characterart|keyart)\d*\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
+    rf"(?!.*(?<![a-z0-9])s\d{{1,2}}e\d{{1,4}}).+-(?:poster|fanart|banner|logo|clearart|clearlogo|landscape|backdrop|background|thumb|cover|disc|discart|characterart|keyart)\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
+    rf"theme\d*\.{_SCRAPE_AUDIO_EXT_PATTERN}"
     rf")$"
 )
+
+
+def is_scrape_artwork_subdir(name: str | None) -> bool:
+    """判断子目录名是否为标准刮削图片附属子目录（如 .actors / extrafanart / backdrops）。"""
+    s = str(name or "").strip().casefold()
+    return bool(s and s in SCRAPE_ARTWORK_SUBDIR_NAMES)
 
 
 def is_emby_extra_subdir(name: str | None) -> bool:
@@ -94,7 +113,7 @@ def is_standard_scrape_asset(name: str | None) -> bool:
 
 
 def is_disposable_legacy_aux_file(name: str | None) -> bool:
-    """判断历史遗留「合并保留」专属子目录内的文件是否属于可安全销毁的纯刮削/临时垃圾文件（严禁用于源剧根顶层未知附件判断）。"""
+    """判断历史遗留「合并保留」目录内的文件是否属于可安全销毁的纯刮削/临时垃圾文件（严禁包含视频、字幕、STRM 或未知二进制）。"""
     s = str(name or "").strip()
     if not s:
         return False
@@ -102,118 +121,6 @@ def is_disposable_legacy_aux_file(name: str | None) -> bool:
         return True
     ext = posixpath.splitext(s)[1].lower()
     return ext in _AUX_EXTENSIONS
-
-
-def extract_item_content_hash(item: dict | None) -> str:
-    """提取云盘目录项可能携带的内容摘要字段（无摘要时返回空串，绝不用文件 ID 或修改时间冒充内容哈希）。"""
-    if not isinstance(item, dict):
-        return ""
-    for key in ("sha256", "sha1", "md5", "file_hash", "content_hash", "hash"):
-        val = str(item.get(key) or "").strip().lower()
-        if len(val) >= 16:
-            return f"{key}:{val}"
-    return ""
-
-
-def classify_root_attachment_pair(
-    src_item: dict,
-    arc_item: dict | None = None,
-    *,
-    is_active_dl: bool = False,
-    is_media_or_sub: bool = False,
-) -> dict:
-    """统一分类源剧根（或季外壳）附件及其与归档剧根同名文件的保全关系（v2.6.13 单一事实源）。
-
-    返回 kind 枚举：
-    - blocked_active_download: 活跃下载临时文件（如 .!qb / .aria2 / .part）
-    - blocked_media_or_sub: 视频或外挂字幕文件
-    - ignorable_temp: 系统隐藏垃圾或刮削器原子写临时残留文件
-    - unknown_attachment: 未纳入公共刮削资产规则的未知文件（含未知 .jpg / .txt / .nfo / .pdf / .zip）
-    - zero_byte_invalid: 0 字节损坏刮削文件
-    - missing_migrate: 归档缺同名标准公共资产（size > 0），应原名迁移保全
-    - same_content_verified: 同名同大小且具备双端一致内容哈希
-    - same_size_unverified: 同名同大小但缺少内容哈希证据（不能单凭大小宣称内容相同）
-    - same_name_conflict: 同名但大小不同或内容哈希不同（默认保留双方，严禁覆盖或默认删源）
-    """
-    fname = str((src_item or {}).get("name") or "").strip()
-    src_size = int((src_item or {}).get("size") or 0)
-    arc_size = int(arc_item.get("size") or 0) if isinstance(arc_item, dict) else None
-
-    if is_active_dl:
-        return {
-            "kind": "blocked_active_download",
-            "name": fname,
-            "source_size": src_size,
-            "target_size": arc_size,
-            "content_verified": False,
-        }
-    if is_media_or_sub:
-        return {
-            "kind": "blocked_media_or_sub",
-            "name": fname,
-            "source_size": src_size,
-            "target_size": arc_size,
-            "content_verified": False,
-        }
-    if is_ignorable_junk_or_scrape_temp(fname):
-        return {
-            "kind": "ignorable_temp",
-            "name": fname,
-            "source_size": src_size,
-            "target_size": arc_size,
-            "content_verified": True,
-        }
-    if not is_standard_scrape_asset(fname):
-        return {
-            "kind": "unknown_attachment",
-            "name": fname,
-            "source_size": src_size,
-            "target_size": arc_size,
-            "content_verified": False,
-        }
-    if src_size <= 0:
-        return {
-            "kind": "zero_byte_invalid",
-            "name": fname,
-            "source_size": src_size,
-            "target_size": arc_size,
-            "content_verified": False,
-        }
-    if arc_item is None:
-        return {
-            "kind": "missing_migrate",
-            "name": fname,
-            "source_size": src_size,
-            "target_size": None,
-            "content_verified": False,
-        }
-
-    src_hash = extract_item_content_hash(src_item)
-    arc_hash = extract_item_content_hash(arc_item)
-    if src_size != arc_size or (src_hash and arc_hash and src_hash != arc_hash):
-        return {
-            "kind": "same_name_conflict",
-            "name": fname,
-            "source_size": src_size,
-            "target_size": arc_size,
-            "content_verified": False,
-            "hash_mismatch": bool(src_hash and arc_hash and src_hash != arc_hash),
-        }
-    if src_hash and arc_hash and src_hash == arc_hash:
-        return {
-            "kind": "same_content_verified",
-            "name": fname,
-            "source_size": src_size,
-            "target_size": arc_size,
-            "content_verified": True,
-        }
-    return {
-        "kind": "same_size_unverified",
-        "name": fname,
-        "source_size": src_size,
-        "target_size": arc_size,
-        "content_verified": False,
-    }
 
 
 async def mark_verified_auxiliary_folders(files, client):
