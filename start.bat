@@ -10,10 +10,10 @@ echo.
 
 cd /d "%~dp0"
 
-echo [启动] 正在启动 MediaFlow 服务进程 (监听端口: 8080)...
-echo [提示] 网页工作台地址: http://127.0.0.1:8080
+echo [启动] 正在启动 MediaFlow 服务进程 (监听端口: 18080)...
+echo [提示] 网页工作台地址: http://127.0.0.1:18080
 echo.
 
-start "" "http://127.0.0.1:8080"
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8080
+start "" "http://127.0.0.1:18080"
+python -m uvicorn app.main:app --host 0.0.0.0 --port 18080
 pause

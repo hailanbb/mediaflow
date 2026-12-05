@@ -1,3 +1,4 @@
+import os
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -5,7 +6,7 @@ import time
 import requests
 
 sys.stdout.reconfigure(encoding='utf-8')
-BASE_URL = "http://127.0.0.1:8080"
+BASE_URL = os.environ.get("MF_BASE_URL", "http://127.0.0.1:18080").rstrip("/")
 
 def test_system():
     print("=" * 60)

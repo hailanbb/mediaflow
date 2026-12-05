@@ -28,10 +28,10 @@ if (!(Test-Path -LiteralPath .env)) { Copy-Item -LiteralPath .env.example -Desti
 打开 `.env`，将 `MF_DATA_DIR=/app/data` 改为 `MF_DATA_DIR=./data`，再按下表填写服务地址和目录。从仓库根目录启动后，数据库位于 `data/mediaflow.db`。
 
 ```powershell
-.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8080
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 18080
 ```
 
-在本机浏览器打开 `http://127.0.0.1:8080`，按 `Ctrl+C` 停止服务。需要从局域网访问时，可将启动参数中的 `--host` 改为 `0.0.0.0`。原生启动的监听端口由 `--port` 指定。
+在本机浏览器打开 `http://127.0.0.1:18080`，按 `Ctrl+C` 停止服务。需要从局域网访问时，可将启动参数中的 `--host` 改为 `0.0.0.0`。原生启动的监听端口由 `--port` 指定（本地启动脚本默认使用 `18080`，避免与常见本机 `8080` 代理端口冲突）。
 
 ### Docker Compose
 

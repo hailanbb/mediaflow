@@ -89,7 +89,7 @@ SUITES = [
 
 LIVE_SUITES = [
     {"name": "8. 全系统端到端真实服务生命周期测试", "cmd": [sys.executable, "tests/full_system_test.py"], "type": "python"},
-    {"name": "22. 真实服务只读契约与并发无锁探针 (8080)", "cmd": [sys.executable, "tests/smoke_real_server.py"], "type": "python"},
+    {"name": "22. 真实服务只读契约与并发无锁探针 (18080)", "cmd": [sys.executable, "tests/smoke_real_server.py"], "type": "python"},
     {"name": "23. 原生 Edge Playwright 无头浏览器 E2E 冒烟巡检", "cmd": [sys.executable, "tests/e2e_browser_smoke.py"], "type": "python"},
 ]
 

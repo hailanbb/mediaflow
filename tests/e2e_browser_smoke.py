@@ -1,6 +1,6 @@
 """MediaFlow 真实无头浏览器 (Edge Playwright) 全链路 E2E 冒烟巡检.
 
-直接在无头 Edge 中打开运行中的 http://127.0.0.1:8080，执行零 Mock 真实页面巡检：
+直接在无头 Edge 中打开运行中的 http://127.0.0.1:18080，执行零 Mock 真实页面巡检：
 1. 捕获全局 pageerror、console.error 与 HTTP >= 500 响应；
 2. 验证 5 大模块卡片切换与目录组面板归位契约（anomaly 必须隐藏，review 才展示）；
 3. 验证「缺集待补」核对入库按钮按需显示契约；
@@ -26,7 +26,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from app.config import VERSION  # noqa: E402
 
-BASE_URL = os.environ.get("MF_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
+BASE_URL = os.environ.get("MF_BASE_URL", "http://127.0.0.1:18080").rstrip("/")
 
 
 def run_e2e_smoke() -> None:

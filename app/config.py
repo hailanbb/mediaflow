@@ -21,7 +21,7 @@ class Settings(BaseSettings):
     app_name: str = "MediaFlow"
     debug: bool = False
     host: str = "0.0.0.0"
-    port: int = 8080
+    port: int = 18080
     data_dir: str = "/app/data"
     auth_token: str | None = None
 

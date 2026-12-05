@@ -1,6 +1,6 @@
 """MediaFlow 真实服务只读契约与并发无锁冒烟测试 (Black-Box Smoke & Lock Probe).
 
-直接向运行中的本地 MediaFlow 服务（默认 http://127.0.0.1:8080）发送前端真实格式的只读与预览请求，
+直接向运行中的本地 MediaFlow 服务（默认 http://127.0.0.1:18080）发送前端真实格式的只读与预览请求，
 验证：
 1. 首页及版本徽章与 app.config.VERSION 一致，无 500 崩溃；
 2. /api/tasks、/api/tasks/{id} 等基础端点耗时正常；
@@ -28,7 +28,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from app.config import VERSION  # noqa: E402
 
-BASE_URL = os.environ.get("MF_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
+BASE_URL = os.environ.get("MF_BASE_URL", "http://127.0.0.1:18080").rstrip("/")
 
 
 def _extract_show_title(path_or_name: str) -> str:
