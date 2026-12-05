@@ -651,24 +651,16 @@
 
             <!-- 当前任务操作按钮 -->
             <div class="flex flex-wrap items-center gap-2">
-              <button type="button" onclick="openDirectoryLedgerDialog(false)" class="px-3 py-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-xs font-medium hover:bg-emerald-100 dark:hover:bg-emerald-900/50 transition flex items-center gap-1.5" title="查看源目录顶层物理目录盘点、未纳管/仅附件外壳/同ID嵌套/读取失败明细及跨任务清理审计记录">
-                <i class="fa-solid fa-table-list text-xs"></i>
-                <span>实盘目录账本</span>
-              </button>
-              <button onclick="reevaluateTaskIdentities()" class="px-3 py-1.5 rounded-lg border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 text-xs font-medium hover:bg-amber-100 dark:hover:bg-amber-900/50 transition flex items-center gap-1.5" title="只读重评估：按最新外文发行名/别名与多目录规则重算归属提示与覆盖率，显示前后变化，不改动文件或补缺任务">
-                <i class="fa-solid fa-wand-magic-sparkles text-xs"></i>
-                <span>重新评估本任务归属提示</span>
-              </button>
-              <button onclick="recalculateCurrentTask()" class="px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 text-xs font-medium hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition flex items-center gap-1.5" title="只读重算：不重扫网盘，利用已有缓存与映射重新核算本任务状态，保留已手动处理标记">
-                <i class="fa-solid fa-calculator text-xs"></i>
+              <button type="button" onclick="recalculateCurrentTask()" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800/80 text-slate-700 dark:text-slate-200 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 transition flex items-center gap-1.5" title="离线快算：不重扫网盘，利用本地已存快照与最新规则/映射重新核算本任务分流（保留已手动处理标记）">
+                <i class="fa-solid fa-calculator text-xs text-indigo-500" aria-hidden="true"></i>
                 <span>重新核算</span>
               </button>
-              <button onclick="reInspectCurrentTask()" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-700 transition flex items-center gap-1.5">
-                <i class="fa-solid fa-arrows-rotate text-xs"></i>
+              <button type="button" onclick="reInspectCurrentTask()" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium hover:bg-slate-100 dark:hover:bg-slate-700 transition flex items-center gap-1.5" title="重新扫描 CD2 源目录与归档目录并刷新元数据">
+                <i class="fa-solid fa-arrows-rotate text-xs" aria-hidden="true"></i>
                 <span>重新初检</span>
               </button>
-              <button onclick="deleteCurrentTask()" class="px-3 py-1.5 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-600 dark:text-red-400 text-xs font-medium hover:bg-red-100 dark:hover:bg-red-900/50 transition flex items-center gap-1.5" title="删除此任务">
-                <i class="fa-solid fa-trash-can text-xs"></i>
+              <button type="button" onclick="deleteCurrentTask()" class="px-3 py-1.5 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-600 dark:text-red-400 text-xs font-medium hover:bg-red-100 dark:hover:bg-red-900/50 transition flex items-center gap-1.5" title="删除此任务">
+                <i class="fa-solid fa-trash-can text-xs" aria-hidden="true"></i>
                 <span>删除任务</span>
               </button>
             </div>
@@ -791,6 +783,11 @@
 
           <!-- 诊断浮条 -->
           <div id="diagnosticBanner" class="p-3.5 rounded-xl text-xs flex items-start space-x-3"></div>
+
+          <!-- 归档待收尾专属操作条（无待收尾项时完全隐藏零占位；在「齐全可归档」与「待复核清理」统一呈现） -->
+          <div id="archiveFollowupCard" class="hidden"></div>
+          <!-- 归档收尾非阻塞结果提示（无障碍状态播报区） -->
+          <div id="archiveFollowupStatus" role="status" aria-live="polite" class="hidden"></div>
 
           <!-- 核对入库实时进度条 -->
           <div id="gapFillReconcileProgress" class="hidden p-3.5 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 space-y-2 text-xs">
@@ -3405,6 +3402,10 @@
 
       const batchContainer = document.getElementById('batchActionContainer');
       if (batchContainer) batchContainer.innerHTML = '';
+      const followupCard = document.getElementById('archiveFollowupCard');
+      if (followupCard) { followupCard.classList.add('hidden'); followupCard.innerHTML = ''; }
+      const followupStatus = document.getElementById('archiveFollowupStatus');
+      if (followupStatus) { followupStatus.classList.add('hidden'); followupStatus.innerHTML = ''; }
       const selectedText = document.getElementById('selectedCountText');
       if (selectedText) selectedText.innerHTML = `已选择 <b class="text-indigo-600 dark:text-indigo-400">0</b> 项`;
       const selectAll = document.getElementById('selectAllCheckbox');
@@ -5022,47 +5023,15 @@
         const lastBatch = (typeof _lastArchiveBatchByTask !== 'undefined' && currentTaskId) ? _lastArchiveBatchByTask[currentTaskId] : null;
         let lastBatchHtml = '';
         const latestResults = Array.isArray(lastBatch?.results) ? lastBatch.results : [];
-        const histPending = Array.isArray(lastBatch?.historical_pending) ? lastBatch.historical_pending : [];
-        if (latestResults.length > 0 || histPending.length > 0) {
-          const outcomeLabels = {archived: '完成', archived_pending_cleanup: '季已归档，外层待收尾', partial_archived: '部分归档', archive_unverified: '待核验', blocked: '受阻', cancelled_not_started: '未开始'};
+        if (latestResults.length > 0) {
+          const outcomeLabels = {archived: '完成', archived_pending_cleanup: '外层待收尾', partial_archived: '部分归档', archive_unverified: '待核验', blocked: '受阻', cancelled_not_started: '未开始'};
           const outcomeCounts = new Map();
           for (const row of latestResults) {
             const label = outcomeLabels[row.outcome] || '待核对结果';
             outcomeCounts.set(label, (outcomeCounts.get(label) || 0) + 1);
           }
-          const resultText = latestResults.length > 0
-            ? `上次归档结果：共 ${latestResults.length} 季，${[...outcomeCounts].map(([label, count]) => `${count} 季${label}`).join('、')}`
-            : '历史批次存在未收尾归档项';
-          const histNote = histPending.length > 0 && latestResults.length > 0
-            ? `（另有前序批次 ${histPending.length} 季外层待收尾）`
-            : '';
-          const seenPendingIds = new Set();
-          const pendingItems = [];
-          for (const r of [...latestResults, ...histPending]) {
-            if (r.outcome === 'partial_archived' || r.outcome === 'archive_unverified' || r.outcome === 'archived_pending_cleanup') {
-              const key = r.season_record_id || `${r.show_name}_${r.season_number}`;
-              if (!seenPendingIds.has(key)) {
-                seenPendingIds.add(key);
-                pendingItems.push(r);
-              }
-            }
-          }
-          const pendingHtml = pendingItems.map(p => {
-            const btnLabel = p.outcome === 'partial_archived' ? '核对剩余项' : (p.outcome === 'archive_unverified' ? '核对两端' : '复查收尾');
-            const resumeFlag = p.outcome === 'partial_archived' ? 'true' : 'false';
-            return `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700">
-              <span>${escapeHtml(p.show_name || '')} S${String(p.season_number || 1).padStart(2, '0')}: ${escapeHtml(p.message || p.outcome)}</span>
-              ${p.season_record_id ? `<button type="button" onclick="reconcileArchiveSeason('${escapeHtml(p.season_record_id)}', ${resumeFlag})" class="px-1.5 py-0.5 rounded bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold">${btnLabel}</button>` : ''}
-            </span>`;
-          }).join(' ');
-          const batchReconcileBtn = pendingItems.length > 0
-            ? `<button type="button" onclick="reconcileAllPendingArchiveSeasons()" class="px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold shadow-sm transition">一键全部收尾 (${pendingItems.length})</button>`
-            : '';
-          lastBatchHtml = `<div class="mt-1.5 pt-1.5 border-t border-emerald-200/70 dark:border-emerald-800/50 flex items-center gap-2 flex-wrap text-[11px]">
-            <span class="font-semibold text-emerald-800 dark:text-emerald-300">${resultText}${histNote}</span>
-            ${batchReconcileBtn}
-            ${pendingHtml}
-          </div>`;
+          const summaryStr = [...outcomeCounts].map(([label, count]) => `${count} 季${label}`).join('、');
+          lastBatchHtml = `<div class="mt-1.5 pt-1.5 border-t border-emerald-200/70 dark:border-emerald-800/50 text-[11px] text-emerald-800/90 dark:text-emerald-300/90">最近一次归档批次：共 ${latestResults.length} 季（${escapeHtml(summaryStr)}）</div>`;
         }
         banner.className = "p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 flex items-start space-x-3 text-xs";
         banner.innerHTML = `
@@ -5077,15 +5046,7 @@
         const pendingDirGroupCount = Array.isArray(task?.directoryGroups)
           ? task.directoryGroups.filter(g => g.status === 'pending_confirm').length
           : 0;
-        const pendingShellCount = Array.isArray(task?.categories?.review)
-          ? task.categories.review.filter(it => it.actionText === '继续清理剧集外层' || it.evidence?.source_root_followup || it.evidence?.root_cleanup_state === 'root_cleanup_pending').length
-          : 0;
         batchContainer.innerHTML = `
-          ${pendingShellCount > 0 ? `
-          <button type="button" id="batchFinishShellBtn" onclick="reconcileAllPendingArchiveSeasons()" class="px-3.5 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-md shadow-emerald-600/20 transition flex items-center space-x-1.5" title="一键将已归档剧集的缺失公共刮削迁入归档库并清除源端残留空壳目录">
-            <i class="fa-solid fa-circle-check text-xs"></i>
-            <span>一键全部收尾 (${pendingShellCount})</span>
-          </button>` : ''}
           <button type="button" id="batchMergeDirectoryBtn" onclick="openRecommendedBatchModal('merge_directory')" class="px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-md shadow-amber-600/20 transition flex items-center space-x-1.5" title="批量智能合并同 TMDB 多目录并自动回收空壳目录">
             <i class="fa-solid fa-code-merge text-xs"></i>
             <span>批量处理多目录问题${pendingDirGroupCount > 0 ? ` (${pendingDirGroupCount})` : ''}</span>
@@ -5233,6 +5194,10 @@
           <div class="flex-1 space-y-1">
             <div class="font-bold text-slate-800 dark:text-slate-200">连载留源追踪区：剧集尚在更新，正常留源不归档半季</div>
           </div>`;
+      }
+
+      if (typeof renderArchiveFollowupCard === 'function') {
+        renderArchiveFollowupCard(task);
       }
 
       if (currentCategory === 'airing') {
@@ -9582,51 +9547,197 @@
       await openForceArchivePreview(recId);
     }
 
+    let _archiveFollowupBusy = false;
+
+    function collectPendingArchiveFollowupItems(task) {
+      const tid = task?.id || currentTaskId;
+      const lastBatch = (typeof _lastArchiveBatchByTask !== 'undefined' && tid) ? _lastArchiveBatchByTask[tid] : null;
+      const seen = new Map();
+      for (const r of [...(lastBatch?.results || []), ...(lastBatch?.historical_pending || [])]) {
+        if (!r || !r.season_record_id) continue;
+        if (r.outcome === 'partial_archived' || r.outcome === 'archive_unverified' || r.outcome === 'archived_pending_cleanup') {
+          if (!seen.has(r.season_record_id)) {
+            seen.set(r.season_record_id, {
+              id: r.season_record_id,
+              showName: r.show_name || '未命名剧集',
+              seasonNumber: Number(r.season_number) || 1,
+              outcome: r.outcome,
+              reason: r.message || r.outcome,
+              isHistorical: Boolean((lastBatch?.historical_pending || []).some(h => h.season_record_id === r.season_record_id)),
+            });
+          }
+        }
+      }
+      for (const it of (task?.categories?.review || [])) {
+        if (!it || !it.id) continue;
+        if (it.actionText === '继续清理剧集外层' || it.evidence?.source_root_followup || it.evidence?.root_cleanup_state === 'root_cleanup_pending') {
+          if (!seen.has(it.id)) {
+            seen.set(it.id, {
+              id: it.id,
+              showName: it.show || it.name || '未命名剧集',
+              seasonNumber: Number(it.raw?.season_number) || 1,
+              outcome: 'archived_pending_cleanup',
+              reason: it.note || it.raw?.status_detail || '季已归档，源剧集外层残留待收尾',
+              isHistorical: false,
+            });
+          }
+        }
+      }
+      return [...seen.values()];
+    }
+
+    function showArchiveFollowupNotice(message, tone = 'success') {
+      const el = document.getElementById('archiveFollowupStatus');
+      if (!el) return;
+      if (!message) {
+        el.classList.add('hidden');
+        el.innerHTML = '';
+        return;
+      }
+      const styles = tone === 'error'
+        ? 'border-rose-200 dark:border-rose-800/70 bg-rose-50/90 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200'
+        : (tone === 'warn'
+          ? 'border-amber-200 dark:border-amber-800/70 bg-amber-50/90 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200'
+          : 'border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/90 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200');
+      const icon = tone === 'error' ? 'fa-circle-xmark text-rose-500' : (tone === 'warn' ? 'fa-circle-exclamation text-amber-500' : 'fa-circle-check text-emerald-600');
+      el.className = `px-3.5 py-2.5 rounded-xl border ${styles} flex items-center justify-between gap-3 text-xs`;
+      el.innerHTML = `
+        <div class="flex items-center gap-2 min-w-0">
+          <i class="fa-solid ${icon} text-xs shrink-0" aria-hidden="true"></i>
+          <span class="font-medium break-words">${escapeHtml(message)}</span>
+        </div>
+        <button type="button" onclick="showArchiveFollowupNotice('')" aria-label="关闭提示" class="p-1 rounded-md hover:bg-black/5 dark:hover:bg-white/10 text-current opacity-70 hover:opacity-100 shrink-0">
+          <i class="fa-solid fa-xmark text-xs" aria-hidden="true"></i>
+        </button>`;
+    }
+
+    function renderArchiveFollowupCard(task) {
+      const cardEl = document.getElementById('archiveFollowupCard');
+      if (!cardEl) return;
+      if (!task || (currentCategory !== 'archive' && currentCategory !== 'review')) {
+        cardEl.classList.add('hidden');
+        cardEl.innerHTML = '';
+        return;
+      }
+      const items = collectPendingArchiveFollowupItems(task);
+      if (!items.length) {
+        cardEl.classList.add('hidden');
+        cardEl.innerHTML = '';
+        return;
+      }
+
+      const shellCnt = items.filter(x => x.outcome === 'archived_pending_cleanup').length;
+      const partialCnt = items.filter(x => x.outcome === 'partial_archived').length;
+      const unverifiedCnt = items.filter(x => x.outcome === 'archive_unverified').length;
+      const hasHistorical = items.some(x => x.isHistorical);
+
+      const tags = [];
+      if (shellCnt > 0) tags.push(`<span class="px-2 py-0.5 rounded-md bg-amber-100/90 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 font-medium text-[11px]">外层目录待清除 ${shellCnt} 季</span>`);
+      if (partialCnt > 0) tags.push(`<span class="px-2 py-0.5 rounded-md bg-indigo-100/90 dark:bg-indigo-950/70 text-indigo-800 dark:text-indigo-300 font-medium text-[11px]">剩余文件待续传 ${partialCnt} 季</span>`);
+      if (unverifiedCnt > 0) tags.push(`<span class="px-2 py-0.5 rounded-md bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium text-[11px]">待双端对账 ${unverifiedCnt} 季</span>`);
+      if (hasHistorical) tags.push(`<span class="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 text-[11px]">含前序批次</span>`);
+
+      const rowsHtml = items.map(p => {
+        const sTag = `S${String(p.seasonNumber).padStart(2, '0')}`;
+        const btnLabel = p.outcome === 'partial_archived' ? '续传剩余项' : (p.outcome === 'archive_unverified' ? '核对两端' : '单季收尾');
+        const resumeFlag = p.outcome === 'partial_archived' ? 'true' : 'false';
+        const shortReason = String(p.reason || '').replace(/^季已归档，外层待收尾[（(][^）)]*[）)][:：]?\s*/, '').replace(/^本季已清理，剧集外层待处理[^:：]*[:：]\s*/, '');
+        return `<div class="px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div class="min-w-0 flex-1">
+            <div class="font-semibold text-slate-800 dark:text-slate-100 truncate" title="${escapeHtml(p.showName)} ${sTag}">${escapeHtml(p.showName)} <span class="font-mono text-slate-500 dark:text-slate-400">${sTag}</span></div>
+            <div class="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5" title="${escapeHtml(p.reason)}">${escapeHtml(shortReason || p.reason)}</div>
+          </div>
+          <button type="button" ${_archiveFollowupBusy ? 'aria-disabled="true"' : ''} onclick="reconcileArchiveSeason('${escapeJsAttr(p.id)}', ${resumeFlag})" class="min-h-[1.875rem] px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-medium shrink-0 self-end sm:self-center transition">
+            ${btnLabel}
+          </button>
+        </div>`;
+      }).join('');
+
+      cardEl.className = 'rounded-xl border border-amber-200/90 dark:border-amber-800/70 bg-white dark:bg-slate-900/90 p-3.5 sm:p-4 shadow-xs';
+      cardEl.innerHTML = `
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div class="flex items-start gap-3 min-w-0 flex-1">
+            <div class="w-8 h-8 rounded-lg bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0 mt-0.5">
+              <i class="fa-solid fa-box-open text-xs" aria-hidden="true"></i>
+            </div>
+            <div class="min-w-0 flex-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-xs sm:text-sm font-bold text-slate-900 dark:text-slate-100">待收尾归档项（${items.length} 季）</span>
+                ${tags.join('')}
+              </div>
+              <p class="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">正片已在归档库核实到位；执行收尾将自动补齐缺失公共刮削并清除源端空壳剧集目录（存在其它未归档季目录的自动保留）。</p>
+            </div>
+          </div>
+          <div class="flex items-center gap-2 shrink-0 self-end sm:self-center">
+            <button type="button" id="archiveFollowupActionBtn" ${_archiveFollowupBusy ? 'aria-disabled="true"' : ''} onclick="reconcileAllPendingArchiveSeasons()" class="min-h-[2.25rem] px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 aria-disabled:opacity-60 aria-disabled:cursor-wait text-white text-xs font-semibold shadow-sm transition flex items-center gap-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-500">
+              <i class="fa-solid ${_archiveFollowupBusy ? 'fa-spinner fa-spin' : 'fa-check-double'} text-xs" aria-hidden="true"></i>
+              <span>${_archiveFollowupBusy ? '正在收尾处理...' : `一键全部收尾 (${items.length})`}</span>
+            </button>
+          </div>
+        </div>
+        <details class="group mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800">
+          <summary class="cursor-pointer select-none text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white inline-flex items-center gap-1.5 list-none [&::-webkit-details-marker]:hidden">
+            <i class="fa-solid fa-chevron-right text-[10px] text-slate-400 transition-transform group-open:rotate-90" aria-hidden="true"></i>
+            <span>查看待收尾剧集明细（${items.length} 季）</span>
+          </summary>
+          <div class="mt-2 divide-y divide-slate-100 dark:divide-slate-800/80 rounded-lg border border-slate-200/70 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 max-h-56 overflow-y-auto">
+            ${rowsHtml}
+          </div>
+        </details>`;
+    }
+
     async function reconcileArchiveSeason(recordId, resumeRemaining = false) {
-      if (!recordId) return;
+      if (!recordId || _archiveFollowupBusy) return;
+      _archiveFollowupBusy = true;
+      const tid = currentTaskId;
+      const curTask = taskList.find(t => t.id === tid);
+      if (curTask) renderArchiveFollowupCard(curTask);
       try {
         const res = await api('/api/archive/reconcile', {
           method: 'POST',
           body: JSON.stringify({ season_record_id: recordId, resume_remaining: Boolean(resumeRemaining) }),
         });
-        alert(res.message || '收尾核对完成');
-        const tid = currentTaskId;
-        const task = taskList.find(t => t.id === tid);
-        if (task) task._seasonsLoaded = false;
+        if (curTask) curTask._seasonsLoaded = false;
         await loadTasks();
         if (tid) await selectTask(tid);
+        const tone = res?.outcome === 'archived' ? 'success' : 'warn';
+        showArchiveFollowupNotice(res?.message || '单季收尾核对完成', tone);
       } catch (err) {
-        alert(`核对失败: ${err.message || String(err)}`);
+        showArchiveFollowupNotice(`核对失败: ${err.message || String(err)}`, 'error');
+      } finally {
+        _archiveFollowupBusy = false;
+        const refreshedTask = taskList.find(t => t.id === currentTaskId);
+        if (refreshedTask) renderArchiveFollowupCard(refreshedTask);
       }
     }
 
     async function reconcileAllPendingArchiveSeasons(explicitIds = null) {
+      if (_archiveFollowupBusy) return;
       const tid = currentTaskId;
+      const curTask = taskList.find(t => t.id === tid);
       let pendingIds = Array.isArray(explicitIds) ? explicitIds.filter(Boolean) : [];
       if (!pendingIds.length) {
-        const lastBatch = (typeof _lastArchiveBatchByTask !== 'undefined' && tid) ? _lastArchiveBatchByTask[tid] : null;
-        const fromBatch = [...(lastBatch?.results || []), ...(lastBatch?.historical_pending || [])]
-          .filter(r => r.season_record_id && (r.outcome === 'partial_archived' || r.outcome === 'archive_unverified' || r.outcome === 'archived_pending_cleanup'))
-          .map(r => r.season_record_id);
-        const task = taskList.find(t => t.id === tid);
-        const fromReview = (task?.categories?.review || [])
-          .filter(it => it.id && (it.actionText === '继续清理剧集外层' || it.evidence?.source_root_followup || it.evidence?.root_cleanup_state === 'root_cleanup_pending'))
-          .map(it => it.id);
-        pendingIds = [...new Set([...fromBatch, ...fromReview])];
+        pendingIds = collectPendingArchiveFollowupItems(curTask).map(x => x.id);
       }
       if (!pendingIds.length) return;
+      _archiveFollowupBusy = true;
+      if (curTask) renderArchiveFollowupCard(curTask);
       try {
         const res = await api('/api/archive/reconcile', {
           method: 'POST',
           body: JSON.stringify({ season_record_ids: pendingIds, resume_remaining: true }),
         });
-        alert(res.message || '批量收尾完成');
-        const task = taskList.find(t => t.id === tid);
-        if (task) task._seasonsLoaded = false;
+        if (curTask) curTask._seasonsLoaded = false;
         await loadTasks();
         if (tid) await selectTask(tid);
+        const tone = Number(res?.pending_count || 0) > 0 ? 'warn' : 'success';
+        showArchiveFollowupNotice(res?.message || '批量收尾完成', tone);
       } catch (err) {
-        alert(`批量收尾失败: ${err.message || String(err)}`);
+        showArchiveFollowupNotice(`批量收尾失败: ${err.message || String(err)}`, 'error');
+      } finally {
+        _archiveFollowupBusy = false;
+        const refreshedTask = taskList.find(t => t.id === currentTaskId);
+        if (refreshedTask) renderArchiveFollowupCard(refreshedTask);
       }
     }
 
