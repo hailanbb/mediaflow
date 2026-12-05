@@ -19,7 +19,7 @@ def cloud():
     d = Cloud()
     d.tree['/src'] = [folder(SHOW)]
     d.tree[TARGET] = [folder(DST), item(TARGET + '/poster.jpg', 999)]
-    d.tree[SHOW] += [folder(ROOT_AUX), item(SHOW + '/poster.jpg'), item(SHOW + '/clearlogo.png', 256)]
+    d.tree[SHOW] += [folder(ROOT_AUX), item(SHOW + '/poster.jpg', 999), item(SHOW + '/clearlogo.png', 256)]
     d.tree[ROOT_AUX] = [item(ROOT_AUX + '/season.nfo')]
     return d
 
@@ -277,6 +277,17 @@ class RootCleanup(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertEqual(rec_bad.status, 'already_archived')
         self.assertIn('删除后仍可见', rec_bad.status_detail)
+
+    def test_different_size_root_attachment_is_preserved_as_conflict(self):
+        disk = cloud()
+        disk.tree[SHOW] = [x for x in disk.tree[SHOW] if x['name'] != 'poster.jpg'] + [item(SHOW + '/poster.jpg', 100)]
+        result = self.run_cleanup(disk)
+        self.assertFalse(result.ok, result.message)
+        self.assertEqual(self.rec.status, 'already_archived')
+        self.assertIn(SHOW, disk.tree)
+        self.assertEqual([x['size'] for x in disk.tree[TARGET] if x['name'] == 'poster.jpg'], [999])
+        self.assertEqual([x['size'] for x in disk.tree[SHOW] if x['name'] == 'poster.jpg'], [100])
+        self.assertEqual([x['size'] for x in disk.tree[TARGET] if x['name'] == 'clearlogo.png'], [256])
 
 
 if __name__ == '__main__':

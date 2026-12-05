@@ -1,5 +1,12 @@
 # MediaFlow 版本管理
 
+## v2.6.13 公共背景刮削统一保全、同名差异零删源与只读复查收尾对齐（2026-12-05）
+
+- **公共刮削分类单一事实源与背景图完整保全（R1–R2，C01 / C04）**　收拢 `app/core/auxiliary_inventory.py`、`app/core/source_cleanup_assets.py`、`app/services/show_root_cleanup_service.py` 与 `app/api/archive.py` 的剧根公共刮削判定入口（`_is_known_show_public_asset` 统一委托 `is_standard_scrape_asset`），新增精确匹配图片扩展名的 `background.<img_ext>`、`show4kbackground.<img_ext>` 与 `seasonXX-background.<img_ext>`（严禁 `*background*` 通配符或 `.mkv/.srt/.zip` 放宽）。移除剧根顶层对 `is_disposable_legacy_aux_file` 的复用，未知 `.jpg/.txt/.nfo` 在动任何子目录前零写入阻断，彻底杜绝将未识别背景图按遗留辅助图片误删。
+- **同名附件四级核验分流与差异冲突默认双端保留（R2，C02–C03）**　新增 `classify_root_attachment_pair`，严格区分 `missing_migrate`（归档缺同名，迁入并强读核对字节数）、`same_content_verified`（哈希一致）、`same_size_unverified`（无哈希仅字节数一致，界面与回执明确标注不单独等同内容相同）与 `same_name_conflict`（同名但字节数或哈希不同，如《冻牌》`tvshow.nfo` 源 `2581B` vs 归档 `2577B`）。默认 `conflict_policy="preserve_both"` 先补齐缺失附件并完整保留双方冲突副本与可见待办（零覆盖、零默认删源）；用户切换处理策略时前端自动重新生成新 `plan_id` 预览令牌。
+- **`POST /api/archive/reconcile` 只读复查分离、五处状态同步与证据收紧（R3–R4，C05–C09）**　修复复查接口对 `archived_pending_cleanup` 直接写死 `rec.status = "archived"` 导致待收尾剧根（如《冻牌》）从待办消失的问题。存在剧根残留附件时，复查保持只读检查（零私自移图/删源），统一回写 `SeasonRecord`（`already_archived` + `source_root_followup=True` + `root_cleanup_state="root_cleanup_pending"`，完整保留原 `evidence_json` 字段）、`DirectoryCleanupAudit`、`SourceDirectoryLedger` 与批次 `archive_receipt`，并在工作台引导打开剧根收尾预览。收紧对账证据：`OperationLog` 改为按 `created_at DESC, rowid DESC` 定位最新计划，源季仅在明确 `NOT_FOUND` 且父目录强读确认不存在时才视为已移走（超时/异常返回 `archive_unverified`），并校验全量 `planned_files` 到位；归档与剧根收尾执行同时校验 `ROOT_ATTACHMENT_RULES_VERSION` 与归档剧根附件快照防漂移。
+- **验证与文档同步（C01–C10，A33–A37）**　新增 `tests/test_v2613_anime_root_attachments_and_reconcile.py`（完整回放日韩动漫 5 剧根 53 附件全链路）并纳入 `tests/run_all_tests.py`；《MediaFlow齐全可归档模块需求与交互方案》升级至 `v2.6.13`。全部验证在隔离测试环境执行，零触碰生产数据库与真实网盘。
+
 ## v2.6.12 归档剧根收尾闭环、同 ID 嵌套治理与独立实盘目录账本（2026-12-05）
 
 - **分段保留版本与同剧多季归档外层自动收尾（R1–R3，A01–A05）**　解除 `preserve_versions`（`period_ready` 保留全部版本归档）跳过源剧根收尾的限制，单季迁出且无他季时自动同步缺失公共刮削资产、清理空壳并强刷父目录确认。`/api/archive/preview` 新增按 `show_path` 聚合的 `show_root_plans`，消除同剧 `S01` 与 `S02` 同批归档因互见对方季目录而双双跳过删根的死锁，兼容单次多季提交与前端流水线按季串行提交。收尾过程显式区分 `season_state`（`season_archived`）与 `root_state`（`root_cleaned` / `root_retained_expected` / `root_cleanup_pending`）；遇未知附件、活跃下载临时文件（`.!qb`、`.aria2`、`.part` 等）或删除后父目录强读仍可见时，不隐藏为终态 `archived`，保留单张 `shell_root:{show_path}` 可见卡片（`already_archived` + `source_root_followup=True`）留驻「待复核清理」。

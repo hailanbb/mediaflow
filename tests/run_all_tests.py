@@ -20,6 +20,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.13 日韩动漫剧根53附件保全、同名差异零删源与只读复查收尾验收", "cmd": [sys.executable, "tests/test_v2613_anime_root_attachments_and_reconcile.py"], "type": "python"},
     {"name": "v2.6.10 综艺缺集计数与尾项口径", "cmd": [sys.executable, "tests/test_v2610_gap_basis.py"], "type": "python"},
     {"name": "v2.6.9 核查完成与真实分类回执", "cmd": [sys.executable, "tests/test_v269_recheck_receipts.py"], "type": "python"},
     {"name": "v2.6.8 异常复核期段编号与连载附件分流", "cmd": [sys.executable, "tests/test_v268_anomaly_recheck.py"], "type": "python"},
