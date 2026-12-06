@@ -952,7 +952,7 @@
             <i class="fa-solid fa-circle-info text-indigo-500 mt-0.5 flex-shrink-0"></i>
             <div class="space-y-0.5">
               <span class="font-bold">接管范围与安全边界：</span>
-              <span>仅处理启用基线之后新发生的整理失败，旧历史保留在 MoviePilot；源文件存在性通过 MoviePilot 原生存储接口实时核查，目标落地核验通过后才计入修复成功，源不存在跳过项单列审计。</span>
+              <span>仅处理启用基线之后新发生的整理失败，旧历史保留在 MoviePilot；自动联动 CloudDrive2 归档库识别已入库剧集并免重拷结案，源与目标落地均经实时存储核查，跳过项单列可恢复。</span>
             </div>
           </div>
 
@@ -1014,8 +1014,20 @@
                 <option value="failure">按故障根因分组</option>
                 <option value="none">按单文件平铺</option>
               </select>
+              <button onclick="toggleSelectAllReadyRepairs()" id="trSelectAllReadyBtn" class="hidden px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-medium transition">
+                全选就绪
+              </button>
+              <button onclick="executeAllReadyRepairs()" id="trExecuteAllReadyBtn" class="hidden px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold transition">
+                一键整理全部就绪
+              </button>
               <button onclick="executeBatchSelectedRepairs()" id="trBatchExecuteBtn" class="hidden px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition">
                 批量整理所选
+              </button>
+              <button onclick="verifyAllInflightRepairs()" id="trVerifyAllBtn" class="hidden px-2.5 py-1 rounded-lg bg-teal-600 hover:bg-teal-700 text-white text-[11px] font-semibold transition">
+                <i class="fa-solid fa-check-double mr-1"></i>立即核验全部
+              </button>
+              <button onclick="restoreStalledExecutingRepairs()" id="trRestoreStalledBtn" class="hidden px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 text-[11px] font-medium transition">
+                <i class="fa-solid fa-rotate-left mr-1"></i>一键退回空闲项
               </button>
             </div>
           </div>
@@ -2414,6 +2426,41 @@
         .replace(/\n/g, '\\n')
         .replace(/</g, '\\u003c')
         .replace(/>/g, '\\u003e');
+    }
+
+    function showToast(message, type = 'info', durationMs = 4200) {
+      if (!message || typeof document === 'undefined' || !document.body) return;
+      let host = document.getElementById('mfToastHost');
+      if (!host) {
+        host = document.createElement('div');
+        host.id = 'mfToastHost';
+        host.className = 'fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-md pointer-events-none';
+        document.body.appendChild(host);
+      }
+      const palette = {
+        success: 'border-emerald-200 dark:border-emerald-800 bg-emerald-50/95 dark:bg-emerald-950/95 text-emerald-900 dark:text-emerald-100',
+        warning: 'border-amber-200 dark:border-amber-800 bg-amber-50/95 dark:bg-amber-950/95 text-amber-900 dark:text-amber-100',
+        error: 'border-rose-200 dark:border-rose-800 bg-rose-50/95 dark:bg-rose-950/95 text-rose-900 dark:text-rose-100',
+        info: 'border-indigo-200 dark:border-indigo-800 bg-white/95 dark:bg-slate-900/95 text-slate-800 dark:text-slate-100',
+      };
+      const iconMap = {
+        success: 'fa-circle-check text-emerald-500',
+        warning: 'fa-triangle-exclamation text-amber-500',
+        error: 'fa-circle-xmark text-rose-500',
+        info: 'fa-circle-info text-indigo-500',
+      };
+      const item = document.createElement('div');
+      item.className = `pointer-events-auto cursor-pointer px-3.5 py-2.5 rounded-xl border shadow-lg backdrop-blur-sm text-xs flex items-start gap-2.5 transition-all duration-200 ${palette[type] || palette.info}`;
+      item.innerHTML = `<i class="fa-solid ${iconMap[type] || iconMap.info} mt-0.5 flex-shrink-0"></i><div class="whitespace-pre-line leading-relaxed break-words flex-1">${escapeHtml(String(message))}</div>`;
+      const removeToast = () => {
+        if (item.parentNode) item.parentNode.removeChild(item);
+      };
+      item.addEventListener('click', removeToast);
+      host.appendChild(item);
+      if (host.children.length > 4) {
+        host.removeChild(host.firstChild);
+      }
+      setTimeout(removeToast, Math.max(1800, Number(durationMs) || 4200));
     }
 
     function cleanSeasonStatusNote(str) {
@@ -12519,6 +12566,7 @@
     let currentTransferRepairGroupBy = 'work';
     let currentRepairDetailItem = null;
     let currentTransferRepairSummary = null;
+    let currentTransferRepairItems = [];
     let transferRepairPollTimer = null;
     let transferRepairPollingBusy = false;
     const selectedTransferRepairIds = new Set();
@@ -12731,14 +12779,77 @@
     }
 
     function updateTransferRepairBatchBtn() {
-      const btn = document.getElementById('trBatchExecuteBtn');
-      if (!btn) return;
-      if (selectedTransferRepairIds.size > 0 && currentTransferRepairTab === 'pending') {
-        btn.classList.remove('hidden');
-        btn.textContent = `批量整理所选 (${selectedTransferRepairIds.size})`;
-      } else {
-        btn.classList.add('hidden');
+      const batchBtn = document.getElementById('trBatchExecuteBtn');
+      const selAllBtn = document.getElementById('trSelectAllReadyBtn');
+      const execAllBtn = document.getElementById('trExecuteAllReadyBtn');
+      const verifyAllBtn = document.getElementById('trVerifyAllBtn');
+      const restoreStalledBtn = document.getElementById('trRestoreStalledBtn');
+      const groupSelect = document.getElementById('trGroupBySelect');
+
+      if (groupSelect) {
+        groupSelect.classList.toggle('hidden', currentTransferRepairTab === 'rules_records');
       }
+
+      const readyItems = (currentTransferRepairItems || []).filter(it => it.status === 'ready');
+      if (batchBtn) {
+        if (selectedTransferRepairIds.size > 0 && currentTransferRepairTab === 'pending') {
+          batchBtn.classList.remove('hidden');
+          batchBtn.textContent = `批量整理所选 (${selectedTransferRepairIds.size})`;
+        } else {
+          batchBtn.classList.add('hidden');
+        }
+      }
+      if (selAllBtn) {
+        if (currentTransferRepairTab === 'pending' && readyItems.length > 0) {
+          selAllBtn.classList.remove('hidden');
+          const allChecked = readyItems.every(it => selectedTransferRepairIds.has(it.id));
+          selAllBtn.textContent = allChecked ? '取消全选' : `全选就绪 (${readyItems.length})`;
+        } else {
+          selAllBtn.classList.add('hidden');
+        }
+      }
+      if (execAllBtn) {
+        if (currentTransferRepairTab === 'pending' && readyItems.length > 0 && selectedTransferRepairIds.size === 0) {
+          execAllBtn.classList.remove('hidden');
+          execAllBtn.innerHTML = `<i class="fa-solid fa-bolt mr-1"></i>一键整理全部就绪 (${readyItems.length})`;
+        } else {
+          execAllBtn.classList.add('hidden');
+        }
+      }
+      if (verifyAllBtn) {
+        const execCnt = currentTransferRepairTab === 'executing' ? (currentTransferRepairItems || []).length : 0;
+        verifyAllBtn.classList.toggle('hidden', execCnt <= 0);
+      }
+      if (restoreStalledBtn) {
+        const stalledCnt = currentTransferRepairTab === 'executing'
+          ? (currentTransferRepairItems || []).filter(it => it.verification && it.verification.in_mp_queue === false).length
+          : 0;
+        if (stalledCnt > 0) {
+          restoreStalledBtn.classList.remove('hidden');
+          restoreStalledBtn.innerHTML = `<i class="fa-solid fa-rotate-left mr-1"></i>一键退回空闲项 (${stalledCnt})`;
+        } else {
+          restoreStalledBtn.classList.add('hidden');
+        }
+      }
+    }
+
+    function toggleSelectAllReadyRepairs() {
+      const readyIds = (currentTransferRepairItems || []).filter(it => it.status === 'ready').map(it => it.id);
+      if (readyIds.length === 0) return;
+      const allChecked = readyIds.every(id => selectedTransferRepairIds.has(id));
+      if (allChecked) {
+        readyIds.forEach(id => selectedTransferRepairIds.delete(id));
+      } else {
+        readyIds.forEach(id => selectedTransferRepairIds.add(id));
+      }
+      updateTransferRepairBatchBtn();
+      loadTransferRepairItems({ silent: true });
+    }
+
+    async function executeAllReadyRepairs() {
+      const readyIds = (currentTransferRepairItems || []).filter(it => it.status === 'ready').map(it => it.id);
+      if (readyIds.length === 0) return;
+      await executeGroupReadyRepairs(readyIds);
     }
 
     async function loadTransferRepairItems(opts = {}) {
@@ -12755,6 +12866,8 @@
 
       try {
         if (currentTransferRepairTab === 'rules_records') {
+          currentTransferRepairItems = [];
+          updateTransferRepairBatchBtn();
           const [rules, skippedResp] = await Promise.all([
             api('/api/moviepilot/transfer-repair/rules'),
             api('/api/moviepilot/transfer-repair/items?tab=rules_records&group_by=none&limit=50'),
@@ -12768,6 +12881,8 @@
         );
         const items = res.items || [];
         const groups = res.groups || [];
+        currentTransferRepairItems = items;
+        updateTransferRepairBatchBtn();
 
         if (items.length === 0) {
           const summary = currentTransferRepairSummary || {};
@@ -12823,8 +12938,8 @@
                   <i class="fa-solid fa-play mr-1"></i>一键整理本组 (${readyIds.length})
                 </button>
               ` : ''}
-              ${items.length > 0 && currentTransferRepairTab === 'resolved' && items.some(it => it.resolution_code === 'repaired' || it.target_path) ? `
-                <button onclick="scrapeRepairTarget('${(items.find(it => it.resolution_code === 'repaired' || it.target_path) || items[0]).id}')" class="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium transition" title="调用 MoviePilot 对该季/作品目标目录补刮削 NFO 与缩略图">
+              ${items.length > 0 && currentTransferRepairTab === 'resolved' && items.some(it => it.resolution_code !== 'already_archived_verified' && (it.resolution_code === 'repaired' || it.target_path)) ? `
+                <button onclick="scrapeRepairTarget('${(items.find(it => it.resolution_code !== 'already_archived_verified' && (it.resolution_code === 'repaired' || it.target_path)) || items[0]).id}')" class="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium transition" title="调用 MoviePilot 对该季/作品目标目录补刮削 NFO 与缩略图">
                   <i class="fa-solid fa-wand-magic-sparkles mr-1"></i>补刮削本组目录
                 </button>
               ` : ''}
@@ -12877,7 +12992,8 @@
         badgeText = '重试耗尽';
       } else if (st === 'resolved') {
         badgeBg = 'bg-teal-100 text-teal-800 dark:bg-teal-950/70 dark:text-teal-300';
-        if (item.resolution_code === 'already_present_verified') badgeText = '已有合格目标(结案)';
+        if (item.resolution_code === 'already_archived_verified') badgeText = '归档库已入库(结案)';
+        else if (item.resolution_code === 'already_present_verified') badgeText = '已有合格目标(结案)';
         else if (item.resolution_code === 'superseded_by_success') badgeText = '后续成功已核实';
         else if (item.resolution_code === 'user_disposition') badgeText = '用户保留/忽略';
         else badgeText = '整理落地成功';
@@ -12937,6 +13053,11 @@
             ${st === 'waiting_environment' ? `
               <button onclick="recheckSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold transition text-[11px] flex items-center gap-1 shadow-sm">
                 <i class="fa-solid fa-rotate-right text-[10px]"></i> 重新核实
+              </button>
+            ` : ''}
+            ${st === 'exhausted' ? `
+              <button onclick="restoreSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 font-semibold transition text-[11px] flex items-center gap-1">
+                <i class="fa-solid fa-rotate-left text-[10px]"></i> 重置重试
               </button>
             ` : ''}
             ${(st === 'submitted' || st === 'verifying') ? `
@@ -13008,9 +13129,16 @@
           </div>
 
           <div class="pt-2">
-            <h3 class="text-xs font-bold text-slate-900 dark:text-white mb-1 flex items-center gap-1.5">
-              <i class="fa-solid fa-forward text-slate-400"></i> 跳过与搁置记录 (${skippedItems.length} 条)
-            </h3>
+            <div class="flex items-center justify-between gap-2 mb-1">
+              <h3 class="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                <i class="fa-solid fa-forward text-slate-400"></i> 跳过与搁置记录 (${skippedItems.length} 条)
+              </h3>
+              ${skippedItems.length > 0 ? `
+                <button onclick="restoreAllSkippedRepairs()" class="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-600 dark:text-indigo-300 text-[11px] font-semibold transition">
+                  <i class="fa-solid fa-rotate-left mr-1"></i>全部恢复待处理
+                </button>
+              ` : ''}
+            </div>
             <p class="text-[11px] text-slate-400 mb-2">源文件已移删自动跳过或手动搁置的条目；点击「恢复待处理」可解除搁置并保留已填季集参数重新归入待处理。</p>
             <div class="space-y-1.5">${skippedHtml}</div>
           </div>
@@ -13027,30 +13155,24 @@
           body: JSON.stringify({ max_pages: 5, page_size: 50 }),
         });
         if (res.status === 'baseline_required' || res.status === 'baseline_reset_required') {
-          alert(res.message || '请先重设并确认接管基线。');
+          showToast(res.message || '请先重设并确认接管基线。', 'warning', 6000);
         } else if (res.status === 'error') {
-          alert(res.message || '扫描异常');
+          showToast(res.message || '扫描异常', 'error', 6000);
         } else {
           const headCnt = res.new_head_failures_found ?? (res.new_failures_found || 0);
           const backfillCnt = res.backfill_failures_found || 0;
           const foundDetail = backfillCnt > 0
-            ? `${res.new_failures_found || 0} 条（顶部新增 ${headCnt} 条 · 历史回补 ${backfillCnt} 条）`
+            ? `${res.new_failures_found || 0} 条（顶部 ${headCnt} · 回补 ${backfillCnt}）`
             : `${res.new_failures_found || 0} 条`;
-          const backfillLine = res.backfill_status_text
-            || (res.backfill_active ? '历史回补进行中，可再次点击继续检查' : '历史回补已完成');
-          alert(
-            `扫描完成（基线 #${res.baseline_history_id || 0}）：\n` +
-            `• 本轮新发现失败事件：${foundDetail}\n` +
-            `• 历史回补状态：${backfillLine}\n` +
-            `• 新增待处理：${res.pending_new || 0} 个\n` +
-            `• 自动核实结案（已有合格目标）：${res.resolved_verified || 0} 个\n` +
-            `• 源不存在跳过：${res.skipped_source_missing || 0} 个\n` +
-            `• 更新已有条目：${res.items_updated || 0} 个`
+          showToast(
+            `检查完成（基线 #${res.baseline_history_id || 0}）：新发现 ${foundDetail}，新增待处理 ${res.pending_new || 0}，自动核实结案 ${res.resolved_verified || 0}，跳过 ${res.skipped_source_missing || 0}`,
+            'success',
+            5200
           );
         }
         loadTransferRepairData();
       } catch (e) {
-        alert(`扫描失败: ${e.message}`);
+        showToast(`扫描失败: ${e.message}`, 'error', 6000);
       } finally {
         if (btn) btn.removeAttribute('disabled');
       }
@@ -13065,10 +13187,10 @@
           method: 'POST',
           body: JSON.stringify({ clear_existing_items: true }),
         });
-        alert(res.message || '基线已重新锚定！');
+        showToast(res.message || '基线已重新锚定！', 'success');
         loadTransferRepairData();
       } catch (e) {
-        alert(`重设基线失败: ${e.message}`);
+        showToast(`重设基线失败: ${e.message}`, 'error', 6000);
       }
     }
 
@@ -13083,9 +13205,10 @@
           method: 'PUT',
           body: JSON.stringify({ auto_repair_enabled: next }),
         });
+        showToast(next ? '已开启高确定性自动修复' : '已切换为观察模式（暂停自动修复）', 'info');
         loadTransferRepairData();
       } catch (e) {
-        alert(`切换自动修复状态失败: ${e.message}`);
+        showToast(`切换自动修复状态失败: ${e.message}`, 'error', 6000);
       }
     }
 
@@ -13098,34 +13221,41 @@
         });
         const first = (res.results || [])[0] || {};
         if (first.ok) {
-          alert(first.message || '整理已提交并进入落地核验！');
+          showToast(first.message || '整理已提交并进入落地核验', 'success');
         } else {
-          alert('整理受阻: ' + (first.reason || '未知原因'));
+          showToast('整理受阻: ' + (first.reason || '未知原因'), 'warning', 6000);
         }
         loadTransferRepairData();
       } catch (e) {
-        alert(`执行整理异常: ${e.message}`);
+        showToast(`执行整理异常: ${e.message}`, 'error', 6000);
       }
     }
 
     async function executeGroupReadyRepairs(ids) {
       if (!Array.isArray(ids) || ids.length === 0) return;
-      if (!confirm(`确认对本组 ${ids.length} 个已就绪文件依次执行预览校验与整理吗？`)) return;
+      if (ids.length > 1 && !confirm(`确认对 ${ids.length} 个已就绪文件依次执行预览校验与异步整理吗？`)) return;
       try {
+        showToast(`正在校验预览并提交 ${ids.length} 个文件...`, 'info', 2800);
         const res = await api('/api/moviepilot/transfer-repair/execute', {
           method: 'POST',
           body: JSON.stringify({ item_ids: ids }),
         });
         const list = res.results || [];
+        const resolvedNow = list.filter(x => x.status === 'resolved').length;
         const okCnt = list.filter(x => x.ok).length;
         const failItems = list.filter(x => !x.ok);
         const failTail = failItems.length > 0
-          ? `\n未提交 ${failItems.length} 个（首条原因：${failItems[0].reason || '未知'}）`
+          ? `\n受阻 ${failItems.length} 个（${failItems[0].reason || '未知'}）`
           : '';
-        alert(`已批量投递至 MoviePilot 整理队列：${okCnt} / ${list.length} 个文件。\n页面将每 6 秒自动跟踪拷贝与落地进度。${failTail}`);
+        const resolvedNote = resolvedNow > 0 ? `（其中 ${resolvedNow} 个核实已入库直接结案）` : '';
+        showToast(
+          `已处理 ${okCnt} / ${list.length} 个文件${resolvedNote}，每 6 秒自动跟踪落地进度。${failTail}`,
+          failItems.length > 0 ? 'warning' : 'success',
+          5600
+        );
         loadTransferRepairData();
       } catch (e) {
-        alert(`批量整理异常: ${e.message}`);
+        showToast(`批量整理异常: ${e.message}`, 'error', 6000);
       }
     }
 
@@ -13142,35 +13272,59 @@
     async function recheckSingleRepair(itemId) {
       try {
         const res = await api(`/api/moviepilot/transfer-repair/items/${itemId}/recheck`, { method: 'POST' });
-        alert(res.message || '重诊断完成');
+        showToast(res.message || '重诊断完成', res.status === 'resolved' || res.status === 'ready' ? 'success' : 'info');
         loadTransferRepairData();
       } catch (e) {
-        alert(`重诊断失败: ${e.message}`);
+        showToast(`重诊断失败: ${e.message}`, 'error', 6000);
       }
     }
 
     async function verifySingleRepair(itemId) {
       try {
         const res = await api(`/api/moviepilot/transfer-repair/items/${itemId}/verify`, { method: 'POST' });
-        alert(res.message || '核验完成');
+        showToast(
+          res.message || '核验完成',
+          res.status === 'resolved' ? 'success' : (res.status === 'verifying' ? 'info' : 'warning'),
+          5000
+        );
         loadTransferRepairData();
       } catch (e) {
-        alert(`核验失败: ${e.message}`);
+        showToast(`核验失败: ${e.message}`, 'error', 6000);
+      }
+    }
+
+    async function verifyAllInflightRepairs() {
+      const btn = document.getElementById('trVerifyAllBtn');
+      if (btn) btn.setAttribute('disabled', 'true');
+      try {
+        const res = await api('/api/moviepilot/transfer-repair/verify-inflight', { method: 'POST' });
+        const backPart = res.returned_to_pending ? `，失败退回待处理 ${res.returned_to_pending} 项` : '';
+        showToast(
+          `已核验 ${res.verified || 0} 项：结案 ${res.resolved || 0} 项${backPart}，剩余在途 ${res.executing_remaining || 0} 项`,
+          (res.resolved || 0) > 0 ? 'success' : 'info',
+          5000
+        );
+        loadTransferRepairData();
+      } catch (e) {
+        showToast(`批量核验失败: ${e.message}`, 'error', 6000);
+      } finally {
+        if (btn) btn.removeAttribute('disabled');
       }
     }
 
     async function scrapeRepairTarget(itemId) {
       if (!itemId) return;
       try {
+        showToast('正在请求 MoviePilot 补刮削目录元数据...', 'info', 2500);
         const res = await api(`/api/moviepilot/transfer-repair/items/${itemId}/scrape`, { method: 'POST' });
         if (res.ok) {
-          alert(res.message || '补刮削完成');
+          showToast(res.message || '补刮削完成', 'success', 5000);
         } else {
-          alert('补刮削未完成: ' + (res.message || '未知原因'));
+          showToast('补刮削未完成: ' + (res.message || '未知原因'), 'warning', 6000);
         }
         loadTransferRepairData();
       } catch (e) {
-        alert(`补刮削失败: ${e.message}`);
+        showToast(`补刮削失败: ${e.message}`, 'error', 6000);
       }
     }
 
@@ -13178,10 +13332,37 @@
       if (!itemId) return;
       try {
         const res = await api(`/api/moviepilot/transfer-repair/items/${itemId}/restore`, { method: 'POST' });
-        alert(res.message || '已恢复至待处理');
+        showToast(res.message || '已恢复至待处理', res.ok ? 'success' : 'warning', 4500);
         loadTransferRepairData();
       } catch (e) {
-        alert(`恢复待处理失败: ${e.message}`);
+        showToast(`恢复待处理失败: ${e.message}`, 'error', 6000);
+      }
+    }
+
+    async function restoreStalledExecutingRepairs() {
+      try {
+        const res = await api('/api/moviepilot/transfer-repair/restore-batch', {
+          method: 'POST',
+          body: JSON.stringify({ scope: 'stalled_executing' }),
+        });
+        showToast(res.message || '已批量处理空闲核验项', 'success', 5200);
+        loadTransferRepairData();
+      } catch (e) {
+        showToast(`批量退回失败: ${e.message}`, 'error', 6000);
+      }
+    }
+
+    async function restoreAllSkippedRepairs() {
+      if (!confirm('确认将全部跳过/搁置记录恢复至待处理重新核查吗？')) return;
+      try {
+        const res = await api('/api/moviepilot/transfer-repair/restore-batch', {
+          method: 'POST',
+          body: JSON.stringify({ scope: 'skipped_and_protected' }),
+        });
+        showToast(res.message || '已全部恢复至待处理', 'success', 5200);
+        loadTransferRepairData();
+      } catch (e) {
+        showToast(`批量恢复失败: ${e.message}`, 'error', 6000);
       }
     }
 
@@ -13233,7 +13414,7 @@
               <span class="w-2 h-2 rounded-full bg-amber-500"></span> 3. 目标文件核验
             </div>
             <div class="text-[11px] text-slate-600 dark:text-slate-400">• 源存储核查 (${escapeHtml(sp.checked_storage || item.src_storage || 'local')}): ${sp.storage_healthy === false ? '<span class="text-red-500">待核实（目录 ' + escapeHtml(sp.checked_dir || '-') + ' 读取异常: ' + escapeHtml(sp.storage_error || '') + '）</span>' : (sp.source_exists ? '<span class="text-emerald-600">真实存在 (' + formatRepairBytes(sp.source_file_size || item.file_size) + ')</span>' : '<span class="text-slate-500">确认不存在</span>')}</div>
-            <div class="text-[11px] text-slate-600 dark:text-slate-400">• 目标实物核查: ${sp.target_exists ? '<span class="text-teal-600">已存在 (' + formatRepairBytes(sp.target_file_size) + ') — ' + escapeHtml(sp.target_check_reason || '') + '</span>' : '目标尚未存在'}</div>
+            <div class="text-[11px] text-slate-600 dark:text-slate-400">• 目标实物核查: ${(ev.archived_target && ev.archived_target.verified) || ver.archived_verified || item.resolution_code === 'already_archived_verified' ? '<span class="text-teal-600 font-semibold">归档库已完备入库 (' + escapeHtml((ev.archived_target && ev.archived_target.archive_path) || ver.archive_path || item.target_path || '') + ')</span>' : (sp.target_exists ? '<span class="text-teal-600">已存在 (' + formatRepairBytes(sp.target_file_size) + ') — ' + escapeHtml(sp.target_check_reason || '') + '</span>' : '目标尚未存在')}</div>
             <div class="text-[11px] text-slate-600 dark:text-slate-400">• 伴随外挂字幕: ${subs.length > 0 ? escapeHtml(subs.map(s => s.name).join(', ')) : '无同基名外挂字幕'}</div>
             <div class="text-[11px] text-slate-600 dark:text-slate-400">• 安全门禁: from_history=false · reorganize=false · dest_fileitem风险=${ev.dest_cleanup_risk ? '<span class="text-red-500 font-bold">是（已拦截）</span>' : '否'}</div>
           </div>
@@ -13254,7 +13435,7 @@
             <div class="flex items-center gap-1.5 flex-wrap">
               ${stageBadge(Boolean(stages.submitted || item.submitted_at), '已提交')}
               ${stageBadge(Boolean(stages.mp_history_matched), 'MP 处理记录')}
-              ${stageBadge(Boolean(stages.target_landed || item.resolution_code === 'already_present_verified'), '目标实物落地')}
+              ${stageBadge(Boolean(stages.target_landed || item.resolution_code === 'already_present_verified' || item.resolution_code === 'already_archived_verified'), '目标实物落地')}
               ${subs.length ? stageBadge(Boolean(stages.subtitles_verified && stages.target_landed), '伴随字幕') : ''}
               ${ver.subtitle_warning ? `<span class="text-amber-700">${escapeHtml(ver.subtitle_warning)}</span>` : ''}
             </div>
@@ -13277,11 +13458,11 @@
       if (!currentRepairDetailItem) return;
       try {
         const res = await api(`/api/moviepilot/transfer-repair/items/${currentRepairDetailItem.id}/recheck`, { method: 'POST' });
-        alert(res.message || '重诊断完成');
+        showToast(res.message || '重诊断完成', 'success');
         await openRepairDetailModal(currentRepairDetailItem.id);
         loadTransferRepairData();
       } catch (e) {
-        alert(`重诊断失败: ${e.message}`);
+        showToast(`重诊断失败: ${e.message}`, 'error', 6000);
       }
     }
 
@@ -13289,10 +13470,10 @@
       if (!currentRepairDetailItem) return;
       try {
         const res = await api(`/api/moviepilot/transfer-repair/items/${currentRepairDetailItem.id}/preview`, { method: 'POST' });
-        alert((res.ok ? '预览通过：' : '预览未通过：') + (res.message || ''));
+        showToast((res.ok ? '预览通过：' : '预览未通过：') + (res.message || ''), res.ok ? 'success' : 'warning', 5000);
         await openRepairDetailModal(currentRepairDetailItem.id);
       } catch (e) {
-        alert(`预览校验失败: ${e.message}`);
+        showToast(`预览校验失败: ${e.message}`, 'error', 6000);
       }
     }
 
@@ -13300,11 +13481,11 @@
       if (!currentRepairDetailItem) return;
       try {
         const res = await api(`/api/moviepilot/transfer-repair/items/${currentRepairDetailItem.id}/verify`, { method: 'POST' });
-        alert(res.message || '核验完成');
+        showToast(res.message || '核验完成', res.status === 'resolved' ? 'success' : 'info', 5000);
         await openRepairDetailModal(currentRepairDetailItem.id);
         loadTransferRepairData();
       } catch (e) {
-        alert(`核验失败: ${e.message}`);
+        showToast(`核验失败: ${e.message}`, 'error', 6000);
       }
     }
 
@@ -13389,11 +13570,11 @@
           return;
         }
 
-        alert(res.message || '选择已保存并更新计划！');
+        showToast(res.message || '选择已保存并更新计划！', 'success');
         closeModal('repairChoiceModal');
         loadTransferRepairData();
       } catch (e) {
-        alert(`保存选择失败: ${e.message}`);
+        showToast(`保存选择失败: ${e.message}`, 'error', 6000);
       }
     }
 
@@ -13428,11 +13609,11 @@
           body: JSON.stringify(body),
         });
 
-        alert('设置已成功保存！');
+        showToast('设置已成功保存！', 'success');
         closeModal('repairSettingsModal');
         loadTransferRepairData();
       } catch (e) {
-        alert(`保存设置失败: ${e.message}`);
+        showToast(`保存设置失败: ${e.message}`, 'error', 6000);
       }
     }
 
@@ -13944,5 +14125,6 @@
     <div id="directoryLedgerBody" class="p-5 space-y-4 overflow-y-auto flex-1"></div>
   </dialog>
 
+  <div id="mfToastHost" aria-live="polite" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-md pointer-events-none"></div>
 </body>
 </html>

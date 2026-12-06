@@ -1,6 +1,6 @@
-"""媒体整理智能修复核心引擎 — 真实证据诊断、参数推导、破坏性副作用拦截、契约构造与预览核验。
+"""媒体整理智能修复核心引擎 — 真实证据诊断、参数推导、跨库归档核验、破坏性副作用拦截、契约构造与预览核验。
 
-严格遵循《MediaFlow媒体整理智能修复需求与交互方案-v2.6.4.md》：
+严格遵循《MediaFlow媒体整理智能修复需求与交互方案-v2.6.17.md》：
 - R01/R29/R30/R32: 接管基线隔离，仅接管启用后新失败，旧历史不导入、不自动重试；
 - R03: 标准 S02E03 且身份明确时自动预览并准备整理；
 - R04: 仅含 E03 且季号无法确定时，绝不盲目套 S01，提示补充一次季选择；
@@ -53,6 +53,12 @@ _SENSITIVE_FILEITEM_KEYS = {"url", "download_url", "pickcode", "token", "cookie"
 
 # 合格视频最小有效大小阈值（10MB）
 MIN_QUALIFIED_VIDEO_BYTES = 10 * 1024 * 1024
+
+# 支持核验的视频扩展名集合
+VIDEO_EXTENSIONS = {
+    ".mkv", ".mp4", ".ts", ".avi", ".m2ts", ".mov",
+    ".iso", ".flv", ".wmv", ".webm", ".rmvb", ".mpg", ".mpeg",
+}
 
 
 def normalize_file_path(path: str | None) -> str:
@@ -513,6 +519,7 @@ def diagnose_failure_record(
     companion_subtitles: list[dict[str, Any]] | None = None,
     failed_storage: str = "",
     failed_dir: str = "",
+    archived_target: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """对单条失败历史记录执行全流程智能诊断，生成真实证据快照与文件修复计划。"""
     raw_error = extract_raw_error(history_record)
@@ -654,6 +661,19 @@ def diagnose_failure_record(
         res_code = "already_present_verified"
         main_reason = f"{target_ok_reason}，无需重复整理；MediaFlow 已核实结案（保留 MP 原历史与源文件）"
 
+    # 3b. 归档库（如 nas.finish）经实查已存在同作品同季集完备视频（跨库去重防回拷与 FUSE 脏缓存冲突）
+    elif archived_target and archived_target.get("verified"):
+        status = "resolved"
+        res_code = "already_archived_verified"
+        arc_path = normalize_file_path(archived_target.get("archive_path") or "")
+        arc_size = int(archived_target.get("archive_size") or 0)
+        if arc_path:
+            dest_path = arc_path
+        main_reason = (
+            f"归档库已存在合格剧集 ({arc_path or '已核实'}，{arc_size} B)，"
+            "无需重复整理回源库；MediaFlow 已自动核实结案"
+        )
+
     # 4. 存储健康但源文件确认不存在且无合格目标/后续成功（R15）
     elif not source_exists:
         status = "skipped"
@@ -745,20 +765,23 @@ def diagnose_failure_record(
             "target_check_reason": target_ok_reason,
         },
         "subsequent_success": subsequent_success or {},
+        "archived_target": archived_target or {},
         "companion_subtitles": subs,
         "matched_rule_id": matched_rule.get("id") if matched_rule else None,
         "dest_cleanup_risk": has_dest_fileitem,
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }
 
+    arc_ok = bool(archived_target and archived_target.get("verified"))
     target_verify = {
         "dest_path": dest_path,
         "dest_storage": dest_storage or src_storage,
-        "target_exists": target_exists,
-        "target_file_size": effective_dest_size,
+        "target_exists": target_exists or arc_ok,
+        "target_file_size": int(archived_target.get("archive_size") or effective_dest_size) if arc_ok else effective_dest_size,
         "source_file_size": effective_src_size,
-        "qualified": target_ok,
-        "reason": target_ok_reason,
+        "qualified": target_ok or arc_ok,
+        "archived_verified": arc_ok,
+        "reason": f"归档库已核实存在 ({dest_path})" if arc_ok else target_ok_reason,
     }
 
     plan = {

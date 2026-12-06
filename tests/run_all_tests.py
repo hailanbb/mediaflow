@@ -20,6 +20,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.17 媒体整理修复存储500溯源、CD2归档跨库核验、失败回流与批量交互验收", "cmd": [sys.executable, "tests/test_v2617_transfer_repair_archive_and_storage500.py"], "type": "python"},
     {"name": "v2.6.14 符合归档条件剧集全量移入归档库、源剧根自动清除与一键收尾验收", "cmd": [sys.executable, "tests/test_v2614_auto_archive_root_cleanup.py"], "type": "python"},
     {"name": "v2.6.10 综艺缺集计数与尾项口径", "cmd": [sys.executable, "tests/test_v2610_gap_basis.py"], "type": "python"},
     {"name": "v2.6.9 核查完成与真实分类回执", "cmd": [sys.executable, "tests/test_v269_recheck_receipts.py"], "type": "python"},

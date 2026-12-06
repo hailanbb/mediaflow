@@ -839,6 +839,11 @@ class TransferRepairExecuteRequest(BaseModel):
     skip_preview: bool = False
 
 
+class TransferRepairBatchRestoreRequest(BaseModel):
+    item_ids: list[str] | None = None
+    scope: str | None = None
+
+
 class TransferRepairPlanUpdateRequest(BaseModel):
     title: str | None = None
     media_type: str | None = None
@@ -1130,6 +1135,23 @@ async def restore_transfer_repair_item_endpoint(
     if not res.get("ok") and res.get("message") == "修复项不存在":
         raise HTTPException(404, "修复项不存在")
     return res
+
+
+@router.post("/transfer-repair/restore-batch")
+async def restore_transfer_repair_items_batch_endpoint(
+    req: TransferRepairBatchRestoreRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """批量恢复搁置/跳过记录或批量退回已脱离队列的卡滞核验项（共享单轮探测缓存）。"""
+    from app.services.transfer_repair_service import restore_repair_items_batch
+    mp = MoviePilotClient() if get_settings().mp_url else None
+    try:
+        item_ids = req.item_ids if req else None
+        scope = req.scope if req else None
+        return await restore_repair_items_batch(db, mp, item_ids=item_ids, scope=scope)
+    finally:
+        if mp:
+            await mp.close()
 
 
 @router.post("/transfer-repair/items/{item_id}/protect")

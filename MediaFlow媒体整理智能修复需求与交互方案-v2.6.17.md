@@ -1,14 +1,23 @@
 # MediaFlow「媒体整理修复」智能诊断、自动修复需求与交互方案
 
-现行版本 `v2.6.4` · 2026-12-02。此前实盘记录与环境版本见下文各期核查日期。
+现行版本 `v2.6.17` · 2026-12-06。此前实盘记录与环境版本见下文各期核查日期。
 
-本文对应「MoviePilot 运维 → 媒体整理修复」，重点解决电视剧整理失败时，需要人工寻找记录、选择作品、媒体类型、季号、集号并重新整理的问题；同时覆盖跨机部署（Windows 宿主机 + Linux/Docker NAS）下的真实存储核查、目标落地核验与经验复用闭环。电影共享诊断框架，使用独立的电影身份与版本规则。
+本文对应「MoviePilot 运维 → 媒体整理修复」，重点解决电视剧整理失败时，需要人工寻找记录、选择作品、媒体类型、季号、集号并重新整理的问题；同时覆盖跨机部署（Windows 宿主机 + Linux/Docker NAS + CloudDrive2 源库/归档库双端）下的真实存储核查、跨库归档完备核验、目标落地核验与经验复用闭环。电影共享诊断框架，使用独立的电影身份与版本规则。
 
-本次变更见「v2.6.4 运维交互」、「v2.6.3 运维交互」、「v2.6.2 运维交互」与「v2.6.1 运维交互」。第 0 节记录以往版本的实现与实盘验证，第 1 至 13 节保留模块设计和分阶段目标。
+本次变更见「v2.6.17 运维交互」，历史演进见「v2.6.4 运维交互」、「v2.6.3 运维交互」、「v2.6.2 运维交互」与「v2.6.1 运维交互」。第 0 节记录以往版本的实现与实盘验证，第 1 至 13 节保留模块设计和分阶段目标。
 
 **范围约定：默认仅处理模块启用基线之后新发生的整理失败，启用前的存量失败历史暂不治理。** 旧记录保留在 MoviePilot，不导入默认待处理列表、不自动重试、不计入待修复数。下文 2026-11-18 的 670 条历史快照仅作为错误类型分析样本，不是待执行任务清单。
 
 ---
+
+## v2.6.17 运维交互
+
+### 存储 `HTTP 500` 父目录溯源兼容、CD2 归档库跨库完备核验、提交后新失败即时回流与丝滑批量交互
+
+- **根治上游 MoviePilot `storage/list` 未建子目录 `HTTP 500` 误报不可达**：复盘实盘报错 `核验存储暂时不可达: HTTPStatusError: MoviePilot HTTP 500 (/api/v1/storage/list): Internal Server Error` 根因——MoviePilot `v2.15.6` 上游 `app/api/endpoints/storage.py` 在列举尚不存在的目标子目录（如未创建的 `Season 1` / `Season 3`）时，`StorageChain().list_files()` 返回 `None`，触发 FastAPI `response_model=List[schemas.FileItem]` 序列化校验直接抛出 `HTTP 500`。现升级 `_StorageProbeCache.probe_file`：当目录读取返回 `HTTP 500`（或目录未找到）时，自动向上回溯最多 4 级父目录（如 `Season 1 → 剧集目录 → 分类目录 → 媒体类型根`）：若祖先目录正常可读且子项列表中确实不存在该下级目录（祖先本身为空壳时再向上探活一层防离线挂载误判），则 100% 证实“存储健康但目标子目录尚未创建”，缓存 `(True, [], "")` 并返回 `healthy=True, exists=False`，同季其余集数 `O(1)` 命中零额外请求；仅当父目录中实际存在该子目录却读取报错或整条祖先链均不可读时，才保留 `healthy=False`（`waiting_environment`）拦截。
+- **联动 CloudDrive2 归档库（`MF_ARCHIVE_ROOT`）跨库完备核验，消除已归档做种资源假阳性重拷与 FUSE 脏缓存冲突**：定位《卡伦·里德的审判：雪地警员死亡谜案》S01（`tmdbid=340615`，3 集）与《姐姐家的产地直送》S03（`tmdbid=258932`，12 集）在 CD2 与 115 完全正常的情况下秒报 `copy 失败` 的深层原因——两季此前已由归档模块完备迁入 `MF_ARCHIVE_ROOT`（`/115/Library_incs/nas.finish`），MoviePilot 容器内 `/video/link` FUSE 挂载点残留已迁走季目录的内核过期 dentry 导致回写 `nas` 立即报错；且此前整理修复仅核查源库 `/video/link`，未核查归档库，将已完备归档的做种文件误列为待修复。现新增 `_StorageProbeCache.probe_archived_target`（单轮共享目录与作品索引缓存，兼容跨发布组如 `MWeb` vs `CatEDU` 及跨分类目录如 `纪录片` vs `综艺` 的多剧根检索，严格校验集号全覆盖、分段 `part` 对齐与最小有效体积），全链路接入 **增量扫描、单条重查、执行前预检、在途核验与恢复待处理**：命中后直接以 **`resolved / already_archived_verified`（徽章 `归档库已入库(结案)`）** 自动结案，免除重复拷贝与 FUSE 冲突；在「已解决」中对归档结案项自动隐藏源端补刮削按钮并在后端安全短路。实盘重启后 15 条卡滞在途项在首个调度心跳内 100% 自动核实归档结案（`executing: 15 → 0`，`already_archived_verified: 15`）。
+- **提交后后台新失败即时回流待处理（告别盲等卡滞）**：针对异步投递（`?background=true`）返回受理成功后 MoviePilot 后台 worker 秒级写入新 `status=False` 失败历史（`#109782–#109796`）的场景，升级 `execute_repair_plans` 记录提交前基准 `pre_submit_history_id`、`scan_new_failures` 对在途项同步打标 `post_submit_failure`、`verify_repair_item` 在确认任务脱离 MP 实时队列（`in_mp_queue=False`）且未落地时自动调用 `find_subsequent_failure` 双向兜底捕获提交后新失败：若属同名不覆盖冲突则直转 `conflict`，超重试预算转 `exhausted`，其余按退避策略即时退回 `waiting_environment`（`待处理`）并透出最新真实 `errmsg`，不再滞留于「执行与核验中」。
+- **非阻塞轻提示（Toast）与全页签高频批量快捷操作**：新增全局无障碍轻提示组件 `showToast`（`#mfToastHost`），将检查、整理、核验、重查、补刮削、恢复与设置保存等高频反馈由打断式原生 `alert()` 全面升级为右上/右下丝滑自动消隐轻提示；新增 `POST /api/moviepilot/transfer-repair/restore-batch` 接口（单轮共享缓存批量处理），并在页签工具栏补齐 **「全选就绪 / 取消全选」**、**「一键整理全部就绪 (N)」**（`待处理`）、**「立即核验全部」** 与 **「一键退回空闲项 (K)」**（`执行与核验中`）、**「全部恢复待处理」**（`规则与记录`）及 `exhausted` 条目 **「重置重试」** 入口。
 
 ## v2.6.4 运维交互
 
@@ -193,6 +202,7 @@
 | 存储 / 环境故障 (`waiting_environment`) | `storage/list` 超时/失败、网络/鉴权异常 | 按 `env:{storage}:{error_sig}` 归入故障组，等待恢复后重查或退避重试 | 持续失败超过重试预算转 `exhausted` |
 | 后续成功已核实 (`resolved / superseded_by_success`) | 查得 `id > 失败ID` 的同源或同 `(tmdbid,S,E)` 成功记录且目标经 `storage/list` 核实有效 | 自动结案，保留 MP 原历史 | 目标文件不可查或体积异常 |
 | 已有合格目标 (`resolved / already_present_verified`) | 目标经 `storage/list` 确认存在、`size > 10MB` 且在有源体积时不低于源的 `50%`、无身份冲突 | 自动结案，不重整、不删源与历史 | 目标过小（`≤10MB`）、不足源 `50%` 或身份版本存疑 |
+| 归档库已完备入库 (`resolved / already_archived_verified`) | 经 CloudDrive2 实查 `MF_ARCHIVE_ROOT` 已存在同作品同季集（含分段对齐与有效体积）合格视频 | 自动结案（免回拷源库、防 FUSE 脏缓存冲突） | 季集未明、仅存残缺单分段或体积异常 |
 | 源文件不存在 (`skipped / source_missing`) | 存储健康（含上级探活确认），源确认不在且无合格目标/后续成功 | 退出活跃待处理队列，归入「规则与记录」审计，支持手动「重查」 | 仅当用户重新核查或新址出现时重评 |
 | 目标冲突 / 旧目标风险 (`conflict`) | `errmsg` 命中同名冲突但目标核验未通过，或历史携带 `dest_fileitem` 且目标未证实合格 | 前置拦截，禁止自动覆盖与带隐式删目标风险的 `logid` 重试 | 展示源/目标大小与风险提示，由人工处理 |
 | 媒体身份 / 季集 / 特辑待定 (`needs_confirmation`) | 缺标题、仅有 `E03` 无季依据、仅特辑/分段无正片集号 | 保留原识别与已解析字段，提出具体缺口供「补充一次选择」 | 用户确认并可选沉淀规则后转 `ready` |
@@ -324,8 +334,8 @@ flowchart TD
 ### 9.2 列表聚合与批量操作
 
 - 支持下拉切换三种视图：**按作品/季分组**（默认）、**按故障根因分组**、**按单文件平铺**。
-- 分组卡片头部汇总文件数与可自动整理数，支持组级「一键整理本组」、单文件勾选「批量整理所选」，以及在「已解决」分组头一键「补刮削本组目录」。
-- 单文件行展示 MP 原报错（`errmsg`）、当前诊断结论、存储与真实体积，并按状态精准展示操作按钮：`整理`（`ready`）、`核验落地` 与队列空闲时的 `退回待处理`（`submitted/verifying`）、`补充选择`、`详情`（已移除行尾易误触的盾牌图标，在「规则与记录 → 跳过与搁置记录」提供一键 `恢复待处理`）。
+- 页签工具栏按当前上下文动态呈现快捷批量按钮：「待处理」提供 **「全选就绪 / 取消全选」**、**「一键整理全部就绪 (N)」** 与勾选后的 **「批量整理所选 (M)」**；「执行与核验中」提供 **「立即核验全部」** 与 **「一键退回空闲项 (K)」**；「规则与记录」提供 **「全部恢复待处理」**；分组卡片头部同时支持组级「一键整理本组」及「已解决」（非归档库直结项）一键「补刮削本组目录」。高频操作回执统一采用非阻塞 `showToast` 轻提示展示。
+- 单文件行展示 MP 原报错（`errmsg`）、当前诊断结论、存储与真实体积，并按状态精准展示操作按钮：`整理`（`ready`）、`重新核实`（`waiting_environment`）、`重置重试`（`exhausted`）、`核验落地` 与队列空闲时的 `退回待处理`（`submitted/verifying`）、`补充选择`、`详情`。
 
 ### 9.3 真实 5 段式修复详情抽屉（`repairDetailModal`）
 
@@ -358,7 +368,7 @@ flowchart TD
 
 - 主链：`discovered → diagnosing → ready → submitted → verifying → resolved`
 - 分支：`waiting_source`、`waiting_environment`、`needs_confirmation`、`conflict`、`protected`、`exhausted`、`skipped`
-- 终态结果码（`resolution_code`）：`repaired`（实际落地成功）、`already_present_verified`（已有合格目标核实结案）、`superseded_by_success`（后续成功已核实）、`user_disposition`（用户保留/忽略，不计入自动修复成功）
+- 终态结果码（`resolution_code`）：`repaired`（实际落地成功）、`already_present_verified`（源库已有合格目标核实结案）、`already_archived_verified`（CD2 归档库已存在合格剧集核实结案）、`superseded_by_success`（后续成功已核实）、`user_disposition`（用户保留/忽略，不计入自动修复成功）
 - 跳过原因（`skip_reason`）：`source_missing`（退出活跃队列，不计入待处理或成功）
 
 ### 10.2 SQLite 持久化表结构（`app/models/transfer_repair.py`）
@@ -383,6 +393,7 @@ flowchart TD
 | `POST /api/moviepilot/transfer-repair/execute` | 两阶段批量或单项执行（阶段 A 全量预检与预览 → 阶段 B `background=true` 异步入队 → 共享初检） |
 | `POST /api/moviepilot/transfer-repair/verify-inflight` | 单轮共享缓存批量推进当前在途（`submitted/verifying`）条目的队列与目标落地核验 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/restore` | 将已搁置保护、源缺失跳过或脱离 MP 队列的卡滞项恢复至待处理（保留用户已确认季集） |
+| `POST /api/moviepilot/transfer-repair/restore-batch` | 单轮共享探测缓存批量恢复跳过/搁置项（`skipped_and_protected`）或批量处理脱离队列的空闲核验项（`stalled_executing`） |
 | `POST /api/moviepilot/transfer-repair/items/{id}/scrape` | 对已落地条目的所属季/专属目录（或平铺单文件）调用 MP 免重拷补刮削并实盘清点 NFO/图片 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/protect` | 兼容接口：搁置或委派 `restore_repair_item` 恢复待处理（禁止对在途/已结案项加锁） |
 | `GET/PUT /api/moviepilot/transfer-repair/settings` | 读取与保存自动化设置（始终携带 `mp_client` 防 0 基线） |

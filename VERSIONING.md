@@ -1,5 +1,11 @@
 # MediaFlow 版本管理
 
+## v2.6.17 媒体整理修复存储 `HTTP 500` 父级溯源、CD2 归档库跨库完备核验、提交后新失败即时回流与丝滑批量交互（2026-12-06）
+
+- **兼容上游 MoviePilot `storage/list` 未建子目录 `HTTP 500` 并精准区分真实存储故障**　定位核验报错 `HTTPStatusError: MoviePilot HTTP 500 (/api/v1/storage/list): Internal Server Error` 的上游根因：MoviePilot `v2.15.6` 对尚未创建的目标子目录（如 `Season 1` / `Season 3`）因 `StorageChain.list_files()` 返回 `None` 触发 FastAPI 响应模型校验抛出 `HTTP 500`。现升级 `_StorageProbeCache.probe_file` 自动向上回溯最多 4 级父目录：当祖先目录可读且确实不含该子目录时，证实存储健康但目标子目录尚未创建并写入目录缓存（同季后续集数零额外请求）；若子目录实际存在于父目录却读取报错或整条祖先链不可读，则维持 `waiting_environment` 待核实拦截。
+- **联动 CloudDrive2 归档库（`MF_ARCHIVE_ROOT`）跨库完备核验（`already_archived_verified`）**　修复已迁入归档库（如 `/115/Library_incs/nas.finish`）完备入库的做种剧集被误判为待整理、且因 MoviePilot 容器 FUSE 挂载点过期 dentry 触发秒级 `copy 失败` 的问题。新增 `_StorageProbeCache.probe_archived_target`（兼容异名发布组与跨分类多剧根索引检索，严格校验集号全覆盖、分段 `part` 对齐与有效体积），贯穿增量扫描、单条重查、执行前预检、在途核验与恢复待处理全链路自动核实结案（徽章 `归档库已入库(结案)`）。实盘 15 条卡滞在途项（《卡伦·里德的审判》S01 共 3 集、《姐姐家的产地直送》S03 共 12 集）在服务重启后首个心跳自动完成归档核实结案。
+- **异步提交后后台新失败即时回流待处理与非阻塞批量交互升级**　记录提交前历史水位 `pre_submit_history_id` 并联动扫描打标 `post_submit_failure` 与 `find_subsequent_failure`：当任务已脱离 MP 整理队列且后台产生新失败记录时，按错误类型即时分流回 `conflict` / `waiting_environment` / `exhausted` 并展示最新真实 `errmsg`，不再悬停于「执行与核验中」。新增全局非阻塞 `showToast` 轻提示替代高频 `alert()` 弹窗，新增 `POST /api/moviepilot/transfer-repair/restore-batch` 及页签工具栏「全选就绪」「一键整理全部就绪」「立即核验全部」「一键退回空闲项」「全部恢复待处理」快捷入口。新增 `tests/test_v2617_transfer_repair_archive_and_storage500.py` 并纳入 `tests/run_all_tests.py`，全套前后端回归与静态 DOM 审计 100% 通过；升级《MediaFlow媒体整理智能修复需求与交互方案》至 `v2.6.17`。
+
 ## v2.6.16 任务顶栏冗余按钮降噪与「待收尾归档项」独立操作卡片重构（2026-12-05）
 
 - **移除任务顶栏重复按钮，收拢为「重新核算 · 重新初检 · 删除任务」**　移除与「重新核算」后端逻辑 100% 重复的「重新评估本任务归属提示」按钮（后端保留 `/reevaluate` 路由兼容），并移除任务顶栏右上角与下方对账条「查看实盘明细」及左侧边栏「实盘目录与清理审计」重复曝光的「实盘目录账本」大按钮，大幅降低顶栏视觉噪音。

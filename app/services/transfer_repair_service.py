@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import posixpath
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -16,14 +17,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.clients.moviepilot import MoviePilotClient
 from app.core.transfer_repair import (
     MIN_QUALIFIED_VIDEO_BYTES,
+    VIDEO_EXTENSIONS,
     build_idempotency_key,
     build_mp_manual_transfer_payload,
     calculate_plan_hash,
+    classify_error_category,
     diagnose_failure_record,
     extract_raw_error,
+    extract_season_and_episodes,
     find_companion_subtitles,
     format_episode_detail,
     normalize_file_path,
+    parse_clean_title,
     parse_mp_preview_response,
     parse_mp_season_number,
     sanitize_fileitem,
@@ -71,14 +76,105 @@ def _today_start_utc() -> datetime:
     return local_start.astimezone(timezone.utc)
 
 
-class _StorageProbeCache:
-    """单轮扫描/核验内的远程目录级缓存，避免同目录 16 个文件重复调用 MP storage/list。"""
+_TMDB_TAG_RE = re.compile(r"(?i)\[(?:tmdbid|tmdb)[=:-](\d+)\]")
+_YEAR_TAG_RE = re.compile(r"\((?:19|20)\d{2}\)")
+_LIBRARY_SUBPATH_RE = re.compile(
+    r"(/(?:电视剧|剧集|电影|动漫|番剧|综艺|纪录片|动画|动画电影|TV|Movies)(?:/.*)?)$",
+    re.IGNORECASE,
+)
 
-    def __init__(self, mp_client: MoviePilotClient | None) -> None:
+
+def _norm_title_key(raw: str) -> str:
+    cleaned = parse_clean_title(raw) or str(raw or "")
+    return re.sub(r"[\s·•:：\-_.,，。!！?？'\"()（）\[\]【】]+", "", cleaned).casefold()
+
+
+def _is_maybe_missing_dir_error(err: str) -> bool:
+    low = str(err or "").lower()
+    return any(
+        tok in low
+        for tok in ("http 500", "status 500", "[500]", "not found", "no such file", "不存在")
+    )
+
+
+def _match_season_dir_number(dir_name: str) -> int | None:
+    low = str(dir_name or "").strip().lower()
+    if low in ("specials", "sps", "sp", "特别篇"):
+        return 0
+    m = re.match(r"^(?:season\s*(\d{1,2})|s(\d{1,2})|第\s*(\d{1,2})\s*季)$", low)
+    if m:
+        g = m.group(1) or m.group(2) or m.group(3)
+        return int(g)
+    return parse_mp_season_number(dir_name)
+
+
+class _StorageProbeCache:
+    """单轮扫描/核验内的远程目录级缓存与跨库归档核验缓存，避免重复调用 MP/CD2。"""
+
+    def __init__(
+        self,
+        mp_client: MoviePilotClient | None,
+        *,
+        cd2_client: Any | None = None,
+        archive_roots: list[str] | None = None,
+    ) -> None:
         self.mp = mp_client
         self._dir_cache: dict[tuple[str, str], tuple[bool, list[dict[str, Any]], str]] = {}
         self._success_history_cache: dict[str, list[dict[str, Any]]] = {}
+        self._failure_history_cache: dict[str, list[dict[str, Any]]] = {}
         self._queue_cache: tuple[bool, list[dict[str, Any]]] | None = None
+        self._cd2 = cd2_client
+        self._owns_cd2 = False
+        self._cd2_dir_cache: dict[str, tuple[bool, list[dict[str, Any]]]] = {}
+        self._archive_index_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._archive_roots: list[str] = []
+        self._cd2_ready = False
+
+        if archive_roots is not None:
+            seen_r: set[str] = set()
+            for r in archive_roots:
+                nr = normalize_file_path(r)
+                if nr and nr != "/" and nr not in seen_r:
+                    seen_r.add(nr)
+                    self._archive_roots.append(nr)
+            self._cd2_ready = bool(self._archive_roots and cd2_client is not None)
+        elif cd2_client is not None or (
+            type(mp_client) is MoviePilotClient
+            and os.environ.get("MEDIAFLOW_ISOLATED_TEST") != "1"
+        ):
+            try:
+                from app.config import get_settings
+                settings = get_settings()
+                src_root = normalize_file_path(settings.source_root)
+                seen_r = set()
+                for cand in (settings.archive_root, settings.library_root):
+                    nr = normalize_file_path(cand)
+                    if nr and nr != "/" and nr != src_root and nr not in seen_r:
+                        seen_r.add(nr)
+                        self._archive_roots.append(nr)
+                self._cd2_ready = bool(
+                    self._archive_roots
+                    and (cd2_client is not None or (settings.cd2_url and settings.cd2_token))
+                )
+            except Exception:
+                self._cd2_ready = False
+
+    @property
+    def archive_enabled(self) -> bool:
+        return self._cd2_ready and bool(self._archive_roots)
+
+    async def close(self) -> None:
+        if self._owns_cd2 and self._cd2 is not None:
+            try:
+                client_inner = getattr(self._cd2, "_client", None)
+                if client_inner is not None and hasattr(client_inner, "aclose"):
+                    await client_inner.aclose()
+                elif hasattr(self._cd2, "close"):
+                    await self._cd2.close()
+            except Exception:
+                pass
+            self._cd2 = None
+            self._owns_cd2 = False
 
     async def get_mp_queue_tasks(self) -> tuple[bool, list[dict[str, Any]]]:
         """单轮共享读取 MoviePilot 实时整理队列，避免逐条目重复请求。"""
@@ -157,6 +253,50 @@ class _StorageProbeCache:
         parent = posixpath.dirname(norm) or "/"
         basename = posixpath.basename(norm)
         ok, entries, err = await self.list_dir(st_name, parent)
+        resolved_missing_dir = False
+
+        # 上游兼容修复：MoviePilot v2.15.6 /api/v1/storage/list 对尚不存在的子目录（如未创建的 Season 1）
+        # 因 StorageChain.list_files() 返回 None 触发 FastAPI 响应模型校验 HTTP 500。
+        # 向上回溯父目录：若祖先目录正常可读且确实不含该子目录，则证实“存储健康但目标子目录尚未创建”。
+        if not ok and _is_maybe_missing_dir_error(err):
+            curr = parent
+            missing_chain: list[str] = [parent]
+            for _ in range(4):
+                anc = posixpath.dirname(curr)
+                if not anc or anc == curr or anc == "/":
+                    break
+                child_name = posixpath.basename(curr)
+                anc_ok, anc_entries, anc_err = await self.list_dir(st_name, anc)
+                if anc_ok:
+                    child_exists = any(
+                        (str(e.get("name") or "") == child_name)
+                        or (posixpath.basename(normalize_file_path(e.get("path") or "")) == child_name)
+                        for e in anc_entries
+                    )
+                    if child_exists:
+                        # 子目录实际存在于父目录列表中，但其自身列目录报 500 -> 真实目录读取异常，保持 unhealthy
+                        break
+                    # 若命中的祖先本身也是空目录（如空的剧集根目录），再向上核验一层确认挂载点未离线（R31）
+                    anc_verified = bool(anc_entries)
+                    if not anc_verified:
+                        gp = posixpath.dirname(anc)
+                        if gp and gp != anc and gp != "/":
+                            gp_ok, _, _ = await self.list_dir(st_name, gp)
+                            anc_verified = gp_ok
+                        else:
+                            anc_verified = True
+                    if anc_verified:
+                        for miss_p in missing_chain:
+                            self._dir_cache[(st_name, miss_p)] = (True, [], "")
+                        ok, entries, err = True, [], ""
+                        resolved_missing_dir = True
+                    break
+                if _is_maybe_missing_dir_error(anc_err):
+                    missing_chain.append(anc)
+                    curr = anc
+                    continue
+                break
+
         if not ok:
             return {
                 "healthy": False,
@@ -179,7 +319,7 @@ class _StorageProbeCache:
                 break
 
         # 若当前父目录返回空，再向上探查一级确认存储本身未掉线（R31）
-        if hit is None and not entries:
+        if hit is None and not entries and not resolved_missing_dir:
             grandparent = posixpath.dirname(parent)
             if grandparent and grandparent != parent:
                 gp_ok, _, gp_err = await self.list_dir(st_name, grandparent)
@@ -266,6 +406,329 @@ class _StorageProbeCache:
                         "dest_size": dest_probe["size"],
                         "date": str(rec.get("date") or ""),
                     }
+        return {}
+
+    async def find_subsequent_failure(
+        self,
+        title: str,
+        src_path: str,
+        min_history_id: int,
+        submitted_at: datetime | None = None,
+    ) -> dict[str, Any]:
+        """查询提交整理后 MP 新产生的同源文件失败记录（例如后台 worker 秒级报 copy 失败）。"""
+        if not self.mp or not title or not hasattr(self.mp, "get_transfer_history_paginated"):
+            return {}
+        cache_key = title.strip()
+        if cache_key not in self._failure_history_cache:
+            try:
+                res = await self.mp.get_transfer_history_paginated(status=False, title=cache_key, page=1, count=50)
+                self._failure_history_cache[cache_key] = res.get("list", [])
+            except Exception as exc:
+                log.debug("查询后续失败历史异常 (%s): %s", cache_key, exc)
+                self._failure_history_cache[cache_key] = []
+
+        norm_src = normalize_file_path(src_path)
+        sub_epoch: float | None = None
+        if submitted_at is not None:
+            sub_dt = submitted_at.replace(tzinfo=timezone.utc) if submitted_at.tzinfo is None else submitted_at
+            sub_epoch = sub_dt.timestamp() - 5.0
+
+        best: dict[str, Any] = {}
+        for rec in self._failure_history_cache[cache_key]:
+            rec_id = int(rec.get("id") or 0)
+            rec_src = normalize_file_path(rec.get("src") or (rec.get("src_fileitem") or {}).get("path") or "")
+            if not norm_src or rec_src != norm_src:
+                continue
+            is_newer_id = min_history_id > 0 and rec_id > min_history_id
+            is_after_submit = False
+            rec_date_str = str(rec.get("date") or "").strip()
+            if not is_newer_id and sub_epoch is not None and rec_date_str:
+                try:
+                    local_tz = datetime.now().astimezone().tzinfo
+                    parsed_dt = datetime.strptime(rec_date_str[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=local_tz)
+                    is_after_submit = parsed_dt.timestamp() >= sub_epoch
+                except Exception:
+                    is_after_submit = False
+            if not (is_newer_id or is_after_submit):
+                continue
+            if not best or rec_id > int(best.get("history_id") or 0):
+                best = {
+                    "history_id": rec_id,
+                    "errmsg": extract_raw_error(rec) or "MoviePilot 整理失败",
+                    "date": rec_date_str,
+                }
+        return best
+
+    async def _list_cd2_dir(self, dir_path: str) -> tuple[bool, list[dict[str, Any]]]:
+        norm = normalize_file_path(dir_path)
+        if not norm or not self.archive_enabled:
+            return False, []
+        if norm in self._cd2_dir_cache:
+            return self._cd2_dir_cache[norm]
+        if self._cd2 is None:
+            try:
+                from app.clients.clouddrive2 import CloudDrive2Client
+                self._cd2 = CloudDrive2Client()
+                self._owns_cd2 = True
+            except Exception as exc:
+                log.debug("初始化 CloudDrive2Client 失败: %s", exc)
+                self._cd2_ready = False
+                return False, []
+        try:
+            rows = await self._cd2.list_files(norm)
+            res = (True, rows if isinstance(rows, list) else [])
+        except Exception as exc:
+            log.debug("CD2 归档目录探测未命中 (%s): %s", norm, exc)
+            res = (False, [])
+        self._cd2_dir_cache[norm] = res
+        return res
+
+    async def _get_archive_work_index(self, arc_root: str, media_type: str) -> dict[str, Any]:
+        idx_key = (arc_root, "movie" if media_type == "movie" else "tv")
+        if idx_key in self._archive_index_cache:
+            return self._archive_index_cache[idx_key]
+
+        by_tmdb: dict[int, list[dict[str, Any]]] = {}
+        by_title: dict[str, list[dict[str, Any]]] = {}
+        ok_root, top_entries = await self._list_cd2_dir(arc_root)
+        if not ok_root:
+            empty_idx = {"by_tmdb": by_tmdb, "by_title": by_title}
+            self._archive_index_cache[idx_key] = empty_idx
+            return empty_idx
+
+        top_dirs = [e for e in top_entries if e.get("isDirectory")]
+        if media_type == "movie":
+            type_dirs = [d for d in top_dirs if any(k in str(d.get("name") or "").lower() for k in ("电影", "动画电影", "movie"))]
+            if not type_dirs:
+                type_dirs = [d for d in top_dirs if not any(k in str(d.get("name") or "").lower() for k in ("电视剧", "剧集", "综艺", "tv"))]
+        else:
+            type_dirs = [
+                d for d in top_dirs
+                if any(k in str(d.get("name") or "").lower() for k in ("电视剧", "剧集", "动漫", "番剧", "综艺", "纪录片", "动画", "tv", "anime", "show"))
+            ]
+
+        work_dirs: list[dict[str, Any]] = []
+        cat_dirs: list[str] = []
+        for td in type_dirs:
+            ok_td, children = await self._list_cd2_dir(str(td.get("path") or f"{arc_root}/{td.get('name')}"))
+            if not ok_td:
+                continue
+            for ch in children:
+                if not ch.get("isDirectory"):
+                    continue
+                cname = str(ch.get("name") or "")
+                cpath = normalize_file_path(ch.get("path") or "")
+                if _TMDB_TAG_RE.search(cname) or _YEAR_TAG_RE.search(cname):
+                    work_dirs.append(ch)
+                elif cpath:
+                    cat_dirs.append(cpath)
+
+        if cat_dirs:
+            sem = asyncio.Semaphore(4)
+
+            async def _fetch_cat(p: str) -> list[dict[str, Any]]:
+                async with sem:
+                    ok_c, rows = await self._list_cd2_dir(p)
+                    return [r for r in rows if r.get("isDirectory")] if ok_c else []
+
+            nested_lists = await asyncio.gather(*(_fetch_cat(p) for p in cat_dirs))
+            for sub_list in nested_lists:
+                work_dirs.extend(sub_list)
+
+        seen_paths: set[str] = set()
+        for wd in work_dirs:
+            wpath = normalize_file_path(wd.get("path") or "")
+            wname = str(wd.get("name") or "")
+            if not wpath or wpath in seen_paths:
+                continue
+            seen_paths.add(wpath)
+            m_tid = _TMDB_TAG_RE.search(wname)
+            tid_val = int(m_tid.group(1)) if m_tid else None
+            entry_info = {"name": wname, "path": wpath, "tmdb_id": tid_val}
+            if tid_val:
+                by_tmdb.setdefault(tid_val, []).append(entry_info)
+            tkey = _norm_title_key(wname)
+            if tkey:
+                by_title.setdefault(tkey, []).append(entry_info)
+
+        built = {"by_tmdb": by_tmdb, "by_title": by_title}
+        self._archive_index_cache[idx_key] = built
+        return built
+
+    def _verify_archive_dir_videos(
+        self,
+        dir_path: str,
+        entries: list[dict[str, Any]],
+        *,
+        media_type: str,
+        season_number: int | None,
+        episode_numbers: list[int],
+        part: str | None,
+        source_file_size: int,
+    ) -> dict[str, Any]:
+        min_bytes = max(
+            MIN_QUALIFIED_VIDEO_BYTES,
+            int(source_file_size * 0.25) if source_file_size > MIN_QUALIFIED_VIDEO_BYTES else MIN_QUALIFIED_VIDEO_BYTES,
+        )
+        videos = [
+            e for e in entries
+            if not e.get("isDirectory")
+            and posixpath.splitext(str(e.get("name") or ""))[1].lower() in VIDEO_EXTENSIONS
+            and int(e.get("size") or 0) >= min_bytes
+        ]
+        if not videos:
+            return {}
+
+        if media_type == "movie":
+            best_v = max(videos, key=lambda x: int(x.get("size") or 0))
+            return {
+                "verified": True,
+                "archive_path": normalize_file_path(best_v.get("path") or f"{dir_path}/{best_v.get('name')}"),
+                "archive_dir": normalize_file_path(dir_path),
+                "archive_size": int(best_v.get("size") or 0),
+            }
+
+        if season_number is None or not episode_numbers:
+            return {}
+
+        req_part = str(part or "").strip().casefold()
+        covered: dict[int, dict[str, Any]] = {}
+        for v in videos:
+            vname = str(v.get("name") or "")
+            e_snum, e_eps, e_part, _, _ = extract_season_and_episodes(vname, parent_path=dir_path)
+            if e_snum is not None and int(e_snum) != int(season_number):
+                continue
+            v_part = str(e_part or "").strip().casefold()
+            if req_part and v_part != req_part:
+                continue
+            if not req_part and v_part:
+                # 源文件为完整单集时，不用分段残片充当整集完备证据
+                continue
+            for ep in e_eps:
+                prev = covered.get(int(ep))
+                if prev is None or int(v.get("size") or 0) > int(prev.get("size") or 0):
+                    covered[int(ep)] = v
+
+        needed = [int(ep) for ep in dict.fromkeys(episode_numbers)]
+        if needed and all(ep in covered for ep in needed):
+            primary = covered[needed[0]]
+            total_sz = sum(int(covered[ep].get("size") or 0) for ep in needed)
+            return {
+                "verified": True,
+                "archive_path": normalize_file_path(primary.get("path") or f"{dir_path}/{primary.get('name')}"),
+                "archive_dir": normalize_file_path(dir_path),
+                "archive_size": total_sz,
+            }
+        return {}
+
+    async def probe_archived_target(
+        self,
+        *,
+        media_type: str,
+        title: str,
+        tmdb_id: int | None,
+        season_number: int | None,
+        episode_numbers: list[int],
+        part: str | None = None,
+        source_file_size: int = 0,
+        dest_hint_path: str = "",
+    ) -> dict[str, Any]:
+        """跨库核查 CD2 归档库（如 nas.finish）是否已存在同作品同季集的合格视频。"""
+        if not self.archive_enabled:
+            return {}
+        if media_type != "movie" and (season_number is None or not episode_numbers):
+            return {}
+        if media_type == "movie" and not tmdb_id and not str(title or "").strip():
+            return {}
+
+        # 1. 快速路径：若已有 MP 目标路径提示，直接映射相对媒体子路径到归档库探测
+        norm_hint = normalize_file_path(dest_hint_path)
+        if norm_hint:
+            hint_dir = posixpath.dirname(norm_hint) if posixpath.splitext(posixpath.basename(norm_hint))[1] else norm_hint
+            m_sub = _LIBRARY_SUBPATH_RE.search(hint_dir)
+            if m_sub:
+                rel_sub = m_sub.group(1).lstrip("/")
+                for arc_root in self._archive_roots:
+                    cand_dir = normalize_file_path(f"{arc_root}/{rel_sub}")
+                    # 若提供了 tmdb_id，确保映射目录无冲突的 tmdbid 标签
+                    m_dir_tid = _TMDB_TAG_RE.search(cand_dir)
+                    if tmdb_id and m_dir_tid and int(m_dir_tid.group(1)) != int(tmdb_id):
+                        continue
+                    ok_d, entries = await self._list_cd2_dir(cand_dir)
+                    if ok_d and entries:
+                        hit = self._verify_archive_dir_videos(
+                            cand_dir,
+                            entries,
+                            media_type=media_type,
+                            season_number=season_number,
+                            episode_numbers=episode_numbers,
+                            part=part,
+                            source_file_size=source_file_size,
+                        )
+                        if hit.get("verified"):
+                            return hit
+
+        # 2. 索引回退路径：跨分类目录（如纪录片 vs 综艺）按 tmdb_id / 清洗剧名检索全部同名归档剧根
+        norm_t = _norm_title_key(title)
+        for arc_root in self._archive_roots:
+            idx = await self._get_archive_work_index(arc_root, media_type)
+            cand_works: list[dict[str, Any]] = []
+            seen_w: set[str] = set()
+            if tmdb_id and int(tmdb_id) > 0:
+                for w in idx["by_tmdb"].get(int(tmdb_id), []):
+                    if w["path"] not in seen_w:
+                        seen_w.add(w["path"])
+                        cand_works.append(w)
+                if norm_t:
+                    for w in idx["by_title"].get(norm_t, []):
+                        if w["tmdb_id"] is None and w["path"] not in seen_w:
+                            seen_w.add(w["path"])
+                            cand_works.append(w)
+            elif norm_t:
+                for w in idx["by_title"].get(norm_t, []):
+                    if w["path"] not in seen_w:
+                        seen_w.add(w["path"])
+                        cand_works.append(w)
+
+            for w in cand_works:
+                w_path = w["path"]
+                ok_w, w_entries = await self._list_cd2_dir(w_path)
+                if not ok_w or not w_entries:
+                    continue
+                if media_type == "movie":
+                    hit = self._verify_archive_dir_videos(
+                        w_path,
+                        w_entries,
+                        media_type="movie",
+                        season_number=None,
+                        episode_numbers=[],
+                        part=None,
+                        source_file_size=source_file_size,
+                    )
+                    if hit.get("verified"):
+                        return hit
+                else:
+                    for sub in w_entries:
+                        if not sub.get("isDirectory"):
+                            continue
+                        s_match = _match_season_dir_number(str(sub.get("name") or ""))
+                        if s_match != int(season_number):
+                            continue
+                        s_dir = normalize_file_path(sub.get("path") or f"{w_path}/{sub.get('name')}")
+                        ok_s, s_entries = await self._list_cd2_dir(s_dir)
+                        if not ok_s or not s_entries:
+                            continue
+                        hit = self._verify_archive_dir_videos(
+                            s_dir,
+                            s_entries,
+                            media_type=media_type,
+                            season_number=season_number,
+                            episode_numbers=episode_numbers,
+                            part=part,
+                            source_file_size=source_file_size,
+                        )
+                        if hit.get("verified"):
+                            return hit
         return {}
 
 
@@ -599,6 +1062,37 @@ async def _diagnose_record_with_probe(
         failed_storage=failed_storage,
         failed_dir=failed_dir,
     )
+
+    # 5. 跨库归档核查：若源存储健康且尚未结案，核查 CD2 归档库（如 nas.finish）是否已完备入库
+    if storage_healthy and diag["status"] != "resolved" and probe_cache.archive_enabled:
+        arch_hit = await probe_cache.probe_archived_target(
+            media_type=diag["media_type"],
+            title=diag["title"],
+            tmdb_id=diag["tmdb_id"],
+            season_number=diag["season_number"],
+            episode_numbers=diag["episode_numbers"],
+            part=diag["part"],
+            source_file_size=int(src_probe["size"] or 0),
+            dest_hint_path=dest_path,
+        )
+        if arch_hit.get("verified"):
+            diag = diagnose_failure_record(
+                rec,
+                source_exists=bool(src_probe["exists"]),
+                target_exists=bool(dest_probe["exists"]),
+                target_file_size=int(dest_probe["size"] or 0),
+                source_file_size=int(src_probe["size"] or 0),
+                storage_healthy=storage_healthy,
+                storage_error=storage_error,
+                active_rules=active_rules,
+                dest_dir_sample=posixpath.dirname(dest_path) if dest_path else None,
+                subsequent_success=subsequent_success,
+                companion_subtitles=subs,
+                failed_storage=failed_storage,
+                failed_dir=failed_dir,
+                archived_target=arch_hit,
+            )
+
     return diag, src_probe
 
 
@@ -934,14 +1428,24 @@ async def scan_new_failures(
         )
         item = item_res.scalar_one_or_none()
 
-        # 已保护或正在提交/核验中的条目只追加历史 ID，不覆盖状态
+        # 已保护或正在提交/核验中的条目只追加历史 ID，并记录提交后新失败供核验器即时回流
         if item and (item.is_protected or item.status in ("submitted", "verifying")):
             existing_ids = json.loads(item.mp_history_ids_json or "[]")
             if rec_id not in existing_ids:
+                prev_hid = int(item.latest_history_id or 0)
                 existing_ids.append(rec_id)
                 item.mp_history_ids_json = json.dumps(existing_ids, ensure_ascii=False)
-                item.latest_history_id = max(item.latest_history_id, rec_id)
-                item.raw_error = extract_raw_error(rec) or item.raw_error
+                item.latest_history_id = max(prev_hid, rec_id)
+                new_err = extract_raw_error(rec)
+                item.raw_error = new_err or item.raw_error
+                if item.status in ("submitted", "verifying") and rec_id > prev_hid:
+                    ver_obj = json.loads(item.verification_json or "{}")
+                    ver_obj["post_submit_failure"] = {
+                        "history_id": rec_id,
+                        "errmsg": new_err or "MoviePilot 整理失败",
+                        "date": str(rec.get("date") or ""),
+                    }
+                    item.verification_json = json.dumps(ver_obj, ensure_ascii=False)
                 item.updated_at = _utc_now()
                 updated_count += 1
             continue
@@ -1065,6 +1569,7 @@ async def scan_new_failures(
     baseline.last_scan_truncated = backfill_active
     baseline.last_scan_summary_json = json.dumps(scan_summary, ensure_ascii=False)
     await db.commit()
+    await probe_cache.close()
 
     return {
         "status": "success",
@@ -1106,7 +1611,10 @@ async def recheck_single_item(
         "date": item.mp_date,
         "errmsg": item.raw_error,
     }
-    diag, src_probe = await _diagnose_record_with_probe(rec, probe_cache, active_rules)
+    try:
+        diag, src_probe = await _diagnose_record_with_probe(rec, probe_cache, active_rules)
+    finally:
+        await probe_cache.close()
     if not item.is_protected:
         _apply_diag_to_item(item, diag, src_probe)
     else:
@@ -1283,7 +1791,21 @@ async def verify_repair_item(
     if item.status not in ("submitted", "verifying"):
         return {"ok": False, "status": item.status, "message": "仅已提交的整理任务可以核验落地"}
 
+    owns_cache = probe_cache is None
     probe_cache = probe_cache or _StorageProbeCache(mp_client)
+    try:
+        return await _verify_repair_item_impl(db, mp_client, item, probe_cache)
+    finally:
+        if owns_cache:
+            await probe_cache.close()
+
+
+async def _verify_repair_item_impl(
+    db: AsyncSession,
+    mp_client: MoviePilotClient,
+    item: TransferRepairItem,
+    probe_cache: _StorageProbeCache,
+) -> dict[str, Any]:
     evidence = json.loads(item.evidence_json or "{}")
     preview = json.loads(item.preview_json or "{}")
     plan = json.loads(item.plan_json or "{}")
@@ -1343,9 +1865,46 @@ async def verify_repair_item(
             await db.commit()
             return {"ok": False, "status": "verifying", "message": ver["note"]}
         entry_type = str((dest_probe.get("entry") or {}).get("type") or "file").lower()
+        ver.pop("note", None)
         if dest_probe["exists"] and entry_type != "dir" and dest_probe["size"] > MIN_QUALIFIED_VIDEO_BYTES:
             stages["target_landed"] = True
             ver["landed_size"] = dest_probe["size"]
+
+    # 2b. 若源库目标尚未落地，跨库核查 CD2 归档库（如 nas.finish）是否已存在同作品同季集完备视频
+    if not stages["target_landed"] and probe_cache.archive_enabled:
+        arch_hit = await probe_cache.probe_archived_target(
+            media_type=item.media_type or "tv",
+            title=item.title or item.mp_title or "",
+            tmdb_id=item.tmdb_id,
+            season_number=item.season_number,
+            episode_numbers=episodes_list,
+            part=item.part,
+            source_file_size=int(item.file_size or 0),
+            dest_hint_path=dest_path,
+        )
+        if arch_hit.get("verified"):
+            stages["target_landed"] = True
+            ver["stages"] = stages
+            ver["archived_verified"] = True
+            ver["archive_path"] = arch_hit["archive_path"]
+            ver["dest_path"] = arch_hit["archive_path"]
+            ver["landed_size"] = arch_hit["archive_size"]
+            ver["in_mp_queue"] = False
+            ver.pop("note", None)
+            ver.pop("post_submit_failure", None)
+            ver.pop("mp_task_state", None)
+            item.verification_json = json.dumps(ver, ensure_ascii=False)
+            item.target_path = arch_hit["archive_path"]
+            item.status = "resolved"
+            item.resolution_code = "already_archived_verified"
+            item.resolved_at = _utc_now()
+            item.main_block_reason = (
+                f"已核实归档库存在合格剧集 ({arch_hit['archive_path']})，"
+                "无需重复整理回源库，MediaFlow 已自动结案"
+            )
+            item.updated_at = _utc_now()
+            await db.commit()
+            return {"ok": True, "status": "resolved", "message": item.main_block_reason, "verification": ver}
 
     expected_subs = evidence.get("companion_subtitles") or []
     if stages["target_landed"] and expected_subs:
@@ -1369,6 +1928,8 @@ async def verify_repair_item(
 
     if stages["target_landed"]:
         ver["in_mp_queue"] = False
+        ver.pop("note", None)
+        ver.pop("post_submit_failure", None)
         ver.pop("mp_task_state", None)
         item.verification_json = json.dumps(ver, ensure_ascii=False)
         item.target_path = dest_path or item.target_path
@@ -1410,6 +1971,57 @@ async def verify_repair_item(
     submitted = item.submitted_at
     if submitted and submitted.tzinfo is None:
         submitted = submitted.replace(tzinfo=timezone.utc)
+
+    # 3. 若 MP 整理队列已无该任务，核查提交后 MP 是否写入了新的失败历史（如后台 worker 秒级报 copy 失败），即时退回待处理展现真实报错
+    if q_ok and in_mp_queue is False:
+        post_fail = ver.get("post_submit_failure") if isinstance(ver.get("post_submit_failure"), dict) else None
+        if not post_fail:
+            last_exec = json.loads(item.last_execution_json or "{}")
+            pre_submit_hid = int(last_exec.get("pre_submit_history_id") or item.latest_history_id or 0)
+            if pre_submit_hid > 0:
+                found_fail = await probe_cache.find_subsequent_failure(
+                    title=item.title or item.mp_title or "",
+                    src_path=item.source_path,
+                    min_history_id=pre_submit_hid,
+                    submitted_at=submitted,
+                )
+                if found_fail:
+                    post_fail = found_fail
+
+        if post_fail:
+            new_hid = int(post_fail.get("history_id") or 0)
+            err_text = str(post_fail.get("errmsg") or item.raw_error or "MoviePilot 整理失败").strip()
+            existing_ids = json.loads(item.mp_history_ids_json or "[]")
+            if new_hid > 0 and new_hid not in existing_ids:
+                existing_ids.append(new_hid)
+                item.mp_history_ids_json = json.dumps(existing_ids, ensure_ascii=False)
+            if new_hid > int(item.latest_history_id or 0):
+                item.latest_history_id = new_hid
+            item.raw_error = err_text
+            item.error_category = classify_error_category(err_text)
+            ver.pop("post_submit_failure", None)
+            ver.pop("note", None)
+            ver["last_post_submit_failure"] = post_fail
+            item.verification_json = json.dumps(ver, ensure_ascii=False)
+
+            baseline = await get_or_create_baseline(db, mp_client)
+            budget = max(1, int(baseline.retry_budget or 3))
+            item.retry_count = int(item.retry_count or 0) + 1
+            if item.error_category == "target_exists":
+                item.status = "conflict"
+                item.main_block_reason = f"MoviePilot 整理执行失败（同名冲突）：{err_text}"
+            elif item.retry_count >= budget:
+                item.status = "exhausted"
+                item.main_block_reason = f"MoviePilot 整理执行失败且已达重试上限 ({item.retry_count}/{budget})：{err_text}"
+            else:
+                delay_min = _RETRY_BACKOFF_MINUTES[min(item.retry_count - 1, len(_RETRY_BACKOFF_MINUTES) - 1)]
+                item.status = "waiting_environment"
+                item.next_retry_at = _utc_now() + timedelta(minutes=delay_min)
+                item.main_block_reason = f"MoviePilot 整理执行失败（已从核验退回待处理）：{err_text}"
+            item.updated_at = _utc_now()
+            await db.commit()
+            return {"ok": False, "status": item.status, "message": item.main_block_reason, "verification": ver}
+
     elapsed = (_utc_now() - submitted).total_seconds() if submitted else 0
     item.status = "verifying"
     if elapsed > 900 and not in_mp_queue:
@@ -1570,6 +2182,37 @@ async def execute_repair_plans(
                 item.updated_at = _utc_now()
                 results_map[item.id] = {"id": item.id, "ok": False, "reason": item.main_block_reason}
                 continue
+
+            # 提交前跨库核查归档库（如 nas.finish）：若该集已在归档库完备入库，直接结案免重复拷贝与 FUSE 脏缓存冲突
+            if probe_cache.archive_enabled:
+                arch_hit = await probe_cache.probe_archived_target(
+                    media_type=item.media_type or "tv",
+                    title=item.title or item.mp_title or "",
+                    tmdb_id=item.tmdb_id,
+                    season_number=item.season_number,
+                    episode_numbers=episodes,
+                    part=item.part,
+                    source_file_size=int(src_probe["size"] or item.file_size or 0),
+                    dest_hint_path=item.target_path or str(plan.get("target_path") or ""),
+                )
+                if arch_hit.get("verified"):
+                    item.target_path = arch_hit["archive_path"]
+                    item.status = "resolved"
+                    item.resolution_code = "already_archived_verified"
+                    item.resolved_at = _utc_now()
+                    item.main_block_reason = (
+                        f"提交前核实归档库已存在合格剧集 ({arch_hit['archive_path']})，"
+                        "自动核实结案（免重复拷贝）"
+                    )
+                    item.updated_at = _utc_now()
+                    results_map[item.id] = {
+                        "id": item.id,
+                        "ok": True,
+                        "status": "resolved",
+                        "verified": True,
+                        "message": item.main_block_reason,
+                    }
+                    continue
 
             parent_dir = posixpath.dirname(norm_src) or "/"
             cfg_key = (src_storage, parent_dir)
@@ -1741,13 +2384,19 @@ async def execute_repair_plans(
                 background=True,
                 allow_logid=True,
             )
+            pre_submit_hid = int(item.latest_history_id or 0)
             item.idempotency_key = idem_key
             item.status = "submitted"
             item.submitted_at = _utc_now()
             item.main_block_reason = "正在向 MoviePilot 整理队列提交任务..."
+            ver_clean = json.loads(item.verification_json or "{}")
+            ver_clean.pop("post_submit_failure", None)
+            ver_clean.pop("note", None)
+            item.verification_json = json.dumps(ver_clean, ensure_ascii=False)
             item.last_execution_json = json.dumps(
                 {
                     "idempotency_key": idem_key,
+                    "pre_submit_history_id": pre_submit_hid,
                     "submitted_at": item.submitted_at.isoformat(),
                     "payload": {k: v for k, v in exec_payload.items() if k != "fileitem"},
                 },
@@ -1789,7 +2438,9 @@ async def execute_repair_plans(
                 item.last_execution_json = json.dumps(
                     {
                         "idempotency_key": idem_key,
+                        "pre_submit_history_id": pre_submit_hid,
                         "submitted_at": item.submitted_at.isoformat() if item.submitted_at else None,
+                        "payload": {k: v for k, v in exec_payload.items() if k != "fileitem"},
                         "response": mp_res,
                     },
                     ensure_ascii=False,
@@ -1812,16 +2463,21 @@ async def execute_repair_plans(
         # ── 阶段 C：共享一次探测缓存完成入队初检 ──
         if submitted_items:
             verify_cache = _StorageProbeCache(mp_client)
-            for item in submitted_items:
-                verify_res = await verify_repair_item(db, mp_client, item.id, probe_cache=verify_cache)
-                results_map[item.id] = {
-                    "id": item.id,
-                    "ok": True,
-                    "status": verify_res.get("status", "verifying"),
-                    "verified": bool(verify_res.get("ok")),
-                    "message": verify_res.get("message") or "已提交 MoviePilot 整理队列，进入目标落地核验",
-                }
+            try:
+                for item in submitted_items:
+                    verify_res = await verify_repair_item(db, mp_client, item.id, probe_cache=verify_cache)
+                    results_map[item.id] = {
+                        "id": item.id,
+                        "ok": verify_res.get("status") in ("submitted", "verifying", "resolved"),
+                        "status": verify_res.get("status", "verifying"),
+                        "verified": bool(verify_res.get("ok")),
+                        "reason": verify_res.get("message") if verify_res.get("status") not in ("submitted", "verifying", "resolved") else None,
+                        "message": verify_res.get("message") or "已提交 MoviePilot 整理队列，进入目标落地核验",
+                    }
+            finally:
+                await verify_cache.close()
     finally:
+        await probe_cache.close()
         for p in locked_paths:
             _ACTIVE_REPAIR_PATHS.discard(p)
 
@@ -1867,8 +2523,8 @@ async def get_repair_summary(
     )
     counts = dict.fromkeys((
         "pending", "ready", "waiting_env", "needs_confirmation", "conflict", "executing",
-        "resolved_today", "resolved_total", "already_present_verified", "repaired_today",
-        "skipped", "protected", "exhausted",
+        "resolved_today", "resolved_total", "already_present_verified", "already_archived_verified",
+        "repaired_today", "skipped", "protected", "exhausted",
     ), 0)
     for st, res_code, total, today in res:
         if st in PENDING_STATUSES or st == "exhausted":
@@ -1882,8 +2538,10 @@ async def get_repair_summary(
         elif st == "resolved":
             counts["resolved_total"] += total
             counts["resolved_today"] += today
-            if res_code in ("already_present_verified", "superseded_by_success"):
+            if res_code in ("already_present_verified", "superseded_by_success", "already_archived_verified"):
                 counts["already_present_verified"] += today
+            if res_code == "already_archived_verified":
+                counts["already_archived_verified"] += today
             elif res_code == "repaired":
                 counts["repaired_today"] += today
 
@@ -2162,6 +2820,8 @@ async def restore_repair_item(
     db: AsyncSession,
     mp_client: MoviePilotClient | None,
     item_id: str,
+    *,
+    probe_cache: _StorageProbeCache | None = None,
 ) -> dict[str, Any]:
     """将已保护/已跳过/重试耗尽或脱离 MP 整理队列的卡滞条目恢复至待处理（保留用户已填季集参数）。"""
     item = await db.get(TransferRepairItem, item_id)
@@ -2170,63 +2830,135 @@ async def restore_repair_item(
     if item.status == "resolved":
         return {"ok": False, "status": "resolved", "message": "该条目已核实落地结案，无需恢复待处理"}
 
-    probe_cache = _StorageProbeCache(mp_client) if mp_client else None
-    if item.status in ("submitted", "verifying") and mp_client and probe_cache:
-        ver_res = await verify_repair_item(db, mp_client, item_id, probe_cache=probe_cache)
-        if ver_res.get("status") == "resolved":
-            return {"ok": True, "status": "resolved", "message": ver_res.get("message") or "目标文件已落地核实，自动结案"}
-        ver_data = ver_res.get("verification") or {}
-        if ver_data.get("in_mp_queue") is True:
-            return {
-                "ok": False,
-                "status": item.status,
-                "message": "该文件当前正在 MoviePilot 整理队列中排队或拷贝，请等待处理完成",
-            }
+    owns_cache = probe_cache is None and mp_client is not None
+    active_cache = probe_cache or (_StorageProbeCache(mp_client) if mp_client else None)
+    try:
+        if item.status in ("submitted", "verifying") and mp_client and active_cache:
+            ver_res = await verify_repair_item(db, mp_client, item_id, probe_cache=active_cache)
+            if ver_res.get("status") == "resolved":
+                return {"ok": True, "status": "resolved", "message": ver_res.get("message") or "目标文件已落地核实，自动结案"}
+            ver_data = ver_res.get("verification") or {}
+            if ver_data.get("in_mp_queue") is True:
+                return {
+                    "ok": False,
+                    "status": item.status,
+                    "message": "该文件当前正在 MoviePilot 整理队列中排队或拷贝，请等待处理完成",
+                }
 
-    item.is_protected = False
-    item.skip_reason = None
-    item.retry_count = 0
-    item.next_retry_at = None
+        item.is_protected = False
+        item.skip_reason = None
+        item.retry_count = 0
+        item.next_retry_at = None
 
-    plan = json.loads(item.plan_json or "{}")
-    episodes = json.loads(item.episode_numbers_json or "[]")
-    has_valid_params = bool(
-        item.title
-        and not plan.get("dest_cleanup_risk")
-        and (
-            item.media_type == "movie"
-            or (item.season_number is not None and (episodes or item.is_special))
+        plan = json.loads(item.plan_json or "{}")
+        episodes = json.loads(item.episode_numbers_json or "[]")
+        has_valid_params = bool(
+            item.title
+            and not plan.get("dest_cleanup_risk")
+            and (
+                item.media_type == "movie"
+                or (item.season_number is not None and (episodes or item.is_special))
+            )
         )
-    )
-    if has_valid_params:
-        if item.media_type != "movie":
-            plan["episode_detail"] = format_episode_detail(episodes)
-        plan["season_number"] = item.season_number
-        plan["episode_numbers"] = episodes
-        plan["safe_to_execute"] = True
-        plan["updated_at"] = _utc_now().isoformat()
-        item.plan_json = json.dumps(plan, ensure_ascii=False)
-        item.plan_hash = calculate_plan_hash(plan)
-        item.status = "ready"
-        ep_label = (
-            "电影"
-            if item.media_type == "movie"
-            else f"S{int(item.season_number):02d}E" + "-E".join(f"{int(e):02d}" for e in episodes)
-        )
-        item.main_block_reason = f"已恢复《{item.title}》{ep_label} 至待处理就绪状态，可直接执行整理"
+        if has_valid_params:
+            if item.media_type != "movie":
+                plan["episode_detail"] = format_episode_detail(episodes)
+            plan["season_number"] = item.season_number
+            plan["episode_numbers"] = episodes
+            plan["safe_to_execute"] = True
+            plan["updated_at"] = _utc_now().isoformat()
+            item.plan_json = json.dumps(plan, ensure_ascii=False)
+            item.plan_hash = calculate_plan_hash(plan)
+            item.status = "ready"
+            ep_label = (
+                "电影"
+                if item.media_type == "movie"
+                else f"S{int(item.season_number):02d}E" + "-E".join(f"{int(e):02d}" for e in episodes)
+            )
+            item.main_block_reason = f"已恢复《{item.title}》{ep_label} 至待处理就绪状态，可直接执行整理"
+            item.updated_at = _utc_now()
+            await db.commit()
+            return {"ok": True, "id": item.id, "status": item.status, "message": item.main_block_reason}
+
+        if mp_client:
+            await db.commit()
+            return await recheck_single_item(db, mp_client, item_id)
+
+        item.status = "needs_confirmation"
+        item.main_block_reason = "已解除搁置，请补充季集或作品信息后执行整理"
         item.updated_at = _utc_now()
         await db.commit()
         return {"ok": True, "id": item.id, "status": item.status, "message": item.main_block_reason}
+    finally:
+        if owns_cache and active_cache is not None:
+            await active_cache.close()
 
-    if mp_client:
-        await db.commit()
-        return await recheck_single_item(db, mp_client, item_id)
 
-    item.status = "needs_confirmation"
-    item.main_block_reason = "已解除搁置，请补充季集或作品信息后执行整理"
-    item.updated_at = _utc_now()
-    await db.commit()
-    return {"ok": True, "id": item.id, "status": item.status, "message": item.main_block_reason}
+async def restore_repair_items_batch(
+    db: AsyncSession,
+    mp_client: MoviePilotClient | None,
+    *,
+    item_ids: list[str] | None = None,
+    scope: str | None = None,
+) -> dict[str, Any]:
+    """批量恢复跳过/搁置记录或批量退回已脱离 MP 队列的卡滞核验项（共享单轮探测缓存）。"""
+    target_ids: list[str] = []
+    if item_ids:
+        target_ids = [str(x) for x in item_ids if str(x).strip()]
+    elif scope == "stalled_executing":
+        rows = (
+            await db.execute(
+                select(TransferRepairItem.id)
+                .where(TransferRepairItem.status.in_(["submitted", "verifying"]))
+                .order_by(TransferRepairItem.updated_at.asc())
+                .limit(100)
+            )
+        ).scalars().all()
+        target_ids = list(rows)
+    elif scope == "skipped_and_protected":
+        rows = (
+            await db.execute(
+                select(TransferRepairItem.id)
+                .where(TransferRepairItem.status.in_(["skipped", "protected"]))
+                .order_by(TransferRepairItem.updated_at.desc())
+                .limit(200)
+            )
+        ).scalars().all()
+        target_ids = list(rows)
+
+    if not target_ids:
+        return {"ok": True, "total": 0, "restored": 0, "resolved": 0, "busy": 0, "message": "当前没有需要批量恢复的条目"}
+
+    probe_cache = _StorageProbeCache(mp_client) if mp_client else None
+    restored_cnt = 0
+    resolved_cnt = 0
+    busy_cnt = 0
+    try:
+        for iid in target_ids:
+            r = await restore_repair_item(db, mp_client, iid, probe_cache=probe_cache)
+            if r.get("status") == "resolved":
+                resolved_cnt += 1
+            elif r.get("ok"):
+                restored_cnt += 1
+            else:
+                busy_cnt += 1
+    finally:
+        if probe_cache is not None:
+            await probe_cache.close()
+
+    parts = [f"恢复待处理 {restored_cnt} 项"]
+    if resolved_cnt:
+        parts.append(f"核实已入库自动结案 {resolved_cnt} 项")
+    if busy_cnt:
+        parts.append(f"队列运行中保留 {busy_cnt} 项")
+    return {
+        "ok": True,
+        "total": len(target_ids),
+        "restored": restored_cnt,
+        "resolved": resolved_cnt,
+        "busy": busy_cnt,
+        "message": "批量处理完成：" + "，".join(parts),
+    }
 
 
 async def scrape_repair_target(
@@ -2238,6 +2970,12 @@ async def scrape_repair_target(
     item = await db.get(TransferRepairItem, item_id)
     if not item:
         return {"ok": False, "message": "修复项不存在"}
+    if item.resolution_code == "already_archived_verified":
+        return {
+            "ok": True,
+            "already_archived": True,
+            "message": "该条目已在归档库完备入库，无需通过 MoviePilot 源库重复补刮削",
+        }
 
     ver = json.loads(item.verification_json or "{}")
     preview = json.loads(item.preview_json or "{}")
@@ -2324,10 +3062,16 @@ async def verify_inflight_items(
 
     probe_cache = _StorageProbeCache(mp_client)
     resolved_cnt = 0
-    for item_id in ids:
-        r = await verify_repair_item(db, mp_client, item_id, probe_cache=probe_cache)
-        if r.get("status") == "resolved":
-            resolved_cnt += 1
+    failed_back_cnt = 0
+    try:
+        for item_id in ids:
+            r = await verify_repair_item(db, mp_client, item_id, probe_cache=probe_cache)
+            if r.get("status") == "resolved":
+                resolved_cnt += 1
+            elif r.get("status") not in ("submitted", "verifying"):
+                failed_back_cnt += 1
+    finally:
+        await probe_cache.close()
 
     rem_res = await db.execute(
         select(func.count()).select_from(TransferRepairItem).where(
@@ -2335,7 +3079,12 @@ async def verify_inflight_items(
         )
     )
     remaining = int(rem_res.scalar() or 0)
-    return {"verified": len(ids), "resolved": resolved_cnt, "executing_remaining": remaining}
+    return {
+        "verified": len(ids),
+        "resolved": resolved_cnt,
+        "returned_to_pending": failed_back_cnt,
+        "executing_remaining": remaining,
+    }
 
 
 async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient) -> dict[str, Any]:
@@ -2351,9 +3100,12 @@ async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient
         .limit(20)
     )
     probe_cache = _StorageProbeCache(mp_client)
-    for (item_id,) in ver_res.all():
-        await verify_repair_item(db, mp_client, item_id, probe_cache=probe_cache)
-        tick_info["verified"] += 1
+    try:
+        for (item_id,) in ver_res.all():
+            await verify_repair_item(db, mp_client, item_id, probe_cache=probe_cache)
+            tick_info["verified"] += 1
+    finally:
+        await probe_cache.close()
 
     # 2. 达到扫描周期则执行增量扫描
     if baseline.is_enabled and baseline.baseline_status == "active":
