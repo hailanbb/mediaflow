@@ -1827,8 +1827,8 @@
         </div>
         <div class="flex items-center gap-2">
           <button onclick="startSubBatchAudit()" id="subAuditStartBtn" class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-1.5 shadow-sm transition">
-            <i class="fa-solid fa-play text-[10px]"></i>
-            <span>开始批量梳理</span>
+            <i class="fa-solid fa-rotate text-[10px]"></i>
+            <span>重新查询所选站点</span>
           </button>
           <button onclick="abortSubBatchAudit()" id="subAuditAbortBtn" class="hidden px-3 py-1.5 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 hover:bg-rose-200 font-semibold text-xs flex items-center gap-1.5 transition">
             <i class="fa-solid fa-stop text-[10px]"></i>
@@ -10770,6 +10770,10 @@
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-2 flex-shrink-0">
+            <button onclick="openStalledRecheckModal('${modeKey}')" ${count === 0 ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-bold transition shadow-sm flex items-center gap-1.5" title="无需重扫 CD2 全盘，直接按补缺站点配置重新查询过期或待核实条目的 PT 资源">
+              <i class="fa-solid fa-rotate text-[11px]"></i>
+              <span>重新查询所选站点${uncheckedCount > 0 ? ` (${uncheckedCount})` : ''}</span>
+            </button>
             <button onclick="openUnifiedGapFillModal()" ${count === 0 ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 text-white font-bold transition shadow-sm flex items-center gap-1.5" title="查看每部作品的搜索结果，可选择补缺或退订">
               <i class="fa-solid fa-cloud-arrow-down text-[11px]"></i>
               <span>查看站点结果 (${count})</span>
@@ -11064,7 +11068,10 @@
       } else if (s.clean_rule === 'active' && s.resource_status === 'skipped' && s.resource_reason) {
         resourceBoxHtml = `<div class="sub-res-none">ℹ️ 播期核验结论：${escapeHtml(s.resource_reason)}</div>`;
       } else if (['error', 'skipped', 'unchecked'].includes(s.resource_status) && s.resource_reason) {
-        resourceBoxHtml = `<div class="sub-res-none">本次站点查询未完成：${escapeHtml(s.resource_reason || '可稍后重新查询')}</div>`;
+        const inlineRecheckBtn = canSingleSubAuditGapFill(s)
+          ? `<button type="button" onclick="auditSingleSubGapFill(${s.id}, this)" class="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold transition inline-flex items-center gap-1 flex-shrink-0" title="仅对此作品按补缺站点配置实时重新检索资源"><i class="fa-solid fa-rotate text-[10px]"></i><span>重新查询所选站点</span></button>`
+          : '';
+        resourceBoxHtml = `<div class="sub-res-none flex flex-wrap items-center justify-between gap-2"><span>本次站点查询未完成：${escapeHtml(s.resource_reason || '可稍后重新查询')}</span>${inlineRecheckBtn}</div>`;
       }
 
       const cd2PathsHtml = _renderSubCd2PathsHtml(s.cd2_paths);
@@ -11107,7 +11114,7 @@
               ${s.resource_status === 'downloadable'
                 ? `<button onclick="pushSingleSubGapFill(${s.id})" class="sub-act-btn sub-act-dl" title="一键推送已搜出的补缺种子至 MoviePilot">📥 补缺下载</button>`
                 : (canSingleSubAuditGapFill(s)
-                    ? `<button onclick="auditSingleSubGapFill(${s.id}, this)" class="sub-act-btn sub-act-pause" title="按已播缺集实时搜寻 PT 站点合格补缺资源">🔍 查补缺源</button>`
+                    ? `<button onclick="auditSingleSubGapFill(${s.id}, this)" class="sub-act-btn sub-act-pause" title="按补缺站点设置实时检索此作品可用资源">${(s.resource_reason && (s.resource_reason.includes('过期') || s.resource_status === 'error')) ? '🔄 重查站点' : '🔍 查补缺源'}</button>`
                     : '')}
               ${s.state === 'R' ? `<button onclick="toggleSubStatus(${s.id}, 'S')" class="sub-act-btn sub-act-pause" title="置为暂停观察">暂停</button>` : `<button onclick="toggleSubStatus(${s.id}, 'R')" class="sub-act-btn sub-act-resume" title="恢复活跃追更">恢复</button>`}
               ${shouldSingleSubCleanupSource(s)
@@ -11349,8 +11356,12 @@
     }
 
     function canSingleSubAuditGapFill(s) {
-      if (!s || s.media_type !== 'tv') return false;
+      if (!s) return false;
       if (s.resource_status === 'downloadable' || s.resource_status === 'already_queued') return false;
+      if (s.media_type === 'movie') {
+        if (s.cd2_in_library || s.clean_rule === 'completed' || s.clean_rule === 'upcoming_protect') return false;
+        return ['zombie', 'douban_stale', 'active'].includes(s.clean_rule);
+      }
       if (!['active', 'stalled', 'zombie'].includes(s.clean_rule)) return false;
       return s.lack_episodes == null || Number(s.lack_episodes) > 0;
     }
@@ -11498,11 +11509,12 @@
     // ── 打开「批量补缺下载」确认弹窗（直接展示前面已通过 MoviePilot 搜寻好的站点资源） ──
     function openUnifiedGapFillModal(scopeMode = null) {
       const isProtectedScope = scopeMode === 'protected';
-      openSubBatchAuditModal(isProtectedScope ? 'active_partial' : null);
+      const defaultBkt = isProtectedScope ? 'active_partial' : (currentMediaTab === 'tv' ? 'partial_stalled' : 'old_zombie');
+      openSubBatchAuditModal(defaultBkt);
       const ctrlBar = document.getElementById('subAuditControlBar');
       if (ctrlBar) {
-        ctrlBar.classList.toggle('hidden', !isProtectedScope);
-        ctrlBar.classList.toggle('flex', isProtectedScope);
+        ctrlBar.classList.remove('hidden');
+        ctrlBar.classList.add('flex');
       }
       if (subAuditPollTimer) clearTimeout(subAuditPollTimer);
       subAuditPollTimer = null;
@@ -11549,6 +11561,21 @@
       openUnifiedGapFillModal('protected');
       const selEl = document.getElementById('subAuditBucketSelect');
       if (selEl && defaultBucket) selEl.value = defaultBucket;
+      updateAuditBottomButtons();
+    }
+
+    function openStalledRecheckModal(bucketKey) {
+      openUnifiedGapFillModal(null);
+      const selEl = document.getElementById('subAuditBucketSelect');
+      if (selEl && bucketKey) selEl.value = bucketKey;
+      const limitEl = document.getElementById('subAuditLimitSelect');
+      const unverifiedCnt = (currentSubAuditData?.unverified_items || []).length;
+      if (limitEl && unverifiedCnt > 40) {
+        limitEl.value = unverifiedCnt > 80 ? '200' : '80';
+      }
+      if (unverifiedCnt > 0) {
+        switchSubAuditResultTab('unverified');
+      }
       updateAuditBottomButtons();
     }
 

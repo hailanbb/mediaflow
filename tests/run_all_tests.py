@@ -20,6 +20,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.19 订阅删源孤儿多目录组免疫、实盘单目录自愈放行与过期站点资源一键重查验收", "cmd": [sys.executable, "tests/test_v2619_orphan_group_and_site_recheck.py"], "type": "python"},
     {"name": "v2.6.18 订阅治理衍生占号集数识别、单卡退订删源连删纯刮削剧根与活跃连载已播缺集补缺验收", "cmd": [sys.executable, "tests/test_v2618_subscription_variety_and_active_gap.py"], "type": "python"},
     {"name": "v2.6.17 媒体整理修复存储500溯源、CD2归档跨库核验、失败回流与批量交互验收", "cmd": [sys.executable, "tests/test_v2617_transfer_repair_archive_and_storage500.py"], "type": "python"},
     {"name": "v2.6.14 符合归档条件剧集全量移入归档库、源剧根自动清除与一键收尾验收", "cmd": [sys.executable, "tests/test_v2614_auto_archive_root_cleanup.py"], "type": "python"},

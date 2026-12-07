@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 import os
 from pathlib import Path
 import shutil
@@ -51,8 +52,7 @@ from app.services.subscription_service import (  # noqa: E402
 )
 
 
-def tearDownModule() -> None:
-    shutil.rmtree(_TMP_DIR, ignore_errors=True)
+atexit.register(lambda: shutil.rmtree(_TMP_DIR, ignore_errors=True))
 
 
 class TestV2618SubscriptionVarietyAndActiveGap(unittest.IsolatedAsyncioTestCase):

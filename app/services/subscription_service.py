@@ -1,7 +1,7 @@
 """订阅资源核查、状态管理与已确认源文件的可恢复清理。
 
 严格遵循：
-- 《MediaFlow剧集订阅智能清理需求与交互方案-v2.6.18.md》
+- 《MediaFlow剧集订阅智能清理需求与交互方案-v2.6.19.md》
 - 《MediaFlow电影订阅智能清理需求与交互方案-v2.6.2.md》
 """
 
@@ -18,10 +18,11 @@ from typing import Any
 from fastapi import HTTPException
 from sqlalchemy import select, update
 
-from app.clients.clouddrive2 import CloudDrive2Client
+from app.clients.clouddrive2 import CloudDrive2Client, GrpcError
 from app.clients.moviepilot import MoviePilotClient, parse_season_str
 from app.config import get_settings
 from app.core.directory_governance import (
+    extract_dir_tmdb_id,
     find_blocking_group_for_record,
     normalize_dir_path,
     resolve_category_key,
@@ -32,6 +33,7 @@ from app.core.subscription_cleaner import diagnose_subscription
 from app.models.directory_group import DirectoryGroup
 from app.models.operation import OperationLog
 from app.models.season import SeasonRecord
+from app.models.task import Task
 from app.core.auxiliary_inventory import is_ignorable_junk_or_scrape_temp, is_scrape_artwork_subdir
 from app.core.source_cleanup_assets import checked_listing
 from app.services.show_root_cleanup_service import is_active_download_temp_file
@@ -404,6 +406,115 @@ async def discover_source_season_entries(
     return list(unique.values())
 
 
+async def _group_still_conflicts_on_cd2(
+    disk: CloudDrive2Client | None,
+    group: DirectoryGroup,
+) -> bool:
+    """向 CD2 实时核验未确认目录组在网盘侧是否仍真实存在 >=2 个冲突目录（若其余异名/重复目录已被合并删除、仅剩唯一目录，则自动解除阻塞）。"""
+    if disk is None:
+        return True
+    try:
+        entries = json.loads(group.paths_json or "[]")
+    except Exception:
+        return True
+    if not isinstance(entries, list) or not entries:
+        return True
+
+    target_tid = str(group.tmdb_id or "").strip()
+    recorded_paths: set[str] = set()
+    parent_dirs: set[str] = set()
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        np = normalize_dir_path(e.get("norm_path") or e.get("path") or "")
+        if np:
+            recorded_paths.add(np)
+            pdir = posixpath.dirname(np)
+            if pdir and pdir != "/":
+                parent_dirs.add(pdir)
+
+    if not parent_dirs:
+        return True
+
+    live_dirs: set[str] = set()
+    for pdir in parent_dirs:
+        try:
+            listing = await disk.list_files(pdir, force_refresh=True)
+        except FileNotFoundError:
+            continue
+        except GrpcError as ge:
+            if ge.status == 5:
+                continue
+            return True
+        except Exception as err:
+            if "not found" in str(err).lower() or "不存在" in str(err):
+                continue
+            return True
+
+        if not isinstance(listing, list):
+            return True
+        for it in listing:
+            if not isinstance(it, dict) or not it.get("isDirectory"):
+                continue
+            it_name = str(it.get("name") or "")
+            it_path = normalize_dir_path(it.get("path") or f"{pdir}/{it_name}")
+            if (target_tid and extract_dir_tmdb_id(it_name) == target_tid) or (it_path in recorded_paths):
+                live_dirs.add(it_path)
+
+    return len(live_dirs) >= 2
+
+
+async def _find_live_blocking_group_for_cleanup(
+    db,
+    disk: CloudDrive2Client | None,
+    *,
+    tid: str,
+    show_path: str,
+    settings,
+    check_recs: list[SeasonRecord] | None = None,
+) -> DirectoryGroup | None:
+    """检查订阅退订删源是否受到【当前存活任务】且【CD2 实盘仍存在 >=2 个同作品目录冲突】的多目录组阻塞。"""
+    if not getattr(settings, "enable_multi_dir_governance", False):
+        return None
+
+    recs = check_recs or []
+    for cr in recs:
+        if cr.task_id and (await db.get(Task, cr.task_id)) is None:
+            continue
+        blocked_group = await find_blocking_group_for_record(
+            db, cr, cd2_client=disk, operation="subscription_cleanup"
+        )
+        if blocked_group is not None and await _group_still_conflicts_on_cd2(disk, blocked_group):
+            return blocked_group
+
+    if not recs and tid and tid.isdigit():
+        norm_show = normalize_dir_path(show_path)
+        cat_key = resolve_category_key(norm_show, settings.source_root, settings.archive_root)
+        active_groups = list(
+            await db.scalars(
+                select(DirectoryGroup).where(
+                    DirectoryGroup.tmdb_id == tid,
+                    DirectoryGroup.status == "pending_confirm",
+                    DirectoryGroup.task_id.in_(select(Task.id)),
+                )
+            )
+        )
+        for g in active_groups:
+            try:
+                g_entries = json.loads(g.paths_json or "[]")
+            except Exception:
+                g_entries = []
+            paths_in_group = {
+                normalize_dir_path(e.get("norm_path") or "")
+                for e in g_entries
+                if isinstance(e, dict)
+            }
+            if norm_show in paths_in_group or (cat_key and g.category_key == cat_key):
+                if await _group_still_conflicts_on_cd2(disk, g):
+                    return g
+    return None
+
+
 async def preview(db, mp, disk, sub_id, cleanup, record_id=None):
     sub = await subscription(mp, sub_id)
     if not sub:
@@ -442,17 +553,22 @@ async def preview(db, mp, disk, sub_id, cleanup, record_id=None):
         use_cd2_fallback = (not records) or (isinstance(record_id, str) and record_id.startswith("cd2:"))
         if not use_cd2_fallback:
             target_recs = [r for r in records if record_id is None or r.id == record_id]
-            for tr in target_recs:
-                blocked_group = await find_blocking_group_for_record(
-                    db, tr, cd2_client=disk, operation="subscription_cleanup"
+            settings = get_settings()
+            blocked_group = await _find_live_blocking_group_for_cleanup(
+                db,
+                disk,
+                tid=tid,
+                show_path=target_recs[0].show_path if target_recs else "",
+                settings=settings,
+                check_recs=target_recs,
+            )
+            if blocked_group is not None:
+                await db.commit()
+                raise HTTPException(
+                    409,
+                    f"存在未确认的{blocked_group.title or '同 ID 多目录组'}（TMDB {blocked_group.tmdb_id}），"
+                    f"已暂停退订联动清理：{blocked_group.invalidated_reason or '请先确认归档目标或标记有意共存'}",
                 )
-                if blocked_group is not None:
-                    await db.commit()
-                    raise HTTPException(
-                        409,
-                        f"存在未确认的{blocked_group.title or '同 ID 多目录组'}（TMDB {blocked_group.tmdb_id}），"
-                        f"已暂停退订联动清理：{blocked_group.invalidated_reason or '请先确认归档目标或标记有意共存'}",
-                    )
             paths = {r.season_path for r in target_recs}
             if len(paths) != 1:
                 raise HTTPException(409, "未定位到唯一源季目录，请先初检或明确选择该季记录")
@@ -475,24 +591,20 @@ async def preview(db, mp, disk, sub_id, cleanup, record_id=None):
                 raise HTTPException(409, "目标目录非明确的季子目录（拒绝定位整剧根目录），请先人工核对")
 
             settings = get_settings()
-            if settings.enable_multi_dir_governance:
-                norm_show = normalize_dir_path(posixpath.dirname(path))
-                cat_key = resolve_category_key(norm_show, settings.source_root, settings.archive_root)
-                groups = list(await db.scalars(select(DirectoryGroup).where(
-                    DirectoryGroup.tmdb_id == tid, DirectoryGroup.status == "pending_confirm"
-                )))
-                for g in groups:
-                    try:
-                        entries = json.loads(g.paths_json or "[]")
-                    except Exception:
-                        entries = []
-                    paths_in_group = {normalize_dir_path(e.get("norm_path") or "") for e in entries if isinstance(e, dict)}
-                    if norm_show in paths_in_group or (cat_key and g.category_key == cat_key):
-                        raise HTTPException(
-                            409,
-                            f"存在未确认的{g.title or '同 ID 多目录组'}（TMDB {g.tmdb_id}），"
-                            f"已暂停退订联动清理：{g.invalidated_reason or '请先确认归档目标或标记有意共存'}",
-                        )
+            blocked_group = await _find_live_blocking_group_for_cleanup(
+                db,
+                disk,
+                tid=tid,
+                show_path=posixpath.dirname(path),
+                settings=settings,
+                check_recs=None,
+            )
+            if blocked_group is not None:
+                raise HTTPException(
+                    409,
+                    f"存在未确认的{blocked_group.title or '同 ID 多目录组'}（TMDB {blocked_group.tmdb_id}），"
+                    f"已暂停退订联动清理：{blocked_group.invalidated_reason or '请先确认归档目标或标记有意共存'}",
+                )
             data["record_ids"] = []
         items = await disk.list_files(path, force_refresh=True)
         if any(f.get("isDirectory") for f in items):
@@ -633,9 +745,15 @@ async def execute(db, mp, disk, operation_id):
         if data["cleanup"] and data.get("media_type") != "movie":
             path = source_path(data["path"])
             check_recs = list(await db.scalars(select(SeasonRecord).where(SeasonRecord.season_path == path)))
-            for cr in check_recs:
-                blocked_group = await find_blocking_group_for_record(
-                    db, cr, cd2_client=disk, operation="subscription_cleanup"
+            if check_recs:
+                sub_tid, _ = identity(data.get("subscription") or {})
+                blocked_group = await _find_live_blocking_group_for_cleanup(
+                    db,
+                    disk,
+                    tid=sub_tid,
+                    show_path=posixpath.dirname(path),
+                    settings=get_settings(),
+                    check_recs=check_recs,
                 )
                 if blocked_group is not None:
                     op.status = "failed"
@@ -820,42 +938,25 @@ async def cleanup_subscription_source_season(
         }
 
     settings = get_settings()
-    # 多目录治理冲突保护
+    # 多目录治理冲突保护（仅校验存活任务且 CD2 实盘仍存在 >=2 个同作品冲突目录）
     check_recs = list(await db.scalars(select(SeasonRecord).where(SeasonRecord.season_path == path)))
-    for cr in check_recs:
-        blocked_group = await find_blocking_group_for_record(
-            db, cr, cd2_client=disk, operation="subscription_cleanup"
-        )
-        if blocked_group is not None:
-            return {
-                "status": "skipped",
-                "path": path,
-                "deleted_files": 0,
-                "season_dir_deleted": False,
-                "show_dir_deleted": False,
-                "reason": f"存在未确认的多目录冲突组（TMDB {blocked_group.tmdb_id}）",
-            }
-    if not check_recs and settings.enable_multi_dir_governance:
-        norm_show = normalize_dir_path(posixpath.dirname(path))
-        cat_key = resolve_category_key(norm_show, settings.source_root, settings.archive_root)
-        groups = list(await db.scalars(select(DirectoryGroup).where(
-            DirectoryGroup.tmdb_id == tid, DirectoryGroup.status == "pending_confirm"
-        )))
-        for g in groups:
-            try:
-                g_entries = json.loads(g.paths_json or "[]")
-            except Exception:
-                g_entries = []
-            paths_in_group = {normalize_dir_path(e.get("norm_path") or "") for e in g_entries if isinstance(e, dict)}
-            if norm_show in paths_in_group or (cat_key and g.category_key == cat_key):
-                return {
-                    "status": "skipped",
-                    "path": path,
-                    "deleted_files": 0,
-                    "season_dir_deleted": False,
-                    "show_dir_deleted": False,
-                    "reason": f"存在未确认的多目录冲突组（TMDB {g.tmdb_id}）",
-                }
+    blocked_group = await _find_live_blocking_group_for_cleanup(
+        db,
+        disk,
+        tid=tid,
+        show_path=posixpath.dirname(path),
+        settings=settings,
+        check_recs=check_recs or None,
+    )
+    if blocked_group is not None:
+        return {
+            "status": "skipped",
+            "path": path,
+            "deleted_files": 0,
+            "season_dir_deleted": False,
+            "show_dir_deleted": False,
+            "reason": f"存在未确认的多目录冲突组（TMDB {blocked_group.tmdb_id}）",
+        }
 
     try:
         items = await disk.list_files(path, force_refresh=True)

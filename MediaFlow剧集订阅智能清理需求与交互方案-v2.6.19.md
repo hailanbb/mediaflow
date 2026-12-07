@@ -1,10 +1,28 @@
 # MediaFlow「订阅清理」剧集智能治理需求与交互方案
 
-现行版本 `v2.6.18` · 2026-12-07。此前实盘记录与环境版本见下文各期核查日期。
+现行版本 `v2.6.19` · 2026-12-07。此前实盘记录与环境版本见下文各期核查日期。
 
-本文针对「MoviePilot 运维 → 订阅清理（剧集 / 电影）→ 电视剧」规范现行生效的诊断口径、CD2 实盘核验、独立占号衍生期识别、多维短剧识别、断更与活跃连载已播缺集联动补缺、异常特征治理、电视剧/电影独立分轨查询、单卡与批量差异化「仅退订 / 退订+删源（连删纯刮削剧根）」、CD2 实盘路径直出与批量补缺对齐规范。本次变更见「v2.6.18 运维交互」，历史演进见「v2.6.2 运维交互」与「v2.6.1 运维交互」，第 0 节记录此前已上线的基础行为；第 1 ~ 11 节完整保留 v2.5.39 原始实盘调研基线与长期自动治理远景作为参考。
+本文针对「MoviePilot 运维 → 订阅清理（剧集 / 电影）→ 电视剧」规范现行生效的诊断口径、CD2 实盘核验、独立占号衍生期识别、多维短剧识别、断更与活跃连载已播缺集联动补缺、过期站点资源免重扫一键重查、异常特征治理、电视剧/电影独立分轨查询、单卡与批量差异化「仅退订 / 退订+删源（连删纯刮削剧根且免疫历史孤儿目录组）」、CD2 实盘路径直出与批量补缺对齐规范。本次变更见「v2.6.19 运维交互」与「v2.6.18 运维交互」，历史演进见「v2.6.2 运维交互」与「v2.6.1 运维交互」，第 0 节记录此前已上线的基础行为；第 1 ~ 11 节完整保留 v2.5.39 原始实盘调研基线与长期自动治理远景作为参考。
 
 ---
+
+## v2.6.19 运维交互
+
+### 1. 退订删源免疫已删任务孤儿 `DirectoryGroup` 与 CD2 实盘单目录自愈放行
+
+针对历史已删初检任务遗留的孤儿 `DirectoryGroup` 记录（或历史异名/重复源目录在网盘侧早已合并移除，仅剩唯一现存目录）误阻断订阅「退订+删源」的假阳性问题：
+
+- **过滤孤儿任务目录组**：单条 `preview()`、单条 `execute()` 与批量 `cleanup_subscription_source_season()` 统一通过 `_find_live_blocking_group_for_cleanup` 校验多目录冲突门禁，**仅纳入 `task_id` 仍存在于当前 `tasks` 表的存活任务目录组**，彻底免疫已删历史任务的孤儿脏记录。
+- **CD2 实盘存活冲突复核**：即使在存活任务下命中 `pending_confirm` 目录组，先通过 CloudDrive2 强读组内父目录实时统计同 `[tmdbid=XXX]`（或组内记录路径）的现存目录数：
+  - 若其余异名/重复目录在网盘侧早已合并或删除（**实盘现存目录数 `<= 1`**），判定多目录冲突已在物理网盘自然消解，自动放行本次退订删源；
+  - 若实盘仍真实存在 **`>= 2` 个同作品冲突目录**（或 CD2 目录读取异常），则严格维持 `409` 安全拦截与 `0` 删源保护。
+
+### 2. 4 小时过期 / 待核实站点资源免重扫 CD2 的全场景「重新查询所选站点」入口
+
+当站点可下载或无资源缓存超过 4 小时有效期，卡片提示 `本次站点查询未完成：资源核验已过期，请重新查询所选站点` 时，提供无需重扫全盘 CD2 的直达重查能力：
+
+- **卡片过期提示栏内联一键重查 + 右侧操作钮**：在卡片 `本次站点查询未完成：...` 提示框右侧直接内联提供 **「🔄 重新查询所选站点」** 按钮，同时单卡操作区为剧集（`active / stalled / zombie`）与未入库电影（`zombie / douban_stale / active`）同步提供 **「🔄 重查站点 / 🔍 查补缺源」** 按钮，单点即可仅对该作品实时重查 PT 站点并原地刷新卡片。
+- **分类顶栏与站点结果弹窗批量重查**：在 `🟡 部分已下·断更` 与 `🟠 往年老片死种` 分类顶栏新增 **「🔄 重新查询所选站点 (N)」** 按钮（自动定位至 `待核实` 分页并根据待重查数量智能匹配单批上限），同时在「查看站点结果」弹窗顶部常驻开放重查控制条；后端 `start_batch_resource_audit` 对全部分桶自动将已过期/待核实/报错条目置顶优先检索。
 
 ## v2.6.18 运维交互
 
@@ -161,7 +179,7 @@
   - `POST /api/moviepilot/subscriptions/{sub_id}/gap-fill-audit`（单卡实时搜寻已播缺集补缺种子并更新统一缓存）
   - `POST /api/moviepilot/subscriptions/batch-gap-fill-push`（支持 `audit_id="unified"` 直接从持久化缓存一键推送补缺下载）
   - `POST /api/moviepilot/subscriptions/batch-delete`、`POST /api/moviepilot/subscriptions/batch-status`
-- **专项自动化验收**：[test_v2618_subscription_variety_and_active_gap.py](tests/test_v2618_subscription_variety_and_active_gap.py)（含《密室大逃脱 大神版》S07 16 文件占号衍生集识别、同季衍生视频删源与纯刮削源剧根连删、活跃连载按已播集筛查补缺与单卡查源）、[test_v2563_subscription_governance.py](tests/test_v2563_subscription_governance.py)、[test_v2540_subscription_cleaner.py](tests/test_v2540_subscription_cleaner.py)、[test_moviepilot.py](tests/test_moviepilot.py)、[audit_frontend.js](tests/audit_frontend.js)。
+- **专项自动化验收**：[test_v2619_orphan_group_and_site_recheck.py](tests/test_v2619_orphan_group_and_site_recheck.py)（含历史孤儿多目录组免疫、CD2 实盘单目录自愈放行与真实双目录 409 拦截、过期资源置顶重查与全入口按钮契约）、[test_v2618_subscription_variety_and_active_gap.py](tests/test_v2618_subscription_variety_and_active_gap.py)（含《密室大逃脱 大神版》S07 16 文件占号衍生集识别、同季衍生视频删源与纯刮削源剧根连删、活跃连载按已播集筛查补缺与单卡查源）、[test_v2563_subscription_governance.py](tests/test_v2563_subscription_governance.py)、[test_v2540_subscription_cleaner.py](tests/test_v2540_subscription_cleaner.py)、[test_moviepilot.py](tests/test_moviepilot.py)、[audit_frontend.js](tests/audit_frontend.js)。
 
 ---
 

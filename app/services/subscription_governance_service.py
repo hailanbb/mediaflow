@@ -1970,8 +1970,8 @@ async def start_batch_resource_audit(
             elif bucket == "never_downloaded" and diag.clean_rule in ("zombie", "douban_stale", "active") and diag.in_library_status != "in_library":
                 selected_subs.append(s)
 
-    if bucket in ("active_partial", "active_all") and not sub_id_set:
-        def _active_sort_key(raw_s: dict[str, Any]) -> tuple[int, int, int]:
+    if selected_subs and not sub_id_set:
+        def _audit_priority_sort_key(raw_s: dict[str, Any]) -> tuple[int, int, int]:
             d = diagnose_subscription(raw_s)
             cached = _lookup_item_in_resource_cache(
                 res_cache,
@@ -1981,12 +1981,13 @@ async def start_batch_resource_audit(
                 season=d.season,
             )
             c_status = (cached or {}).get("audit_status") or "unchecked"
-            already_checked_rank = 0 if c_status == "unchecked" else 1
+            # 优先重查已过期/未核实/报错的条目，再按 MP 计数领先与缺集规模排序
+            already_checked_rank = 0 if c_status in ("unchecked", "error", "skipped") else 1
             mp_ahead_rank = 0 if (d.mp_completed_episodes or 0) > (d.completed_episodes or 0) else 1
             lack_score = -(d.lack_episodes if (d.lack_episodes and d.lack_episodes != 99) else 0)
             return (already_checked_rank, mp_ahead_rank, lack_score)
 
-        selected_subs.sort(key=_active_sort_key)
+        selected_subs.sort(key=_audit_priority_sort_key)
 
     max_n = max(1, min(int(limit or 40), 250))
     selected_subs = selected_subs[:max_n]
