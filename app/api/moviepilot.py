@@ -136,7 +136,7 @@ class UnifiedSubscriptionQueryRequest(BaseModel):
 
 class BatchResourceAuditRequest(BaseModel):
     media_type: str = "tv"           # "tv" | "movie"
-    bucket: str = "partial_stalled"  # tv: "partial_stalled" | "never_downloaded" | "all_stalled" ; movie: "old_zombie" | "never_downloaded"
+    bucket: str = "partial_stalled"  # tv: "partial_stalled" | "never_downloaded" | "all_stalled" | "active_partial" | "active_all" ; movie: "old_zombie" | "never_downloaded"
     sub_ids: list[int] | None = None
     limit: int = 40
 
@@ -275,6 +275,20 @@ async def abort_subscription_batch_audit_endpoint(audit_id: str) -> dict:
     """优雅中止进行中的批量资源梳理任务，已扫出结果完整保留。"""
     from app.services.subscription_governance_service import abort_batch_resource_audit
     return abort_batch_resource_audit(audit_id)
+
+
+@router.post("/subscriptions/{sub_id}/gap-fill-audit")
+async def audit_single_subscription_gap_fill_endpoint(
+    sub_id: int,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """对单条订阅（含活跃连载已播缺集、断更或尚未入库）实时执行一次补缺站点选种筛查并更新缓存。"""
+    _check_mp_configured()
+    from app.services.subscription_governance_service import audit_single_subscription_live
+    res = await audit_single_subscription_live(db, sub_id)
+    if not res.get("ok") and "已不存在" in str(res.get("message") or ""):
+        raise HTTPException(404, res.get("message") or "订阅不存在")
+    return res
 
 
 @router.post("/subscriptions/batch-gap-fill-push")

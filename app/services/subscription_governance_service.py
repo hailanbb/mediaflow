@@ -446,6 +446,25 @@ def _recalculate_snapshot_stats(items: list[dict[str, Any]]) -> tuple[dict[str, 
             if x.get("clean_rule") == "stalled"
             and x.get("resource_status") not in (None, "", "unchecked")
         ),
+        "active_partial_gap": sum(
+            1
+            for x in tv_items
+            if x.get("clean_confidence") == "low"
+            and (x.get("current_episodes") or 0) > 0
+            and ((x.get("lack_episodes") or 0) > 0 or x.get("lack_episodes") is None)
+        ),
+        "active_downloadable": sum(
+            1
+            for x in tv_items
+            if x.get("clean_confidence") == "low"
+            and x.get("resource_status") == "downloadable"
+        ),
+        "active_checked": sum(
+            1
+            for x in tv_items
+            if x.get("clean_confidence") == "low"
+            and x.get("resource_status") not in (None, "", "unchecked")
+        ),
     }
 
     movie_stats = {
@@ -565,6 +584,7 @@ async def assemble_subscriptions_payload(
             "cd2_source_episodes": diag.cd2_source_episodes,
             "cd2_archive_episodes": diag.cd2_archive_episodes,
             "cd2_total_episodes": diag.cd2_total_episodes,
+            "cd2_video_file_count": s.get("cd2_video_file_count"),
             "cd2_paths": diag.cd2_paths,
             "mp_completed_episodes": diag.mp_completed_episodes,
             # v2.5.64 统一站点资源搜寻结果字段
@@ -621,6 +641,9 @@ async def get_cached_or_empty_subscriptions_payload(
             "partial_stalled_downloadable": 0,
             "partial_stalled_no_resource": 0,
             "partial_stalled_checked": 0,
+            "active_partial_gap": 0,
+            "active_downloadable": 0,
+            "active_checked": 0,
             "upcoming_protected": 0,
             "douban_stale": 0,
             "old_zombie": 0,
@@ -1058,41 +1081,102 @@ async def _audit_single_subscription_item(
                     return base_item
 
                 total_eps = diag.total_episodes or 0
-                if total_eps <= 0 or total_eps == 99:
+                is_ongoing_or_active = (
+                    diag.clean_rule in ("active", "airing_protect")
+                    or bool(sub.get("is_airing"))
+                    or (sub.get("season_finished") is False)
+                )
+                aired_target_eps: list[int] | None = None
+
+                if is_ongoing_or_active or total_eps <= 0 or total_eps == 99:
+                    ep_list = None
                     try:
                         s_det = await tmdb.get_season_detail(tid_num, sn)
                         ep_list = s_det.get("episodes") if isinstance(s_det, dict) else None
-                        if isinstance(ep_list, list) and ep_list:
-                            today_str = datetime.now().strftime("%Y-%m-%d")
-                            aired = [
+                    except Exception:
+                        ep_list = None
+
+                    if isinstance(ep_list, list) and ep_list:
+                        today_str = datetime.now().strftime("%Y-%m-%d")
+                        all_ep_nums = [
+                            int(e.get("episode_number"))
+                            for e in ep_list
+                            if isinstance(e, dict) and int(e.get("episode_number") or 0) > 0
+                        ]
+                        dated_eps = [
+                            e for e in ep_list
+                            if isinstance(e, dict)
+                            and int(e.get("episode_number") or 0) > 0
+                            and e.get("air_date")
+                        ]
+                        if dated_eps:
+                            aired = sorted({
                                 int(e.get("episode_number"))
-                                for e in ep_list
-                                if isinstance(e, dict)
-                                and e.get("episode_number")
-                                and (not e.get("air_date") or str(e.get("air_date")) <= today_str)
-                            ]
-                            if aired:
+                                for e in dated_eps
+                                if str(e.get("air_date"))[:10] <= today_str
+                            })
+                            if is_ongoing_or_active:
+                                if not aired:
+                                    base_item["audit_status"] = "skipped"
+                                    base_item["reason"] = "本季尚未开播（TMDB 分集播期均在未来），暂无需补缺"
+                                    return base_item
+                                aired_target_eps = aired
+                                if total_eps <= 0 or total_eps == 99:
+                                    total_eps = max(all_ep_nums) if all_ep_nums else max(aired)
+                                    base_item["total_episodes"] = total_eps
+                            elif aired and (total_eps <= 0 or total_eps == 99):
                                 total_eps = max(aired)
                                 base_item["total_episodes"] = total_eps
-                    except Exception:
-                        pass
+                        else:
+                            if is_ongoing_or_active:
+                                yr_ok = str(year or "").isdigit() and int(str(year)) < datetime.now().year
+                                if not (yr_ok and total_eps > 0 and total_eps != 99):
+                                    base_item["audit_status"] = "skipped"
+                                    base_item["reason"] = "TMDB 暂无分集播出日期，为避免误下未播集已暂缓自动搜种"
+                                    return base_item
+                            elif all_ep_nums and (total_eps <= 0 or total_eps == 99):
+                                total_eps = max(all_ep_nums)
+                                base_item["total_episodes"] = total_eps
+                    elif is_ongoing_or_active:
+                        cached_aired = sub.get("tmdb_aired_episodes")
+                        if isinstance(cached_aired, list) and cached_aired:
+                            aired_target_eps = sorted({int(x) for x in cached_aired if int(x) > 0})
+                            if total_eps <= 0 or total_eps == 99:
+                                total_eps = max(aired_target_eps)
+                                base_item["total_episodes"] = total_eps
+                        else:
+                            yr_ok = str(year or "").isdigit() and int(str(year)) < datetime.now().year
+                            if not (yr_ok and total_eps > 0 and total_eps != 99):
+                                base_item["audit_status"] = "skipped"
+                                base_item["reason"] = "未能获取分集播期证据，为防误推未播集暂缓补缺（可稍后重试）"
+                                return base_item
 
-                if total_eps <= 0 or total_eps == 99:
+                if (total_eps <= 0 or total_eps == 99) and not aired_target_eps:
                     base_item["audit_status"] = "skipped"
                     base_item["reason"] = "总集数未知或仍为 99 占位符，无法确定精准缺集号"
                     return base_item
 
                 owned_set = set(diag.cd2_episode_numbers or [])
                 if not owned_set and diag.completed_episodes and not diag.cd2_verified:
-                    owned_set = set(range(1, min(diag.completed_episodes, total_eps) + 1))
+                    bound_ep = total_eps if (total_eps > 0 and total_eps != 99) else (max(aired_target_eps) if aired_target_eps else diag.completed_episodes)
+                    owned_set = set(range(1, min(diag.completed_episodes, bound_ep) + 1))
 
-                missing_eps = [ep for ep in range(1, total_eps + 1) if ep not in owned_set]
-                base_item["missing_episodes"] = missing_eps
-
-                if not missing_eps:
-                    base_item["audit_status"] = "skipped"
-                    base_item["reason"] = f"本季 1–{total_eps} 集已全部齐备，无需补缺（可直接退订）"
-                    return base_item
+                if aired_target_eps is not None:
+                    missing_eps = [ep for ep in aired_target_eps if ep not in owned_set]
+                    base_item["missing_episodes"] = missing_eps
+                    if not missing_eps:
+                        base_item["audit_status"] = "skipped"
+                        base_item["reason"] = f"截至今日已播出的 {len(aired_target_eps)} 集在 CD2 均已收齐（其余集数待播），无需补缺"
+                        return base_item
+                    if total_eps <= 0 or total_eps == 99:
+                        total_eps = max(aired_target_eps)
+                else:
+                    missing_eps = [ep for ep in range(1, total_eps + 1) if ep not in owned_set]
+                    base_item["missing_episodes"] = missing_eps
+                    if not missing_eps:
+                        base_item["audit_status"] = "skipped"
+                        base_item["reason"] = f"本季 1–{total_eps} 集已全部齐备，无需补缺（可直接退订）"
+                        return base_item
 
                 raw, tv_keyword_fallback, tv_mp_media, tv_expected_titles, tv_eff_year = (
                     await _search_subscription_resources_with_fallback(
@@ -1717,6 +1801,7 @@ def get_batch_audit_status(audit_id: str) -> dict[str, Any] | None:
     return {
         "audit_id": job["audit_id"],
         "media_type": job["media_type"],
+        "bucket": job.get("bucket", ""),
         "status": job["status"],
         "aborted": job["aborted"],
         "total": job["total"],
@@ -1843,6 +1928,7 @@ async def start_batch_resource_audit(
         await mp.close()
 
     enriched_subs, _ = await enrich_subscriptions_with_cd2_and_cache(db, raw_subs)
+    res_cache = await load_resource_audit_cache(db)
 
     selected_subs: list[dict[str, Any]] = []
     sub_id_set = set(sub_ids or [])
@@ -1863,13 +1949,46 @@ async def start_batch_resource_audit(
                 selected_subs.append(s)
             elif bucket == "all_stalled" and diag.clean_rule in ("stalled", "zombie"):
                 selected_subs.append(s)
+            elif (
+                bucket == "active_partial"
+                and diag.clean_confidence == "low"
+                and diag.clean_rule != "airing_protect"
+                and diag.completed_episodes > 0
+                and (diag.lack_episodes is None or diag.lack_episodes > 0)
+            ):
+                selected_subs.append(s)
+            elif (
+                bucket == "active_all"
+                and diag.clean_confidence == "low"
+                and diag.clean_rule != "airing_protect"
+                and (diag.lack_episodes is None or diag.lack_episodes > 0)
+            ):
+                selected_subs.append(s)
         else:
             if bucket in ("old_zombie", "all_stalled") and diag.clean_rule in ("zombie", "douban_stale"):
                 selected_subs.append(s)
             elif bucket == "never_downloaded" and diag.clean_rule in ("zombie", "douban_stale", "active") and diag.in_library_status != "in_library":
                 selected_subs.append(s)
 
-    max_n = max(1, min(int(limit or 40), 100))
+    if bucket in ("active_partial", "active_all") and not sub_id_set:
+        def _active_sort_key(raw_s: dict[str, Any]) -> tuple[int, int, int]:
+            d = diagnose_subscription(raw_s)
+            cached = _lookup_item_in_resource_cache(
+                res_cache,
+                sub_id=d.sub_id,
+                media_type=d.media_type,
+                tmdb_id=raw_s.get("tmdbid") or raw_s.get("tmdb_id"),
+                season=d.season,
+            )
+            c_status = (cached or {}).get("audit_status") or "unchecked"
+            already_checked_rank = 0 if c_status == "unchecked" else 1
+            mp_ahead_rank = 0 if (d.mp_completed_episodes or 0) > (d.completed_episodes or 0) else 1
+            lack_score = -(d.lack_episodes if (d.lack_episodes and d.lack_episodes != 99) else 0)
+            return (already_checked_rank, mp_ahead_rank, lack_score)
+
+        selected_subs.sort(key=_active_sort_key)
+
+    max_n = max(1, min(int(limit or 40), 250))
     selected_subs = selected_subs[:max_n]
 
     audit_id = f"sa-{uuid.uuid4().hex[:10]}"
@@ -1896,6 +2015,74 @@ async def start_batch_resource_audit(
         )
 
     return get_batch_audit_status(audit_id) or {"audit_id": audit_id, "status": "completed", "total": 0}
+
+
+async def audit_single_subscription_live(
+    db: AsyncSession,
+    sub_id: int,
+) -> dict[str, Any]:
+    """针对单条订阅（含活跃连载、断更或零进度）实时执行一次补缺选种引擎筛查，并同步写回统一站点缓存。"""
+    settings = get_settings()
+    min_seeders = max(1, int(getattr(settings, "gap_fill_min_seeders", 2) or 2))
+    tier_ratio = float(getattr(settings, "gap_fill_seeder_tier_ratio", 0.10) or 0.10)
+    min_slack = max(1, int(getattr(settings, "gap_fill_min_seeder_slack", 1) or 1))
+    min_resolution = str(getattr(settings, "gap_fill_min_resolution", "") or "")
+    require_chinese = bool(getattr(settings, "gap_fill_require_chinese", False))
+
+    mp = MoviePilotClient()
+    tmdb = TMDBClient()
+    try:
+        raw_subs = await mp.list_subscriptions()
+        target_raw = next(
+            (s for s in raw_subs if int(s.get("id") or s.get("sub_id") or 0) == int(sub_id)),
+            None,
+        )
+        if not target_raw:
+            return {"ok": False, "audit_status": "error", "message": f"订阅 #{sub_id} 已不存在"}
+
+        enriched_list, _ = await enrich_subscriptions_with_cd2_and_cache(db, [target_raw])
+        sub = enriched_list[0]
+        cat = "anime" if _is_anime_subscription(sub) else "non_anime"
+        category_plans: dict[str, dict[str, Any]] = {}
+        try:
+            category_plans[cat] = await resolve_category_gap_fill_sites(db, mp, cat)
+        except Exception as exc:
+            category_plans[cat] = {"ready": False, "reason": f"站点规则解析失败: {exc}"}
+
+        active_downloads: list[dict[str, Any]] | None = None
+        try:
+            fetched = await mp.get_active_downloads()
+            if isinstance(fetched, list):
+                active_downloads = fetched
+        except Exception as q_err:
+            log.warning("单条查源获取 MP 下载队列失败: %s", q_err)
+
+        res_item = await _audit_single_subscription_item(
+            sub,
+            mp=mp,
+            tmdb=tmdb,
+            category_plans=category_plans,
+            active_downloads=active_downloads,
+            sem=asyncio.Semaphore(1),
+            is_aborted_fn=lambda: False,
+            min_seeders=min_seeders,
+            tier_ratio=tier_ratio,
+            min_slack=min_slack,
+            min_resolution=min_resolution,
+            require_chinese=require_chinese,
+        )
+        res_cache = await load_resource_audit_cache(db)
+        _store_item_in_resource_cache(res_cache, res_item)
+        await save_resource_audit_cache(db, res_cache)
+        sanitized = _sanitize_audit_item_for_response(res_item)
+        return {
+            "ok": True,
+            **sanitized,
+            "message": sanitized.get("plan_summary") or sanitized.get("reason") or "已完成站点资源核查",
+        }
+    finally:
+        await mp.close()
+        await tmdb.close()
 
 
 def _extract_payload_covered_episodes(

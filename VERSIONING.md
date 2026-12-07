@@ -1,5 +1,11 @@
 # MediaFlow 版本管理
 
+## v2.6.18 剧集订阅 CD2 占号衍生集对齐、单卡退订删源连删纯刮削剧根与活跃连载已播缺集补缺闭环（2026-12-07）
+
+- **CD2 实盘集数纳入独立占号正片级衍生期并透出视频文件总数**　定位《密室大逃脱 大神版 (2019) `[tmdbid=109096]`》S07 实盘含 16 个 `.mp4` 视频（覆盖 12 个集号，仅缺 `E04`、`E14`）却被报为 `10 / 14 集` 且重复检索 `E09`、`E11` 的根因：`subscription_cd2_index._scan_season_episodes` 硬过滤了所有 `parsed.is_extra` 视频，遗漏了独立占号的 `会员Plus`（`S07E09.Plus`、`S07E11.Plus`）。现对齐初检与分段引擎 `is_slot_eligible_derivative` 口径，将独立占号的 `会员Plus / 加更 / 纯享 / 超前` 等正片级衍生期计入已收录集数（严格排除 `Trailer / Preview / Clip / Tape` 预告短切片与 `SP / OVA` 特别篇），并在快照与卡片中同步透出 `cd2_video_file_count`（当视频文件数大于去重集数时展示 `· 共N个视频` 提示）。
+- **单卡差异化「取消订阅+删源」与纯刮削源剧集根目录自动连删**　将电视剧 `🟡 部分已下·断更`、`⚫ 尚未入库`、`🟣 疑似短剧`、`⚠️ 异常特征` 四类条目的单卡操作按钮升级为「取消订阅+删源」（源端无残留文件或仅在归档库时自动安全降级为仅退订；`🟢 全季完结` 与所有电影订阅严格保持「取消订阅」仅退订不删文件）。修复单条删源预览遇到同季 `彩蛋 / 会员Plus` 误抛 `409` 的问题（仅拦截跨季视频），并升级单条与批量共用的 `_finish_source_directories`：删空目标季目录后，若源端剧集根目录下无其他季目录、零视频/字幕/STRM/下载临时文件，仅剩 `tvshow.nfo`、`poster.jpg`、`fanart.jpg` 等标准刮削资产或 `.actors / extrafanart` 纯图片附属目录，自动逐项清掉残留刮削文件、彻底删除源端剧集根目录并强制刷新 CD2 父目录，同时剔除 `sub_cd2_inventory_v1` 已删源路径；多季并存或含未知文件时严格留源保护。
+- **「🔵 活跃连载」按需筛查已播缺集资源与单卡即时查源补缺（仅补缺、禁批量退订）**　在不改变活跃连载「锁定防退订」红线的前提下，为 `🔵 活跃连载` 页签补齐子筛选（`全部 / 已下部分·可查缺集 / 🎯 有源可补缺 / 0集待播或待下`）、「筛查已播缺集资源」与「批量补缺下载」入口，并新增单卡实时查源接口 `POST /api/moviepilot/subscriptions/{sub_id}/gap-fill-audit`（卡片 `🔍 查补缺源`）。`start_batch_resource_audit` 新增 `active_partial` / `active_all` 梳理桶（未检查条目与 MP 计数领先条目优先），`_audit_single_subscription_item` 强制结合 TMDB 分集播期仅检索截至今日已播出且 CD2 缺失的集号，已追平最新播期的剧集零站点请求直接跳过，且资源梳理弹窗在 `active_*` 模式下严格隐藏并拦截批量退订操作。新增 `tests/test_v2618_subscription_variety_and_active_gap.py` 并纳入 `tests/run_all_tests.py`，全套隔离回归与静态 DOM 审计 100% 通过；升级《MediaFlow剧集订阅智能清理需求与交互方案》至 `v2.6.18`。
+
 ## v2.6.17 媒体整理修复存储 `HTTP 500` 父级溯源、CD2 归档库跨库完备核验、提交后新失败即时回流与丝滑批量交互（2026-12-06）
 
 - **兼容上游 MoviePilot `storage/list` 未建子目录 `HTTP 500` 并精准区分真实存储故障**　定位核验报错 `HTTPStatusError: MoviePilot HTTP 500 (/api/v1/storage/list): Internal Server Error` 的上游根因：MoviePilot `v2.15.6` 对尚未创建的目标子目录（如 `Season 1` / `Season 3`）因 `StorageChain.list_files()` 返回 `None` 触发 FastAPI 响应模型校验抛出 `HTTP 500`。现升级 `_StorageProbeCache.probe_file` 自动向上回溯最多 4 级父目录：当祖先目录可读且确实不含该子目录时，证实存储健康但目标子目录尚未创建并写入目录缓存（同季后续集数零额外请求）；若子目录实际存在于父目录却读取报错或整条祖先链不可读，则维持 `waiting_environment` 待核实拦截。

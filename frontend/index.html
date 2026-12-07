@@ -1810,11 +1810,11 @@
         <button onclick="closeModal('subBatchAuditModal')" class="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"><i class="fa-solid fa-xmark text-base"></i></button>
       </div>
 
-      <!-- 梳理参数与控制条（统一查询模式下默认隐藏，直接展示已搜寻到的可补缺资源） -->
-      <div class="hidden flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-xs flex-shrink-0">
+      <!-- 梳理参数与控制条（统一查询只读查看时默认隐藏；活跃连载/专项梳理时展示） -->
+      <div id="subAuditControlBar" class="hidden flex-col sm:flex-row sm:items-center justify-between gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-xs flex-shrink-0">
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold text-slate-600 dark:text-slate-300">梳理范围：</span>
-          <select id="subAuditBucketSelect" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-700 dark:text-slate-200">
+          <select id="subAuditBucketSelect" onchange="updateAuditBottomButtons()" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-700 dark:text-slate-200">
             <!-- JS 根据 TV / Movie 动态填充 -->
           </select>
           <span class="font-semibold text-slate-600 dark:text-slate-300 ml-1">单批上限：</span>
@@ -1822,6 +1822,7 @@
             <option value="20">20 部（快速）</option>
             <option value="40" selected>40 部（推荐）</option>
             <option value="80">80 部（深度）</option>
+            <option value="200">200 部（全量）</option>
           </select>
         </div>
         <div class="flex items-center gap-2">
@@ -1877,7 +1878,7 @@
 
       <!-- 底部批处理操作 -->
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 flex-shrink-0">
-        <span class="text-[11px] text-slate-400">提示：补缺推送前会自动校验 MoviePilot 活跃队列防重；退订操作绝不删本地文件</span>
+        <span id="subAuditFooterHint" class="text-[11px] text-slate-400">提示：补缺推送前会自动校验 MoviePilot 活跃队列防重；退订操作绝不删本地文件</span>
         <div class="flex items-center justify-end gap-2">
           <button onclick="closeModal('subBatchAuditModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">关闭</button>
           <button onclick="executeAuditBatchGapFill()" id="subAuditPushGapFillBtn" class="hidden px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition">
@@ -10451,6 +10452,7 @@
           short_tv: [], low_quality: [], protected: [],
           low_quality_cleanable_count: 0,
           stalled_meta: { dl: [], noRes: [], queuedCount: 0, uncheckedCount: 0 },
+          active_meta: { partial: [], zero: [], dl: [], noRes: [], queuedCount: 0, skippedCount: 0, uncheckedCount: 0 },
         },
         movie: {
           all: [], safe: [], old_zombie: [], low_quality: [], upcoming: [],
@@ -10487,7 +10489,20 @@
             b.low_quality.push(s);
             if (!s.is_protected && s.clean_rule !== 'completed') b.low_quality_cleanable_count++;
           }
-          if (s.clean_confidence === 'low') b.protected.push(s);
+          if (s.clean_confidence === 'low') {
+            b.protected.push(s);
+            const curEp = Number(s.current_episodes ?? 0);
+            if (curEp > 0 && (s.lack_episodes == null || s.lack_episodes > 0) && s.clean_rule !== 'airing_protect') {
+              b.active_meta.partial.push(s);
+            } else if (curEp === 0) {
+              b.active_meta.zero.push(s);
+            }
+            if (s.resource_status === 'downloadable') b.active_meta.dl.push(s);
+            else if (_isNoResourceStatus(s.resource_status)) b.active_meta.noRes.push(s);
+            else if (s.resource_status === 'already_queued') b.active_meta.queuedCount++;
+            else if (s.resource_status === 'skipped') b.active_meta.skippedCount++;
+            else b.active_meta.uncheckedCount++;
+          }
         } else {
           const b = idx.movie;
           b.all.push(s);
@@ -10826,11 +10841,50 @@
         return;
       }
 
-      // 6. 🔵 活跃连载 (TV) / 🔵 待映预订保护 (Movie) -> 只读保护说明
-      if (f === 'protected' || f === 'upcoming') {
+      // 6. 🔵 活跃连载 (TV：锁定防退订 + 支持按需筛查已播缺集并补缺) / 🔵 待映预订保护 (Movie)
+      if (currentMediaTab === 'tv' && f === 'protected') {
+        const am = bucketScope ? bucketScope.active_meta : null;
+        const partialCount = am ? am.partial.length : categoryList.filter(s => (s.current_episodes || 0) > 0 && (s.lack_episodes == null || s.lack_episodes > 0)).length;
+        const zeroCount = am ? am.zero.length : categoryList.filter(s => (s.current_episodes || 0) === 0).length;
+        const dlCount = am ? am.dl.length : categoryList.filter(s => s.resource_status === 'downloadable').length;
+        const queuedCount = am ? am.queuedCount : categoryList.filter(s => s.resource_status === 'already_queued').length;
+        const skippedCount = am ? am.skippedCount : categoryList.filter(s => s.resource_status === 'skipped').length;
+
+        el.className = "px-4 py-3 rounded-xl text-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/60 text-blue-900 dark:text-blue-200";
+        el.innerHTML = `
+          <div class="space-y-1.5">
+            <div>
+              <i class="fa-solid fa-lock text-blue-500 mr-1"></i>
+              <span class="font-bold">🔵 活跃连载保护中（共 ${count} 部 · 自动锁定禁批量退订）：</span>
+              <span>已入库部分集数、可核查已播缺集 <b>${partialCount}</b> 部${dlCount > 0 ? ` · 已筛出可补缺 <b class="text-emerald-600 dark:text-emerald-400">${dlCount}</b> 部` : ''}${queuedCount > 0 ? ` · 已在下载队列 <b>${queuedCount}</b> 部` : ''}${skippedCount > 0 ? ` · 已追平待播 <b>${skippedCount}</b> 部` : ''}（严格按 TMDB 已播日期补缺，不碰未播集）。</span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="text-[11px] text-slate-500">快速筛选：</span>
+              <button onclick="switchStalledResourceSubFilter('all')" class="px-2 py-0.5 rounded text-[11px] font-semibold ${currentStalledResourceSubFilter === 'all' ? 'bg-blue-600 text-white' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'}">全部 (${count})</button>
+              <button onclick="switchStalledResourceSubFilter('active_partial')" class="px-2 py-0.5 rounded text-[11px] font-semibold ${currentStalledResourceSubFilter === 'active_partial' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800'}">已下部分·可查缺集 (${partialCount})</button>
+              <button onclick="switchStalledResourceSubFilter('downloadable')" class="px-2 py-0.5 rounded text-[11px] font-semibold ${currentStalledResourceSubFilter === 'downloadable' ? 'bg-emerald-600 text-white' : 'bg-white dark:bg-slate-800 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800'}">🎯 有源可补缺 (${dlCount})</button>
+              <button onclick="switchStalledResourceSubFilter('active_zero')" class="px-2 py-0.5 rounded text-[11px] font-semibold ${currentStalledResourceSubFilter === 'active_zero' ? 'bg-slate-700 text-white' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'}">0集待播/待下 (${zeroCount})</button>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 flex-shrink-0">
+            <button onclick="openActiveGapAuditModal('active_partial')" ${count === 0 ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-bold transition shadow-sm flex items-center gap-1.5" title="结合 TMDB 分集播期，批量筛查活跃连载中已播出但缺失的集数种子（仅补缺不退订）">
+              <i class="fa-solid fa-magnifying-glass-chart text-[11px]"></i>
+              <span>筛查已播缺集资源 (${partialCount})</span>
+            </button>
+            ${dlCount > 0 ? `
+            <button onclick="openUnifiedGapFillModal('protected')" class="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold transition shadow-sm flex items-center gap-1.5" title="查看已筛出的活跃连载补缺种子并一键推送 MoviePilot">
+              <i class="fa-solid fa-cloud-arrow-down text-[11px]"></i>
+              <span>批量补缺下载 (${dlCount})</span>
+            </button>` : ''}
+          </div>
+        `;
+        return;
+      }
+
+      if (f === 'upcoming') {
         el.className = "px-4 py-2.5 rounded-xl text-xs flex items-center justify-between gap-2 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/60 text-blue-800 dark:text-blue-200";
         el.innerHTML = `
-          <span><i class="fa-solid fa-lock text-blue-500 mr-1.5"></i><b>${f === 'protected' ? '🔵 活跃连载保护中' : '🔵 待映/新片窗口期保护中'}（共 ${count} 部）：</b>系统已自动锁定保护，不提供批量取消订阅按钮。</span>
+          <span><i class="fa-solid fa-lock text-blue-500 mr-1.5"></i><b>🔵 待映/新片窗口期保护中（共 ${count} 部）：</b>系统已自动锁定保护，不提供批量取消订阅按钮。</span>
         `;
         return;
       }
@@ -10956,18 +11010,25 @@
           const curEp = Number(s.current_episodes ?? 0);
           const srcEp = Number(s.cd2_source_episodes ?? 0);
           const archEp = Number(s.cd2_archive_episodes ?? 0);
+          const vidFiles = Number(s.cd2_video_file_count ?? 0);
           let epText = `${curEp} / ${s.total_episodes || '?'} 集`;
           if (s.lack_episodes != null) epText += ` (缺 ${s.lack_episodes} 集)`;
           if (s.cd2_source_episodes != null || s.cd2_archive_episodes != null) {
             epText += ` [源${srcEp}·归档${archEp}]`;
           }
+          if (vidFiles > curEp && curEp > 0) {
+            epText += ` · 共${vidFiles}个视频`;
+          }
+          const epTitleAttr = (vidFiles > curEp && curEp > 0)
+            ? ` title="CD2 实盘共 ${vidFiles} 个视频文件（含同集加更/彩蛋/多版本），合并去重共覆盖 ${curEp} 集"`
+            : '';
           const statusPill = curEp > 0
             ? `<span class="sub-chip sub-pill-ok">CD2 已收录</span>`
             : `<span class="sub-chip sub-pill-muted">CD2 未收录</span>`;
           const archOnlyPill = (curEp > 0 && srcEp === 0 && archEp > 0)
             ? ` <span class="sub-chip sub-pill-arch" title="该剧集文件仅位于受保护的归档库，执行退订+删源时将仅退订并保留归档文件">仅在归档库</span>`
             : '';
-          progressHtml = `${statusPill}${archOnlyPill} <span class="sub-ep-text">${epText}</span>`;
+          progressHtml = `${statusPill}${archOnlyPill} <span class="sub-ep-text"${epTitleAttr}>${epText}</span>`;
         } else {
           progressHtml = `<span class="sub-chip sub-pill-warn">CD2 未核验</span> <span class="text-slate-400 text-[11px]">请点击「查询最新订阅数据」（总 ${s.total_episodes || '?'} 集）</span>`;
         }
@@ -10996,10 +11057,12 @@
       } else if (s.resource_status === 'already_queued') {
         resourceBoxHtml = `<div class="sub-res-queue">⏬ 已推送至 MoviePilot 下载队列：${escapeHtml(s.resource_reason || '')}</div>`;
       } else if (
-        (s.clean_rule === 'stalled' || (s.media_type === 'movie' && (s.clean_rule === 'zombie' || s.clean_rule === 'douban_stale'))) &&
+        (s.clean_rule === 'stalled' || s.clean_rule === 'active' || (s.media_type === 'movie' && (s.clean_rule === 'zombie' || s.clean_rule === 'douban_stale'))) &&
         _isNoResourceStatus(s.resource_status)
       ) {
         resourceBoxHtml = `<div class="sub-res-none">⚪ 站点搜寻结论：${escapeHtml(s.resource_reason || '本轮所选站点未找到合格资源')}</div>`;
+      } else if (s.clean_rule === 'active' && s.resource_status === 'skipped' && s.resource_reason) {
+        resourceBoxHtml = `<div class="sub-res-none">ℹ️ 播期核验结论：${escapeHtml(s.resource_reason)}</div>`;
       } else if (['error', 'skipped', 'unchecked'].includes(s.resource_status) && s.resource_reason) {
         resourceBoxHtml = `<div class="sub-res-none">本次站点查询未完成：${escapeHtml(s.resource_reason || '可稍后重新查询')}</div>`;
       }
@@ -11041,9 +11104,15 @@
           <div class="sub-card-side">
             ${confBadge}
             <div class="sub-card-actions">
-              ${s.resource_status === 'downloadable' ? `<button onclick="pushSingleSubGapFill(${s.id})" class="sub-act-btn sub-act-dl" title="一键推送已搜出的补缺种子至 MoviePilot">📥 补缺下载</button>` : ''}
+              ${s.resource_status === 'downloadable'
+                ? `<button onclick="pushSingleSubGapFill(${s.id})" class="sub-act-btn sub-act-dl" title="一键推送已搜出的补缺种子至 MoviePilot">📥 补缺下载</button>`
+                : (canSingleSubAuditGapFill(s)
+                    ? `<button onclick="auditSingleSubGapFill(${s.id}, this)" class="sub-act-btn sub-act-pause" title="按已播缺集实时搜寻 PT 站点合格补缺资源">🔍 查补缺源</button>`
+                    : '')}
               ${s.state === 'R' ? `<button onclick="toggleSubStatus(${s.id}, 'S')" class="sub-act-btn sub-act-pause" title="置为暂停观察">暂停</button>` : `<button onclick="toggleSubStatus(${s.id}, 'R')" class="sub-act-btn sub-act-resume" title="恢复活跃追更">恢复</button>`}
-              <button onclick="triggerDeleteSingleSub(${s.id})" class="sub-act-btn sub-act-unsub" title="取消此条订阅（绝不删除本地媒体文件）">取消订阅</button>
+              ${shouldSingleSubCleanupSource(s)
+                ? `<button onclick="triggerDeleteSingleSub(${s.id})" class="sub-act-btn sub-act-unsub" title="取消此条订阅并彻底清理 CD2 受控源目录该季及空剧集目录（绝不删除归档库文件）">取消订阅+删源</button>`
+                : `<button onclick="triggerDeleteSingleSub(${s.id})" class="sub-act-btn sub-act-unsub" title="取消此条订阅（绝不删除本地媒体文件）">取消订阅</button>`}
             </div>
           </div>
         </div>`;
@@ -11183,6 +11252,18 @@
         } else if (currentStalledResourceSubFilter === 'no_resource') {
           list = bucketScope.stalled_meta.noRes;
         }
+      } else if (
+        currentMediaTab === 'tv' &&
+        currentTvFilter === 'protected' &&
+        currentStalledResourceSubFilter !== 'all'
+      ) {
+        if (currentStalledResourceSubFilter === 'active_partial') {
+          list = bucketScope.active_meta.partial;
+        } else if (currentStalledResourceSubFilter === 'downloadable') {
+          list = bucketScope.active_meta.dl;
+        } else if (currentStalledResourceSubFilter === 'active_zero') {
+          list = bucketScope.active_meta.zero;
+        }
       }
 
       const q = (document.getElementById('subSearchInput')?.value || '').trim().toLowerCase();
@@ -11259,8 +11340,60 @@
       }
     }
 
+    function shouldSingleSubCleanupSource(s) {
+      if (!s || s.media_type !== 'tv' || s.is_protected) return false;
+      if (s.clean_rule === 'completed' || s.clean_rule === 'airing_protect') return false;
+      if (['stalled', 'zombie', 'short_tv_stalled', 'low_quality'].includes(s.clean_rule)) return true;
+      if (s.is_low_quality && s.clean_confidence !== 'low') return true;
+      return false;
+    }
+
+    function canSingleSubAuditGapFill(s) {
+      if (!s || s.media_type !== 'tv') return false;
+      if (s.resource_status === 'downloadable' || s.resource_status === 'already_queued') return false;
+      if (!['active', 'stalled', 'zombie'].includes(s.clean_rule)) return false;
+      return s.lack_episodes == null || Number(s.lack_episodes) > 0;
+    }
+
+    async function auditSingleSubGapFill(subId, btnEl) {
+      const target = allSubscriptions.find(s => Number(s.id) === Number(subId));
+      const title = target ? target.name : `#${subId}`;
+      const origHtml = btnEl ? btnEl.innerHTML : '';
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> 查源中...';
+      }
+      try {
+        const res = await api('/api/moviepilot/subscriptions/' + subId + '/gap-fill-audit', { method: 'POST' });
+        await loadSubscriptions({ cachedOnly: true, silent: true, preserveScroll: true });
+        if (res && res.audit_status === 'downloadable') {
+          if (typeof showToast === 'function') {
+            showToast(`《${title}》已筛出可补缺种子：${res.plan_summary || ''}`, 'success');
+          }
+          if (confirm(`🎯《${title}》已搜到合格补缺资源：\n${res.plan_summary || res.reason || ''}\n\n是否立即推送至 MoviePilot 下载？`)) {
+            await pushSingleSubGapFill(subId);
+          }
+        } else {
+          const msg = (res && (res.reason || res.message)) || '未找到合格补缺资源';
+          if (typeof showToast === 'function') {
+            showToast(`《${title}》：${msg}`, res?.audit_status === 'already_queued' ? 'info' : 'warning');
+          } else {
+            alert(`《${title}》站点核查结论：\n${msg}`);
+          }
+        }
+      } catch (e) {
+        alert(`《${title}》查补缺源失败: ` + e.message);
+      } finally {
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.innerHTML = origHtml;
+        }
+      }
+    }
+
     async function triggerDeleteSingleSub(subId) {
-      await planSubOperation(subId, false);
+      const target = allSubscriptions.find(s => Number(s.id) === Number(subId));
+      await planSubOperation(subId, shouldSingleSubCleanupSource(target));
     }
 
     function isBatchCleanupSourceMode(mediaType, mode) {
@@ -11363,8 +11496,14 @@
     }
 
     // ── 打开「批量补缺下载」确认弹窗（直接展示前面已通过 MoviePilot 搜寻好的站点资源） ──
-    function openUnifiedGapFillModal() {
-      openSubBatchAuditModal();
+    function openUnifiedGapFillModal(scopeMode = null) {
+      const isProtectedScope = scopeMode === 'protected';
+      openSubBatchAuditModal(isProtectedScope ? 'active_partial' : null);
+      const ctrlBar = document.getElementById('subAuditControlBar');
+      if (ctrlBar) {
+        ctrlBar.classList.toggle('hidden', !isProtectedScope);
+        ctrlBar.classList.toggle('flex', isProtectedScope);
+      }
       if (subAuditPollTimer) clearTimeout(subAuditPollTimer);
       subAuditPollTimer = null;
       currentSubAuditId = 'unified';
@@ -11374,6 +11513,7 @@
 
       const catItems = allSubscriptions.filter(s => {
         if (s.media_type !== currentMediaTab) return false;
+        if (isProtectedScope) return s.clean_confidence === 'low';
         if (currentMediaTab === 'tv') return s.clean_rule === 'stalled';
         return s.clean_rule === 'zombie' || s.clean_rule === 'douban_stale';
       });
@@ -11385,19 +11525,31 @@
       const downloadable = items.filter(s => s.audit_status === 'downloadable');
       const noResource = items.filter(s => s.audit_status === 'no_resource');
       auditSelectedDownloadIds = new Set();
-      auditSelectedUnsubIds = new Set(noResource.map(x => x.id));
+      auditSelectedUnsubIds = isProtectedScope ? new Set() : new Set(noResource.map(x => x.id));
       applySubAuditSnapshot({
-        audit_id: 'unified', media_type: currentMediaTab, status: 'completed',
+        audit_id: 'unified', media_type: currentMediaTab,
+        bucket: isProtectedScope ? 'active_partial' : (currentMediaTab === 'tv' ? 'partial_stalled' : 'old_zombie'),
+        status: 'completed',
         total: items.length, processed: items.filter(s => s.audit_status !== 'unchecked').length,
-        progress_pct: 100, message: '已读取本地订阅快照。点击查询最新订阅数据可重新核实资源。',
+        progress_pct: 100,
+        message: isProtectedScope
+          ? '已展示当前已筛查的活跃连载补缺结果；也可在上方选择单批数量点击「开始批量梳理」继续筛查未检查剧集。'
+          : '已读取本地订阅快照。点击查询最新订阅数据可重新核实资源。',
         downloadable_count: downloadable.length, downloadable_items: downloadable,
         no_resource_count: noResource.length, no_resource_items: noResource,
         unverified_items: items.filter(s => !['downloadable', 'no_resource', 'already_queued'].includes(s.audit_status)),
-        already_queued_items: items.filter(s => s.audit_status === 'already_queued'),
+        already_queued_items: items.filter(s => s.resource_status === 'already_queued'),
       }, true);
       const first = ['downloadable', 'unverified', 'no_resource', 'already_queued']
         .find(tab => currentSubAuditData[`${tab}_items`]?.length);
       switchSubAuditResultTab(first || 'downloadable');
+    }
+
+    function openActiveGapAuditModal(defaultBucket = 'active_partial') {
+      openUnifiedGapFillModal('protected');
+      const selEl = document.getElementById('subAuditBucketSelect');
+      if (selEl && defaultBucket) selEl.value = defaultBucket;
+      updateAuditBottomButtons();
     }
 
     // ── 智能清理助手专属预案与弹窗（兼容保留） ─────────────────────────────
@@ -11973,17 +12125,24 @@
 
     async function planSubOperation(id, cleanup) {
       try {
+        let effectiveCleanup = Boolean(cleanup);
         let season_record_id = null;
-        if (cleanup) {
+        let noSourceFallback = false;
+        if (effectiveCleanup) {
           const sources = await api('/api/moviepilot/subscriptions/' + id + '/sources');
-          if (!sources.length) throw new Error('CD2 源目录中未找到该剧季文件（可能已归档或尚未下载），请直接选择「仅退订」');
-          const index = sources.length === 1 ? 0 : Number(prompt('选择源季目录序号\n' +
-            sources.map((s, i) => (i + 1) + '. ' + s.path).join('\n'))) - 1;
-          if (!sources[index]) return;
-          season_record_id = sources[index].id;
+          if (!sources.length) {
+            effectiveCleanup = false;
+            noSourceFallback = true;
+          } else {
+            const index = sources.length === 1 ? 0 : Number(prompt('选择源季目录序号\n' +
+              sources.map((s, i) => (i + 1) + '. ' + s.path).join('\n'))) - 1;
+            if (!sources[index]) return;
+            season_record_id = sources[index].id;
+          }
         }
         const r = await api('/api/moviepilot/subscriptions/' + id + '/operation-preview',
-          {method:'POST', body:JSON.stringify({cleanup, season_record_id})});
+          {method:'POST', body:JSON.stringify({cleanup: effectiveCleanup, season_record_id})});
+        if (noSourceFallback) r._no_source_fallback = true;
         await confirmSubOperation(r);
       } catch (e) { alert(e.message); }
     }
@@ -12017,9 +12176,12 @@
     async function confirmSubOperation(r) {
       const files = r.files || [];
       const remaining = files.filter(f => !(r.deleted || []).includes(f.path));
+      const unsubOnlyDesc = r._no_source_fallback
+        ? '仅退订（CD2 受控源目录无该季残留文件，归档库文件受保护保留）'
+        : '仅退订（本地与媒体库文件完整保留）';
       const text = (r.subscription.name || '') + '\n' + r.evidence.message +
-        '\n' + (r.cleanup ? '退订并彻底删除以下源文件（包含视频、字幕、NFO及元数据）：\n' + remaining.map(f => f.path + ' (' + f.size + ' 字节)').join('\n') +
-          '\n【彻底删源规则】若该剧集无其它季度或文件，将一并删除剧集空目录并通过 CD2 刷新。' : '仅退订') +
+        '\n' + (r.cleanup ? '退订并彻底删除以下源文件（包含视频、同季衍生/花絮、字幕、NFO及元数据）：\n' + remaining.map(f => f.path + ' (' + f.size + ' 字节)').join('\n') +
+          '\n【彻底删源规则】删空本季目录后，若源端该剧无其它季度（即使根目录留有 tvshow.nfo / poster.jpg 等刮削元数据），将一并彻底删除源端剧集主目录并通过 CD2 强制刷新（绝不触碰归档库）。' : unsubOnlyDesc) +
         '\n操作编号 ' + r.operation_id;
       if (!await showSubscriptionPlan(text)) return;
       const out = await api('/api/moviepilot/subscription-operations/' + r.operation_id + '/execute', {method:'POST'});
@@ -12213,15 +12375,22 @@
       openModal('subBatchAuditModal');
       const titleEl = document.getElementById('subAuditModalTitle');
       const selEl = document.getElementById('subAuditBucketSelect');
+      const ctrlBar = document.getElementById('subAuditControlBar');
+      if (ctrlBar) {
+        ctrlBar.classList.remove('hidden');
+        ctrlBar.classList.add('flex');
+      }
       if (titleEl) {
         titleEl.textContent = currentMediaTab === 'tv'
-          ? '剧集订阅 · 站点查询结果'
+          ? (String(defaultBucket || '').startsWith('active_') ? '活跃连载 · 已播缺集资源筛查与补缺' : '剧集订阅 · 站点查询结果')
           : '电影订阅 · 站点查询结果';
       }
       if (selEl) {
         if (currentMediaTab === 'tv') {
           selEl.innerHTML = `
             <option value="partial_stalled">🟡 部分已下·断更停滞（优先补缺）</option>
+            <option value="active_partial">🔵 活跃连载 · 已入库部分集数（筛查已播缺集）</option>
+            <option value="active_all">🔵 活跃连载 · 全部追更剧集（筛查已播缺集）</option>
             <option value="never_downloaded">⚫ 尚未入库（从未下到资源）</option>
             <option value="all_stalled">全部停滞剧集（部分已下 + 零进度）</option>
           `;
@@ -12292,6 +12461,9 @@
           const abortBtn = document.getElementById('subAuditAbortBtn');
           if (startBtn) { startBtn.disabled = false; startBtn.classList.remove('opacity-60'); }
           if (abortBtn) abortBtn.classList.add('hidden');
+          if (typeof loadSubscriptions === 'function') {
+            loadSubscriptions({ cachedOnly: true, silent: true, preserveScroll: true });
+          }
         }
       } catch (e) {
         console.warn('轮询批量梳理异常:', e);
@@ -12351,7 +12523,9 @@
           : 'px-3 py-1 rounded-md font-semibold text-slate-600 dark:text-slate-400';
         button.setAttribute('aria-pressed', String(key === tab));
       }
-      const canSelect = ['downloadable', 'no_resource'].includes(tab);
+      const activeBucket = String(currentSubAuditData?.bucket || document.getElementById('subAuditBucketSelect')?.value || '');
+      const forbidBatchUnsub = activeBucket.startsWith('active_');
+      const canSelect = tab === 'downloadable' || (tab === 'no_resource' && !forbidBatchUnsub);
       const controls = document.getElementById('subAuditSelectionControls');
       controls.classList.toggle('hidden', !canSelect);
       controls.classList.toggle('flex', canSelect);
@@ -12386,6 +12560,15 @@
       const pushTxt = document.getElementById('subAuditPushBtnText');
       const unsubBtn = document.getElementById('subAuditBatchUnsubBtn');
       const unsubTxt = document.getElementById('subAuditUnsubBtnText');
+      const hintEl = document.getElementById('subAuditFooterHint');
+
+      const activeBucket = String(currentSubAuditData?.bucket || document.getElementById('subAuditBucketSelect')?.value || '');
+      const forbidBatchUnsub = activeBucket.startsWith('active_');
+      if (hintEl) {
+        hintEl.textContent = forbidBatchUnsub
+          ? '提示：活跃连载处于锁定保护中，仅开放已播缺集补缺推送，禁止批量退订'
+          : '提示：补缺推送前会自动校验 MoviePilot 活跃队列防重；退订操作绝不删本地文件';
+      }
 
       const dlCount = auditSelectedDownloadIds.size;
       const unsubCount = auditSelectedUnsubIds.size;
@@ -12400,7 +12583,7 @@
         }
       }
       if (unsubBtn) {
-        if (currentSubAuditTab === 'no_resource' && (currentSubAuditData?.no_resource_count || 0) > 0) {
+        if (!forbidBatchUnsub && currentSubAuditTab === 'no_resource' && (currentSubAuditData?.no_resource_count || 0) > 0) {
           unsubBtn.classList.remove('hidden');
           unsubBtn.disabled = unsubCount === 0;
           if (unsubTxt) unsubTxt.textContent = `一键批量退订所选作品 (${unsubCount}部)`;
@@ -12414,8 +12597,10 @@
       const listEl = document.getElementById('subAuditResultList');
       if (!listEl || !currentSubAuditData) return;
 
+      const activeBucket = String(currentSubAuditData?.bucket || document.getElementById('subAuditBucketSelect')?.value || '');
+      const forbidBatchUnsub = activeBucket.startsWith('active_');
       const isDlTab = currentSubAuditTab === 'downloadable';
-      const readOnly = !isDlTab && currentSubAuditTab !== 'no_resource';
+      const readOnly = !isDlTab && (currentSubAuditTab !== 'no_resource' || forbidBatchUnsub);
       const items = currentSubAuditData[`${currentSubAuditTab}_items`] || [];
       const selSet = isDlTab ? auditSelectedDownloadIds : auditSelectedUnsubIds;
 
@@ -12516,6 +12701,11 @@
     }
 
     async function executeAuditBatchUnsubscribe() {
+      const activeBucket = String(currentSubAuditData?.bucket || document.getElementById('subAuditBucketSelect')?.value || '');
+      if (activeBucket.startsWith('active_')) {
+        alert('活跃连载处于自动锁定保护中，禁止批量取消订阅');
+        return;
+      }
       if (auditSelectedUnsubIds.size === 0) {
         alert('请先勾选需要退订的无源作品');
         return;

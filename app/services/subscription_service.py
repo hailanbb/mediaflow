@@ -1,7 +1,7 @@
 """订阅资源核查、状态管理与已确认源文件的可恢复清理。
 
 严格遵循：
-- 《MediaFlow剧集订阅智能清理需求与交互方案-v2.6.2.md》
+- 《MediaFlow剧集订阅智能清理需求与交互方案-v2.6.18.md》
 - 《MediaFlow电影订阅智能清理需求与交互方案-v2.6.2.md》
 """
 
@@ -32,16 +32,80 @@ from app.core.subscription_cleaner import diagnose_subscription
 from app.models.directory_group import DirectoryGroup
 from app.models.operation import OperationLog
 from app.models.season import SeasonRecord
+from app.core.auxiliary_inventory import is_ignorable_junk_or_scrape_temp, is_scrape_artwork_subdir
 from app.core.source_cleanup_assets import checked_listing
+from app.services.show_root_cleanup_service import is_active_download_temp_file
 from app.services.source_presence import source_entry
 from app.services.subscription_cd2_index import (
     _extract_dir_identity,
     _parse_season_dirname,
     _safe_list_files,
     load_cd2_snapshot,
+    save_cd2_snapshot,
 )
 
 log = logging.getLogger("mediaflow.subscription_service")
+
+_SAFE_SHOW_ROOT_COMPANION_EXTS = {
+    ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".tbn", ".svg", ".gif", ".bmp",
+    ".xml", ".txt",
+}
+
+
+def _is_safe_show_root_companion(item: dict[str, Any]) -> bool:
+    """判断剧集根目录下除待删季之外的残留项是否仅为纯刮削元数据/海报或系统临时垃圾（严禁含视频、字幕、STRM 或活跃下载临时文件）。"""
+    if item.get("isDirectory"):
+        return False
+    name = str(item.get("name") or "").strip()
+    if not name or is_video_file(name) or name.lower().endswith(".strm") or is_active_download_temp_file(name):
+        return False
+    if is_ignorable_junk_or_scrape_temp(name):
+        return True
+    ext = posixpath.splitext(name.lower())[1]
+    return ext in _SAFE_SHOW_ROOT_COMPANION_EXTS
+
+
+async def _evict_deleted_source_from_cd2_snapshot(
+    db,
+    tid: str,
+    season: int | None,
+    deleted_season_path: str,
+    show_dir_deleted: bool = False,
+) -> None:
+    """退订+删源成功后同步剔除本地 CD2 库存快照中的已删源路径，避免重查前残留旧源端集数。"""
+    if not tid or not tid.isdigit() or season is None:
+        return
+    try:
+        snap = await load_cd2_snapshot(db)
+        if not isinstance(snap, dict):
+            return
+        tv_by_key = snap.get("tv_by_key")
+        if not isinstance(tv_by_key, dict):
+            return
+        key = f"{tid}:{season}"
+        entry = tv_by_key.get(key)
+        if not isinstance(entry, dict):
+            return
+        norm_del = posixpath.normpath(deleted_season_path)
+        norm_show = posixpath.dirname(norm_del)
+        old_paths = [str(p) for p in (entry.get("paths") or []) if p]
+        new_paths = [
+            p for p in old_paths
+            if posixpath.normpath(p) != norm_del
+            and not (show_dir_deleted and posixpath.normpath(p) == norm_show)
+        ]
+        arch_cnt = int(entry.get("archive_count") or 0)
+        entry["paths"] = new_paths
+        entry["source_count"] = 0
+        if arch_cnt <= 0:
+            entry["total_count"] = 0
+            entry["merged_episodes"] = []
+            entry["video_file_count"] = 0
+        else:
+            entry["total_count"] = arch_cnt
+        await save_cd2_snapshot(db, snap)
+    except Exception as exc:
+        log.debug("清理 CD2 快照源路径记录跳过: %s", exc)
 
 
 def is_movie_sub(sub: dict[str, Any]) -> bool:
@@ -438,8 +502,8 @@ async def preview(db, mp, disk, sub_id, cleanup, record_id=None):
         for item in items:
             if is_video_file(item["name"]):
                 parsed = parse_episode(item["name"], item["path"], item.get("size", 0))
-                if parsed.season_number != season or not parsed.episode_numbers or parsed.is_extra or parsed.is_special:
-                    raise HTTPException(409, "源季含归属未确认的视频，请先核对")
+                if parsed.season_number is not None and parsed.season_number != season:
+                    raise HTTPException(409, f"源季目录内含跨季视频（S{parsed.season_number:02d}），请先核对")
                 has_verified_video = True
             if posixpath.dirname(item["path"]) != path:
                 raise HTTPException(409, "返回的文件路径超出源季目录")
@@ -455,8 +519,8 @@ async def preview(db, mp, disk, sub_id, cleanup, record_id=None):
         **data,
         "bytes": sum(f.get("size") or 0 for f in data["files"]),
         "notice": (
-            "退订并彻底删除该季源目录（包含视频、字幕、NFO与元数据）；"
-            "若该剧无其他季度或文件，将一并清理剧集空目录并通过 CD2 刷新"
+            "退订并彻底删除该季源目录（包含视频、同季衍生/花絮、字幕、NFO与元数据）；"
+            "若该剧无其他季度（仅剩剧根刮削元数据或已空），将一并清理源端剧集目录并通过 CD2 刷新"
             if cleanup
             else "仅退订订阅记录，源端和媒体库所有文件均完整保留"
         ),
@@ -464,7 +528,7 @@ async def preview(db, mp, disk, sub_id, cleanup, record_id=None):
 
 
 async def _finish_source_directories(disk, path: str, source_root: str) -> tuple[bool, bool]:
-    """逐级核验空目录和父目录回执，避免递归删除预览后新到的文件。"""
+    """逐级核验空目录和父目录回执；本季移除后若源端剧集根目录无其他季且仅剩纯刮削伴生文件，一并清理源端剧集目录并刷新 CD2。"""
     if await disk.list_files(path, force_refresh=True) != []:
         raise HTTPException(409, "季内仍有文件，已保留目录，请更新预览")
     if (await disk.delete_file(path)).get("success") is not True:
@@ -472,15 +536,54 @@ async def _finish_source_directories(disk, path: str, source_root: str) -> tuple
     show_path = posixpath.dirname(path)
     siblings = checked_listing(await disk.list_files(show_path, force_refresh=True), show_path)
     if any(item["path"] == path for item in siblings):
+        for delay in (0.4, 0.8):
+            await asyncio.sleep(delay)
+            siblings = checked_listing(await disk.list_files(show_path, force_refresh=True), show_path)
+            if not any(item["path"] == path for item in siblings):
+                break
+    if any(item["path"] == path for item in siblings):
         raise HTTPException(409, "父目录尚未确认本季已移除")
     root = posixpath.normpath(source_root or "")
-    if siblings or not source_root or not show_path.startswith(root.rstrip("/") + "/") or posixpath.dirname(show_path) == root:
+    if not source_root or not show_path.startswith(root.rstrip("/") + "/") or posixpath.dirname(show_path) == root:
         return True, False
     source_path(show_path)
+    if siblings:
+        subdirs = [it for it in siblings if it.get("isDirectory")]
+        non_dirs = [it for it in siblings if not it.get("isDirectory")]
+        if any(not is_scrape_artwork_subdir(str(d.get("name") or "")) for d in subdirs):
+            return True, False
+        if not all(_is_safe_show_root_companion(f) for f in non_dirs):
+            return True, False
+        artwork_children_map: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
+        for d in subdirs:
+            d_path = source_path(str(d["path"]))
+            d_items = checked_listing(await disk.list_files(d_path, force_refresh=True), d_path)
+            if any(ch.get("isDirectory") or not _is_safe_show_root_companion(ch) for ch in d_items):
+                return True, False
+            artwork_children_map.append((d, d_items))
+        for d, d_items in artwork_children_map:
+            for ch in d_items:
+                if (await disk.delete_file(ch["path"])).get("success") is not True:
+                    return True, False
+            if checked_listing(await disk.list_files(d["path"], force_refresh=True), d["path"]) != []:
+                return True, False
+            if (await disk.delete_file(d["path"])).get("success") is not True:
+                return True, False
+        for f in non_dirs:
+            if (await disk.delete_file(f["path"])).get("success") is not True:
+                return True, False
+        if checked_listing(await disk.list_files(show_path, force_refresh=True), show_path) != []:
+            return True, False
     if (await disk.delete_file(show_path)).get("success") is not True:
         raise HTTPException(409, "本季已移除，剧集外层尚未确认")
     parent = posixpath.dirname(show_path)
     remaining = checked_listing(await disk.list_files(parent, force_refresh=True), parent)
+    if any(item["path"] == show_path for item in remaining):
+        for delay in (0.4, 0.8):
+            await asyncio.sleep(delay)
+            remaining = checked_listing(await disk.list_files(parent, force_refresh=True), parent)
+            if not any(item["path"] == show_path for item in remaining):
+                break
     if any(item["path"] == show_path for item in remaining):
         raise HTTPException(409, "本季已移除，剧集外层仍待核验")
     return True, True
@@ -598,6 +701,12 @@ async def execute(db, mp, disk, operation_id):
                 await _refresh_task_summary(task_id, db)
 
         await save("completed")
+        if data.get("cleanup") and data.get("media_type") != "movie" and data.get("path"):
+            sub_stamp = data.get("subscription") or {}
+            ev_tid, ev_season = identity(sub_stamp)
+            await _evict_deleted_source_from_cd2_snapshot(
+                db, ev_tid, ev_season, str(data["path"]), show_dir_deleted=show_dir_deleted
+            )
         try:
             from app.services.subscription_governance_service import mutate_unified_snapshot_on_delete
             await mutate_unified_snapshot_on_delete(db, [int(data["sub_id"])])
@@ -806,6 +915,9 @@ async def cleanup_subscription_source_season(
         deleted_files += 1
 
     season_dir_deleted, show_dir_deleted = await _finish_source_directories(disk, path, settings.source_root)
+    await _evict_deleted_source_from_cd2_snapshot(
+        db, tid, season, path, show_dir_deleted=show_dir_deleted
+    )
 
     for record in check_recs:
         if record.status != "manually_handled":

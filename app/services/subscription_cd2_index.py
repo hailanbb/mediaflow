@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.clients.clouddrive2 import CloudDrive2Client, GrpcError
 from app.clients.moviepilot import MoviePilotClient
 from app.config import get_settings
-from app.core.episode_parser import is_video_file, parse_episode
+from app.core.episode_parser import is_slot_eligible_derivative, is_video_file, parse_episode
 from app.core.identity_resolver import normalize_title_token
 from app.models.metadata_cache import MetadataCache
 from app.models.season import SeasonRecord
@@ -185,13 +185,32 @@ async def _safe_list_files(cd2: CloudDrive2Client, path: str, timeout: float = 5
         return [], f"{path}: {type(exc).__name__}: {exc}"
 
 
+def _is_countable_season_video(
+    fname: str,
+    fpath: str,
+    raw_size: int,
+    target_season: int,
+) -> tuple[bool, list[int]]:
+    """判定视频文件是否计入指定季的 CD2 实盘收录集数（对齐初检引擎：纳入正片及独立占号的正片级衍生期如会员Plus/加更/纯享/超前，排除预告短切片与 SP/OVA 特别篇）。"""
+    eff_size = 1 if (fname.lower().endswith(".strm") and raw_size <= 0) else raw_size
+    parsed = parse_episode(fname, fpath, eff_size)
+    if parsed.is_special or not parsed.episode_numbers:
+        return False, []
+    if parsed.season_number is not None and parsed.season_number != target_season:
+        return False, []
+    if parsed.is_extra and not is_slot_eligible_derivative(parsed):
+        return False, []
+    valid_eps = [ep for ep in parsed.episode_numbers if ep > 0]
+    return bool(valid_eps), valid_eps
+
+
 async def _scan_season_episodes(
     cd2: CloudDrive2Client,
     show_dir: str,
     target_season: int,
     sem: asyncio.Semaphore,
 ) -> tuple[set[int], list[str], list[int]]:
-    """扫描单个剧集目录下指定季的 CD2 实存正片集号集合与非 strm 文件体积列表。"""
+    """扫描单个剧集目录下指定季的 CD2 实存集号集合与非 strm 文件体积列表。"""
     eps: set[int] = set()
     matched_paths: list[str] = []
     video_sizes: list[int] = []
@@ -220,18 +239,16 @@ async def _scan_season_episodes(
                 fname = str(f.get("name") or "")
                 if not is_video_file(fname):
                     continue
-                parsed = parse_episode(fname, str(f.get("path") or ""), int(f.get("size") or 0))
-                if parsed.is_special or parsed.is_extra or not parsed.episode_numbers:
-                    continue
-                if parsed.season_number is not None and parsed.season_number != target_season:
-                    continue
-                valid_eps = [ep for ep in parsed.episode_numbers if ep > 0]
-                if not valid_eps:
+                raw_sz = int(f.get("size") or 0)
+                ok_ep, valid_eps = _is_countable_season_video(
+                    fname, str(f.get("path") or ""), raw_sz, target_season
+                )
+                if not ok_ep:
                     continue
                 eps.update(valid_eps)
                 found_any = True
-                if not fname.lower().endswith(".strm") and int(f.get("size") or 0) > 0:
-                    video_sizes.append(int(f.get("size") or 0))
+                if not fname.lower().endswith(".strm") and raw_sz > 0:
+                    video_sizes.append(raw_sz)
             if found_any:
                 matched_paths.append(sd_path)
     elif target_season == 1:
@@ -243,18 +260,16 @@ async def _scan_season_episodes(
             fname = str(f.get("name") or "")
             if not is_video_file(fname):
                 continue
-            parsed = parse_episode(fname, str(f.get("path") or ""), int(f.get("size") or 0))
-            if parsed.is_special or parsed.is_extra or not parsed.episode_numbers:
-                continue
-            if parsed.season_number is not None and parsed.season_number != 1:
-                continue
-            valid_eps = [ep for ep in parsed.episode_numbers if ep > 0]
-            if not valid_eps:
+            raw_sz = int(f.get("size") or 0)
+            ok_ep, valid_eps = _is_countable_season_video(
+                fname, str(f.get("path") or ""), raw_sz, 1
+            )
+            if not ok_ep:
                 continue
             eps.update(valid_eps)
             found_any = True
-            if not fname.lower().endswith(".strm") and int(f.get("size") or 0) > 0:
-                video_sizes.append(int(f.get("size") or 0))
+            if not fname.lower().endswith(".strm") and raw_sz > 0:
+                video_sizes.append(raw_sz)
         if found_any:
             matched_paths.append(show_dir)
 
@@ -492,6 +507,7 @@ async def build_cd2_subscription_inventory(
                     "archive_count": len(arch_eps),
                     "total_count": len(merged),
                     "merged_episodes": merged,
+                    "video_file_count": len(all_sizes),
                     "avg_video_mb": avg_mb,
                     "paths": list(dict.fromkeys(all_paths)),
                 }
@@ -747,11 +763,17 @@ async def check_single_subscription_cd2(
                     "archive_count": len(arch_eps),
                     "total_count": len(merged),
                     "merged_episodes": merged,
+                    "video_file_count": len(sizes),
                     "avg_video_mb": avg_mb,
                     "paths": list(dict.fromkeys(paths)),
                 }
                 await save_cd2_snapshot(db, snap)
 
+            extra_file_note = (
+                f"（实盘共 {len(sizes)} 个视频文件，含同号衍生/多版本）"
+                if len(sizes) > len(merged)
+                else ""
+            )
             return {
                 "ok": True,
                 "checked": True,
@@ -763,9 +785,10 @@ async def check_single_subscription_cd2(
                 "source_count": len(src_eps),
                 "archive_count": len(arch_eps),
                 "count": len(merged),
+                "video_file_count": len(sizes),
                 "paths": list(dict.fromkeys(paths)),
                 "message": (
-                    f"CD2 实盘 S{season:02d} 共实存 {len(merged)} 集（源目录 {len(src_eps)} · 归档库 {len(arch_eps)}）"
+                    f"CD2 实盘 S{season:02d} 共实存 {len(merged)} 集（源目录 {len(src_eps)} · 归档库 {len(arch_eps)}）{extra_file_note}"
                     if merged
                     else f"CD2 源目录与归档库均未检测到 S{season:02d} 正片文件"
                 ),
@@ -827,6 +850,7 @@ async def enrich_subscriptions_with_cd2_and_cache(
     # 2. 只读加载本地 MetadataCache 中已有 TMDB 剧集与季缓存（用于短剧时长/类型及 99 集占位纠偏，零外部请求）
     tmdb_cache_map: dict[str, dict[str, Any]] = {}
     tmdb_season_cache_map: dict[str, dict[str, Any]] = {}
+    tmdb_broadcast_cache_map: dict[str, dict[str, Any]] = {}
     try:
         cache_keys: set[str] = set()
         for s in subs:
@@ -836,6 +860,7 @@ async def enrich_subscriptions_with_cd2_and_cache(
             cache_keys.add(f"tmdb_tv:{tid_s}")
             sn_s = int(s.get("season") or 1)
             cache_keys.add(f"tmdb_tv_season:{tid_s}:{sn_s}")
+            cache_keys.add(f"tmdb:{tid_s}:S{sn_s}")
         if cache_keys:
             # SQLite IN 子句分块查询，防止超 999 参数上限
             key_list = list(cache_keys)
@@ -849,8 +874,11 @@ async def enrich_subscriptions_with_cd2_and_cache(
                         payload = json.loads(mr.payload_json or "{}")
                         if not (isinstance(payload, dict) and payload):
                             continue
-                        if str(mr.cache_key).startswith("tmdb_tv_season:"):
+                        ck = str(mr.cache_key)
+                        if ck.startswith("tmdb_tv_season:"):
                             tmdb_season_cache_map[f"{mr.media_id}:{mr.season_number}"] = payload
+                        elif ck.startswith("tmdb:") and ":S" in ck:
+                            tmdb_broadcast_cache_map[f"{mr.media_id}:{mr.season_number}"] = payload
                         else:
                             tmdb_cache_map[str(mr.media_id)] = payload
                     except Exception:
@@ -917,6 +945,8 @@ async def enrich_subscriptions_with_cd2_and_cache(
                 s["cd2_total_episodes"] = int(hit.get("total_count") or 0)
                 s["cd2_episode_numbers"] = list(hit.get("merged_episodes") or [])
                 s["cd2_paths"] = list(hit.get("paths") or [])
+                if hit.get("video_file_count") is not None:
+                    s["cd2_video_file_count"] = int(hit.get("video_file_count") or 0)
                 if hit.get("avg_video_mb") is not None:
                     s["cd2_avg_video_mb"] = hit.get("avg_video_mb")
                 if hit.get("season_finished") is True:
@@ -960,6 +990,17 @@ async def enrich_subscriptions_with_cd2_and_cache(
                     s["tmdb_season_episodes"] = ep_cnt
                     if sd.get("season_finished") is True:
                         s["season_finished"] = True
+
+            if key and key in tmdb_broadcast_cache_map:
+                bd = tmdb_broadcast_cache_map[key]
+                be = bd.get("broadcast_evidence") if isinstance(bd.get("broadcast_evidence"), dict) else {}
+                aired_list = be.get("aired_episodes")
+                if isinstance(aired_list, list):
+                    s["tmdb_aired_episodes"] = [
+                        int(x) for x in aired_list if isinstance(x, (int, float)) and int(x) > 0
+                    ]
+                if isinstance(be.get("upcoming_episodes"), list) and be.get("upcoming_episodes"):
+                    s["is_airing"] = True
 
         enriched.append(s)
 
