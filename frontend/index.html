@@ -1364,20 +1364,23 @@
       </div>
 
       <div class="flex justify-between items-center gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 flex-shrink-0 flex-wrap">
-        <div class="flex items-center gap-2">
-          <button id="repairDetailRecheckBtn" onclick="recheckRepairFromDetail()" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium">
+        <div class="flex items-center gap-2 flex-wrap">
+          <button type="button" id="repairDetailRecheckBtn" onclick="recheckRepairFromDetail()" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium">
             <i class="fa-solid fa-rotate mr-1"></i>重新诊断
           </button>
-          <button id="repairDetailPreviewBtn" onclick="previewRepairFromDetail()" class="px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-xs font-medium">
+          <button type="button" id="repairDetailPreviewBtn" onclick="previewRepairFromDetail()" class="px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 text-xs font-medium">
             <i class="fa-solid fa-magnifying-glass-chart mr-1"></i>MP 预览校验
           </button>
-          <button id="repairDetailVerifyBtn" onclick="verifyRepairFromDetail()" class="hidden px-3 py-1.5 rounded-lg border border-teal-200 dark:border-teal-800 text-teal-600 dark:text-teal-300 hover:bg-teal-50 text-xs font-medium">
+          <button type="button" id="repairDetailVerifyBtn" onclick="verifyRepairFromDetail()" class="hidden px-3 py-1.5 rounded-lg border border-teal-200 dark:border-teal-800 text-teal-600 dark:text-teal-300 hover:bg-teal-50 text-xs font-medium">
             <i class="fa-solid fa-check-double mr-1"></i>立即核验落地
+          </button>
+          <button type="button" id="repairDetailProtectBtn" onclick="protectRepairFromDetail()" class="hidden px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-amber-300 hover:text-amber-700 dark:hover:text-amber-300 hover:bg-amber-50/60 dark:hover:bg-amber-950/30 text-xs font-medium">
+            <i class="fa-solid fa-box-archive mr-1"></i>暂不处理(搁置)
           </button>
         </div>
         <div class="flex items-center gap-2">
-          <button onclick="closeModal('repairDetailModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">关闭</button>
-          <button id="repairDetailActionBtn" onclick="executeRepairFromDetail()" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm">
+          <button type="button" onclick="closeModal('repairDetailModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">关闭</button>
+          <button type="button" id="repairDetailActionBtn" onclick="executeRepairFromDetail()" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm">
             <span>预览并执行整理</span>
           </button>
         </div>
@@ -1400,47 +1403,51 @@
         <input type="hidden" id="repairChoiceItemId" value="">
         <div class="grid grid-cols-3 gap-3">
           <div class="col-span-2">
-            <label class="block text-slate-500 dark:text-slate-400 mb-1">作品标题 / 剧名</label>
-            <input type="text" id="repairChoiceTitle" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500">
+            <label for="repairChoiceTitle" class="block text-slate-500 dark:text-slate-400 mb-1">作品标题 / 片名</label>
+            <input type="text" id="repairChoiceTitle" name="title" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:border-indigo-500">
           </div>
           <div>
-            <label class="block text-slate-500 dark:text-slate-400 mb-1">TMDB ID (选填)</label>
-            <input type="number" id="repairChoiceTmdbId" placeholder="如 280100" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
+            <label for="repairChoiceTmdbId" class="block text-slate-500 dark:text-slate-400 mb-1">TMDB ID (选填)</label>
+            <input type="text" inputmode="numeric" id="repairChoiceTmdbId" name="tmdb_id" placeholder="如 280100" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
           </div>
         </div>
 
         <div class="grid grid-cols-3 gap-3">
           <div>
-            <label class="block text-slate-500 dark:text-slate-400 mb-1">媒体类型</label>
-            <select id="repairChoiceMediaType" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
+            <label for="repairChoiceMediaType" class="block text-slate-500 dark:text-slate-400 mb-1">媒体类型</label>
+            <select id="repairChoiceMediaType" name="media_type" onchange="syncRepairChoiceFormByMediaType(this.value)" aria-describedby="repairChoiceMovieHint" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
               <option value="tv">电视剧 (TV)</option>
               <option value="movie">电影 (Movie)</option>
             </select>
           </div>
-          <div>
-            <label class="block text-slate-500 dark:text-slate-400 mb-1">季号 (数字)</label>
-            <input type="number" id="repairChoiceSeason" min="0" max="99" value="1" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
+          <div id="repairChoiceSeasonField">
+            <label for="repairChoiceSeason" class="block text-slate-500 dark:text-slate-400 mb-1">季号 (数字)</label>
+            <input type="number" id="repairChoiceSeason" name="season_number" min="0" max="99" value="1" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
           </div>
-          <div>
-            <label class="block text-slate-500 dark:text-slate-400 mb-1">集号偏移 (Offset)</label>
-            <input type="number" id="repairChoiceOffset" value="0" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
-          </div>
-        </div>
-
-        <div class="grid grid-cols-2 gap-3">
-          <div>
-            <label class="block text-slate-500 dark:text-slate-400 mb-1">目标集号 (逗号分隔)</label>
-            <input type="text" id="repairChoiceEpisodes" placeholder="如 11 或 11,12" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
-          </div>
-          <div>
-            <label class="block text-slate-500 dark:text-slate-400 mb-1">分段标识 (选填)</label>
-            <input type="text" id="repairChoicePart" placeholder="如 part1 或 上期" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
+          <div id="repairChoiceOffsetField">
+            <label for="repairChoiceOffset" class="block text-slate-500 dark:text-slate-400 mb-1">集号偏移 (Offset)</label>
+            <input type="number" id="repairChoiceOffset" name="episode_offset" value="0" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
           </div>
         </div>
 
-        <div>
-          <label class="block text-slate-500 dark:text-slate-400 mb-1">特辑与附加内容归属</label>
-          <select id="repairChoiceSpecialHandling" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
+        <div id="repairChoiceMovieHint" class="hidden p-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/70 dark:border-emerald-900/50 text-[11px] text-emerald-800 dark:text-emerald-200 leading-relaxed">
+          <i class="fa-solid fa-film mr-1"></i>电影条目无需填写季号、集号或特辑参数。核对片名与 TMDB ID 后点击「保存并预览」即可校验目标路径并自动核查是否已入库；若暂不整理可点击左下角「暂不处理(搁置)」。
+        </div>
+
+        <div id="repairChoiceTvDetailRow" class="grid grid-cols-2 gap-3">
+          <div>
+            <label for="repairChoiceEpisodes" class="block text-slate-500 dark:text-slate-400 mb-1">目标集号 (逗号分隔)</label>
+            <input type="text" id="repairChoiceEpisodes" name="episode_numbers" placeholder="如 11 或 11,12" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
+          </div>
+          <div>
+            <label for="repairChoicePart" class="block text-slate-500 dark:text-slate-400 mb-1">分段标识 (选填)</label>
+            <input type="text" id="repairChoicePart" name="part" placeholder="如 part1 或 上期" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
+          </div>
+        </div>
+
+        <div id="repairChoiceSpecialField">
+          <label for="repairChoiceSpecialHandling" class="block text-slate-500 dark:text-slate-400 mb-1">特辑与附加内容归属</label>
+          <select id="repairChoiceSpecialHandling" name="special_handling" class="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-800 dark:text-slate-200">
             <option value="standard">按标准正片整理</option>
             <option value="special">按特别篇 (SP/S00) 整理</option>
             <option value="extra_dir">保存至附加内容目录</option>
@@ -1448,7 +1455,7 @@
           </select>
         </div>
 
-        <div>
+        <div id="repairChoiceScopeField">
           <label class="block text-slate-500 dark:text-slate-400 mb-1">经验复用作用域 (第 6.4 节)</label>
           <div class="space-y-1.5 pt-0.5">
             <label class="flex items-center gap-2 cursor-pointer">
@@ -1466,17 +1473,22 @@
           </div>
         </div>
 
-        <div id="repairChoicePreviewBox" class="hidden p-2.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-900/50 text-[11px] font-mono text-indigo-900 dark:text-indigo-200 break-all"></div>
+        <div id="repairChoicePreviewBox" role="status" aria-live="polite" class="hidden p-2.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-900/50 text-[11px] font-mono text-indigo-900 dark:text-indigo-200 break-all"></div>
       </div>
 
-      <div class="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 flex-shrink-0">
-        <button onclick="closeModal('repairChoiceModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">取消</button>
-        <button onclick="submitRepairChoice(true)" class="px-3.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 text-xs font-semibold">
-          <span>保存并预览</span>
+      <div class="flex items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 flex-shrink-0 flex-wrap">
+        <button type="button" id="repairChoiceProtectBtn" onclick="protectRepairFromChoiceModal()" class="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-amber-300 hover:text-amber-700 dark:hover:text-amber-300 hover:bg-amber-50/60 dark:hover:bg-amber-950/30 text-xs font-medium">
+          <i class="fa-solid fa-box-archive mr-1"></i>暂不处理(搁置)
         </button>
-        <button onclick="submitRepairChoice(false)" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm">
-          <span>保存计划</span>
-        </button>
+        <div class="flex justify-end gap-2">
+          <button type="button" onclick="closeModal('repairChoiceModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">取消</button>
+          <button type="button" onclick="submitRepairChoice(true)" class="px-3.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 text-xs font-semibold">
+            <span>保存并预览</span>
+          </button>
+          <button type="button" onclick="submitRepairChoice(false)" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm">
+            <span>保存计划</span>
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -13928,36 +13940,39 @@
 
           <div class="flex items-center gap-1.5 flex-shrink-0 flex-wrap">
             ${st === 'ready' ? `
-              <button onclick="executeSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition text-[11px] flex items-center gap-1 shadow-sm">
+              <button type="button" onclick="executeSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition text-[11px] flex items-center gap-1 shadow-sm">
                 <i class="fa-solid fa-play text-[10px]"></i> 整理
               </button>
+              <button type="button" onclick="previewSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/30 hover:bg-indigo-100 dark:hover:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-medium transition text-[11px] flex items-center gap-1" title="先调用 MP 只读预览落盘路径并核查目标是否已入库">
+                <i class="fa-solid fa-magnifying-glass-chart text-[10px]"></i> 预览
+              </button>
             ` : ''}
-            ${st === 'waiting_environment' ? `
-              <button onclick="recheckSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold transition text-[11px] flex items-center gap-1 shadow-sm">
+            ${(st === 'ready' || st === 'needs_confirmation' || st === 'conflict' || st === 'waiting_environment') ? `
+              <button type="button" onclick="recheckSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg ${st === 'waiting_environment' ? 'bg-blue-600 hover:bg-blue-700 text-white font-semibold shadow-sm' : 'border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 font-medium'} transition text-[11px] flex items-center gap-1" title="重新核查源文件、目标路径、MP 历史与归档库">
                 <i class="fa-solid fa-rotate-right text-[10px]"></i> 重新核实
               </button>
             ` : ''}
             ${st === 'exhausted' ? `
-              <button onclick="restoreSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 font-semibold transition text-[11px] flex items-center gap-1">
+              <button type="button" onclick="restoreSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 font-semibold transition text-[11px] flex items-center gap-1">
                 <i class="fa-solid fa-rotate-left text-[10px]"></i> 重置重试
               </button>
             ` : ''}
             ${(st === 'submitted' || st === 'verifying') ? `
-              <button onclick="verifySingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold transition text-[11px] flex items-center gap-1">
+              <button type="button" onclick="verifySingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold transition text-[11px] flex items-center gap-1">
                 <i class="fa-solid fa-check-double text-[10px]"></i> 核验落地
               </button>
               ${item.verification && item.verification.in_mp_queue === false ? `
-                <button onclick="restoreSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 font-medium transition text-[11px] flex items-center gap-1" title="MP 整理队列已无此任务，退回待处理以便重新提交">
+                <button type="button" onclick="restoreSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 font-medium transition text-[11px] flex items-center gap-1" title="MP 整理队列已无此任务，退回待处理以便重新提交">
                   <i class="fa-solid fa-rotate-left text-[10px]"></i> 退回待处理
                 </button>
               ` : ''}
             ` : ''}
             ${st !== 'resolved' && st !== 'submitted' && st !== 'verifying' ? `
-              <button onclick="openRepairChoiceModal('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium transition text-[11px] flex items-center gap-1">
-                <i class="fa-solid fa-pen text-[10px]"></i> 补充选择
+              <button type="button" onclick="openRepairChoiceModal('${item.id}')" class="px-2.5 py-1.5 rounded-lg ${st === 'needs_confirmation' ? 'bg-amber-500 hover:bg-amber-600 text-white font-semibold shadow-sm' : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium'} transition text-[11px] flex items-center gap-1">
+                <i class="fa-solid fa-pen text-[10px]"></i> ${st === 'ready' || st === 'waiting_environment' ? '修改参数' : '补充选择'}
               </button>
             ` : ''}
-            <button onclick="openRepairDetailModal('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition text-[11px] flex items-center gap-1">
+            <button type="button" onclick="openRepairDetailModal('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition text-[11px] flex items-center gap-1">
               <i class="fa-solid fa-eye text-[10px]"></i> 详情
             </button>
           </div>
@@ -14161,6 +14176,40 @@
       }
     }
 
+    async function previewSingleRepair(itemId) {
+      if (!itemId) return;
+      try {
+        showToast('正在调用 MoviePilot 预览落盘路径并核查目标库...', 'info', 2600);
+        const res = await api(`/api/moviepilot/transfer-repair/items/${itemId}/preview`, { method: 'POST' });
+        const targetTxt = res.preview && res.preview.target_path ? `\n目标路径: ${res.preview.target_path}` : '';
+        if (res.resolved) {
+          showToast((res.message || '目标已核实存在并自动结案') + targetTxt, 'success', 6000);
+        } else if (res.ok) {
+          showToast(`预览通过：${res.message || '参数与路径校验正常'}${targetTxt}`, 'success', 6000);
+        } else {
+          showToast(`预览受阻：${res.message || '请打开详情检查'}${targetTxt}`, 'warning', 6000);
+        }
+        loadTransferRepairData();
+      } catch (e) {
+        showToast(`预览校验失败: ${e.message}`, 'error', 6000);
+      }
+    }
+
+    async function protectRepairItemWithConfirm(itemId, closeModalId = '') {
+      if (!itemId) return;
+      if (!confirm('确认将此条目设为「暂不处理(搁置)」吗？\n搁置后将移入「规则与记录 → 跳过与搁置记录」，可随时无损恢复待处理，不会删除任何文件。')) {
+        return;
+      }
+      try {
+        const res = await api(`/api/moviepilot/transfer-repair/items/${itemId}/protect`, { method: 'POST' });
+        if (closeModalId) closeModal(closeModalId);
+        showToast(res.is_protected ? '已移入「规则与记录 → 跳过与搁置记录」，可随时恢复待处理' : (res.message || '状态已更新'), 'info', 5200);
+        loadTransferRepairData();
+      } catch (e) {
+        showToast(`搁置失败: ${e.message}`, 'error', 6000);
+      }
+    }
+
     async function verifySingleRepair(itemId) {
       try {
         const res = await api(`/api/moviepilot/transfer-repair/items/${itemId}/verify`, { method: 'POST' });
@@ -14306,7 +14355,7 @@
               <span class="w-2 h-2 rounded-full bg-teal-500"></span> 4. 逐文件路径与 MP 预览对照
             </div>
             <div class="text-[11px] text-slate-500 font-mono break-all">源: ${escapeHtml(item.source_path)}</div>
-            <div class="text-[11px] text-slate-500 font-mono break-all">目标: ${escapeHtml(pv.target_path || item.target_path || plan.target_dir || '(执行前调用 MP target-path 匹配)')}</div>
+            <div class="text-[11px] text-slate-500 font-mono break-all">目标: ${escapeHtml(pv.target_path || item.target_path || sp.expected_target_path || plan.target_dir || '(执行前调用 MP target-path 匹配)')}</div>
             ${pv.checked_at ? `<div class="text-[11px] ${pv.ok ? 'text-emerald-600' : 'text-red-500'}">MP 预览结果 (${new Date(pv.checked_at).toLocaleTimeString()}): ${escapeHtml(pv.reason || '')}</div>` : ''}
           </div>
 
@@ -14329,10 +14378,15 @@
         if (actBtn) actBtn.style.display = item.status === 'ready' ? 'inline-block' : 'none';
         const verBtn = document.getElementById('repairDetailVerifyBtn');
         if (verBtn) verBtn.classList.toggle('hidden', !(item.status === 'submitted' || item.status === 'verifying'));
+        const protBtn = document.getElementById('repairDetailProtectBtn');
+        if (protBtn) {
+          const canProtect = !item.is_protected && item.status !== 'resolved' && item.status !== 'submitted' && item.status !== 'verifying' && item.status !== 'protected';
+          protBtn.classList.toggle('hidden', !canProtect);
+        }
 
         openModal('repairDetailModal');
       } catch (e) {
-        alert(`加载详情失败: ${e.message}`);
+        showToast(`加载详情失败: ${e.message}`, 'error', 6000);
       }
     }
 
@@ -14352,11 +14406,18 @@
       if (!currentRepairDetailItem) return;
       try {
         const res = await api(`/api/moviepilot/transfer-repair/items/${currentRepairDetailItem.id}/preview`, { method: 'POST' });
-        showToast((res.ok ? '预览通过：' : '预览未通过：') + (res.message || ''), res.ok ? 'success' : 'warning', 5000);
+        const prefix = res.resolved ? '已核实目标存在并结案：' : (res.ok ? '预览通过：' : '预览未通过：');
+        showToast(prefix + (res.message || ''), res.ok ? 'success' : 'warning', 5500);
         await openRepairDetailModal(currentRepairDetailItem.id);
+        loadTransferRepairData();
       } catch (e) {
         showToast(`预览校验失败: ${e.message}`, 'error', 6000);
       }
+    }
+
+    async function protectRepairFromDetail() {
+      if (!currentRepairDetailItem) return;
+      await protectRepairItemWithConfirm(currentRepairDetailItem.id, 'repairDetailModal');
     }
 
     async function verifyRepairFromDetail() {
@@ -14377,18 +14438,67 @@
       await executeSingleRepair(currentRepairDetailItem.id);
     }
 
+    function syncRepairChoiceFormByMediaType(mediaType) {
+      const isMovie = mediaType === 'movie';
+      const tvFieldIds = [
+        'repairChoiceSeasonField',
+        'repairChoiceOffsetField',
+        'repairChoiceTvDetailRow',
+        'repairChoiceSpecialField',
+        'repairChoiceScopeField',
+      ];
+      for (const id of tvFieldIds) {
+        const el = document.getElementById(id);
+        if (el) el.classList.toggle('hidden', isMovie);
+      }
+      const tvInputIds = [
+        'repairChoiceSeason',
+        'repairChoiceOffset',
+        'repairChoiceEpisodes',
+        'repairChoicePart',
+        'repairChoiceSpecialHandling',
+      ];
+      for (const id of tvInputIds) {
+        const inputEl = document.getElementById(id);
+        if (inputEl) inputEl.disabled = isMovie;
+      }
+      const movieHint = document.getElementById('repairChoiceMovieHint');
+      if (movieHint) movieHint.classList.toggle('hidden', !isMovie);
+      if (isMovie) {
+        const thisRunRadio = document.querySelector && document.querySelector('input[name="repairChoiceScopeRadio"][value="this_run"]');
+        if (thisRunRadio) thisRunRadio.checked = true;
+      }
+    }
+
+    async function protectRepairFromChoiceModal() {
+      const itemId = document.getElementById('repairChoiceItemId').value;
+      if (!itemId) return;
+      await protectRepairItemWithConfirm(itemId, 'repairChoiceModal');
+    }
+
     async function openRepairChoiceModal(itemId) {
       try {
         const item = await api(`/api/moviepilot/transfer-repair/items/${itemId}`);
         const plan = item.plan || {};
+        const mediaType = item.media_type || 'tv';
         document.getElementById('repairChoiceItemId').value = item.id;
-        document.getElementById('repairChoiceTitle').value = item.title || item.mp_title || '';
-        document.getElementById('repairChoiceTmdbId').value = item.tmdb_id || '';
-        document.getElementById('repairChoiceMediaType').value = item.media_type || 'tv';
-        document.getElementById('repairChoiceSeason').value = item.season_number !== null && item.season_number !== undefined ? item.season_number : 1;
-        document.getElementById('repairChoiceOffset').value = plan.episode_offset || 0;
-        document.getElementById('repairChoiceEpisodes').value = (item.episode_numbers || []).join(', ');
-        document.getElementById('repairChoicePart').value = item.part || '';
+        document.getElementById('repairChoiceTitle').value = String(item.title || item.mp_title || '');
+        document.getElementById('repairChoiceTmdbId').value = item.tmdb_id ? String(item.tmdb_id) : '';
+        document.getElementById('repairChoiceMediaType').value = mediaType;
+        document.getElementById('repairChoiceSeason').value = mediaType === 'movie'
+          ? ''
+          : (item.season_number !== null && item.season_number !== undefined ? item.season_number : 1);
+        document.getElementById('repairChoiceOffset').value = mediaType === 'movie' ? 0 : (plan.episode_offset || 0);
+        document.getElementById('repairChoiceEpisodes').value = mediaType === 'movie' ? '' : (item.episode_numbers || []).join(', ');
+        document.getElementById('repairChoicePart').value = mediaType === 'movie' ? '' : (item.part || '');
+        const spSelect = document.getElementById('repairChoiceSpecialHandling');
+        if (spSelect) spSelect.value = mediaType === 'movie' ? 'standard' : (plan.special_handling || (item.is_special ? 'special' : 'standard'));
+        syncRepairChoiceFormByMediaType(mediaType);
+        const protBtn = document.getElementById('repairChoiceProtectBtn');
+        if (protBtn) {
+          const canProtect = !item.is_protected && item.status !== 'resolved' && item.status !== 'submitted' && item.status !== 'verifying' && item.status !== 'protected';
+          protBtn.classList.toggle('hidden', !canProtect);
+        }
         const pvBox = document.getElementById('repairChoicePreviewBox');
         if (pvBox) {
           pvBox.classList.add('hidden');
@@ -14396,7 +14506,7 @@
         }
         openModal('repairChoiceModal');
       } catch (e) {
-        alert(`加载修复项失败: ${e.message}`);
+        showToast(`加载修复项失败: ${e.message}`, 'error', 6000);
       }
     }
 
@@ -14404,15 +14514,16 @@
       const itemId = document.getElementById('repairChoiceItemId').value;
       if (!itemId) return;
 
-      const title = document.getElementById('repairChoiceTitle').value.trim();
-      const tmdbRaw = document.getElementById('repairChoiceTmdbId').value.trim();
+      const title = String(document.getElementById('repairChoiceTitle').value || '').trim();
+      const tmdbRaw = String(document.getElementById('repairChoiceTmdbId').value || '').trim();
       const mediaType = document.getElementById('repairChoiceMediaType').value;
+      const isMovie = mediaType === 'movie';
       const season = parseInt(document.getElementById('repairChoiceSeason').value, 10);
-      const offset = parseInt(document.getElementById('repairChoiceOffset').value, 10) || 0;
-      const epsStr = document.getElementById('repairChoiceEpisodes').value.trim();
-      const part = document.getElementById('repairChoicePart').value.trim() || null;
-      const specialHandling = document.getElementById('repairChoiceSpecialHandling').value;
-      const scopeRadio = document.querySelector('input[name="repairChoiceScopeRadio"]:checked');
+      const offset = isMovie ? 0 : (parseInt(document.getElementById('repairChoiceOffset').value, 10) || 0);
+      const epsStr = isMovie ? '' : document.getElementById('repairChoiceEpisodes').value.trim();
+      const part = isMovie ? null : (document.getElementById('repairChoicePart').value.trim() || null);
+      const specialHandling = isMovie ? 'standard' : document.getElementById('repairChoiceSpecialHandling').value;
+      const scopeRadio = isMovie ? null : document.querySelector('input[name="repairChoiceScopeRadio"]:checked');
       const rememberScope = scopeRadio ? scopeRadio.value : 'this_run';
 
       let eps = [];
@@ -14425,11 +14536,11 @@
           title: title,
           tmdb_id: tmdbRaw ? parseInt(tmdbRaw, 10) : null,
           media_type: mediaType,
-          season_number: mediaType === 'movie' ? null : (isNaN(season) ? 1 : season),
-          episode_numbers: mediaType === 'movie' ? [] : eps,
+          season_number: isMovie ? null : (isNaN(season) ? 1 : season),
+          episode_numbers: isMovie ? [] : eps,
           episode_offset: offset,
           part: part,
-          is_special: specialHandling === 'special',
+          is_special: !isMovie && specialHandling === 'special',
           special_handling: specialHandling,
           remember_scope: rememberScope,
         };
@@ -14444,7 +14555,8 @@
           const pvBox = document.getElementById('repairChoicePreviewBox');
           if (pvBox) {
             pvBox.classList.remove('hidden');
-            pvBox.textContent = (pv.ok ? '✓ MP 预览通过 → ' : '✗ MP 预览受阻 → ')
+            const lead = pv.resolved ? '✓ 目标已核实入库并自动结案 → ' : (pv.ok ? '✓ MP 预览通过 → ' : '✗ MP 预览受阻 → ');
+            pvBox.textContent = lead
               + (pv.message || '')
               + (pv.preview && pv.preview.target_path ? ` | 目标: ${pv.preview.target_path}` : '');
           }

@@ -1,5 +1,10 @@
 # MediaFlow 版本管理
 
+## v2.6.24 媒体整理修复 `copy 失败` 主动目标核查、电影参数表单按类型简繁适配与卡片预览/搁置体验升级（2026-12-08）
+
+- **全链路主动目标核查与防重拷去重（扫描 / 重诊断 / 预览 / 执行前）**　定位电影《逃出布迪秀》（`#110203`，14.17 GB）等 `copy 失败` 且 MoviePilot 历史未写入 `dest_fileitem`、实际视频已完整落盘目标库却被误挂为「可自动修复」等待下次重试才识破的根因：新增 `_StorageProbeCache.is_work_in_mp_queue` 与 `resolve_expected_target_path`（单轮缓存 `get_manual_target_path` 与只读 `preview=true`，当同作品/同季处于 MP 活跃整理队列时自动跳过远程预览严防 `JobManager._job_view` 并发锁）。现于增量扫描/单条重诊断（`_diagnose_record_with_probe`）、单条预览（`preview_repair_item`）及批量执行阶段 A（`execute_repair_plans`）全链路核查预期目标文件路径：目标已完备落盘直接结案为 `resolved / already_present_verified`（零重复拷贝）；目标存在但残缺偏小立即拦截转为 `conflict`（严防静默覆盖）；目标尚未落盘则提前写入 `expected_target_path` 供详情直视预期落盘路径。
+- **电影参数表单按媒体类型动态显隐与卡片预览/核实/防误触搁置闭环**　修复电影条目打开「补充选择/修改参数」弹窗仍展示并默认填 `1` 季号、集号偏移、目标集号、特辑归属与剧集复用作用域的问题：新增 `syncRepairChoiceFormByMediaType`，电影模式下自动隐藏并禁用全部电视剧专属字段、展示电影专属指引且提交时不携带季集或规则复用（兼容切回 `tv` 恢复全部字段），同步补齐 `<label for>`、`role="status"` 预览回执与字符串安全转换。重构 `renderTransferRepairItemCard` 操作区：在 `ready` 卡片补齐「预览」「重新核实」「修改参数」直达按钮（与“待预览并整理”提示对齐），在 `needs_confirmation` / `conflict` 卡片补齐「重新核实」；保持卡片行尾零易误触盾牌，并在「详情」与「修改参数」弹窗内提供带二次确认的「暂不处理(搁置)」按钮（移入「规则与记录 → 跳过与搁置记录」随时无损恢复）。新增 `tests/test_v2624_transfer_repair_copy_probe_and_movie_ux.py` 与 `tests/test_v2624_transfer_repair_ui.js` 并注册至 `tests/run_all_tests.py`，10 套前后端回归全部通过；升级《MediaFlow媒体整理智能修复需求与交互方案》至 `v2.6.24`。
+
 ## v2.6.23 批量退订增量落盘快照、MP已不存在陈旧项自动核销与失败/跳过明细透出（2026-12-08）
 
 - **批量退订每 5 项增量落盘与同步快照**　定位上一轮批量退订中途重启导致已删条目仍残留在 `sub_unified_snapshot_v1`、下一轮批量提交时误报 `退订失败` 的根因：`batch_delete_subscriptions` 原本只在整批循环末尾才统一提交 `OperationLog` 并调用 `mutate_unified_snapshot_on_delete`。现改为每满 5 项触发一次短事务检查点（写入操作日志、同步更新 `sub_cd2_inventory_v1` 并从 `sub_unified_snapshot_v1` 增量剔除已完成项），既避免中途重启遗留幽灵快照，又杜绝长循环持有 SQLite 写锁。

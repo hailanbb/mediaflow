@@ -20,6 +20,8 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.24 媒体整理修复 copy 失败主动目标核查与预览/执行前防重拷去重验收", "cmd": [sys.executable, "tests/test_v2624_transfer_repair_copy_probe_and_movie_ux.py"], "type": "python"},
+    {"name": "v2.6.24 媒体整理修复电影表单动态显隐与卡片预览/核实/搁置交互验收", "cmd": ["node", "tests/test_v2624_transfer_repair_ui.js"], "type": "node"},
     {"name": "v2.6.22 订阅二级快速筛选栏、退订删源并发提速与实时进度弹窗、补缺推送假失败队列对账验收", "cmd": [sys.executable, "tests/test_v2622_quick_filter_fast_cleanup_and_push_reconcile.py"], "type": "python"},
     {"name": "v2.6.21 Emby官方命名规范全覆盖与重名刮削副本原地清理验收", "cmd": [sys.executable, "tests/test_v2621_emby_naming_and_duplicate_scrape_copies.py"], "type": "python"},
     {"name": "v2.6.19 订阅删源孤儿多目录组免疫、实盘单目录自愈放行与过期站点资源一键重查验收", "cmd": [sys.executable, "tests/test_v2619_orphan_group_and_site_recheck.py"], "type": "python"},

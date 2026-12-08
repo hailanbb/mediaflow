@@ -27,6 +27,7 @@ from app.core.transfer_repair import (
     extract_season_and_episodes,
     find_companion_subtitles,
     format_episode_detail,
+    is_qualified_target_video,
     normalize_file_path,
     parse_clean_title,
     parse_mp_preview_response,
@@ -108,6 +109,17 @@ def _match_season_dir_number(dir_name: str) -> int | None:
     return parse_mp_season_number(dir_name)
 
 
+def _is_explicit_video_file_path(path: str, base_dir: str = "") -> bool:
+    """判断路径是否为明确的视频文件路径（而非目标根目录）。"""
+    norm = normalize_file_path(path)
+    if not norm or norm == "/":
+        return False
+    if base_dir and norm == normalize_file_path(base_dir):
+        return False
+    ext = posixpath.splitext(norm)[1].lower()
+    return ext in VIDEO_EXTENSIONS
+
+
 class _StorageProbeCache:
     """单轮扫描/核验内的远程目录级缓存与跨库归档核验缓存，避免重复调用 MP/CD2。"""
 
@@ -123,6 +135,8 @@ class _StorageProbeCache:
         self._success_history_cache: dict[str, list[dict[str, Any]]] = {}
         self._failure_history_cache: dict[str, list[dict[str, Any]]] = {}
         self._queue_cache: tuple[bool, list[dict[str, Any]]] | None = None
+        self._target_cfg_cache: dict[tuple[str, str], dict[str, Any]] = {}
+        self._expected_target_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._cd2 = cd2_client
         self._owns_cd2 = False
         self._cd2_dir_cache: dict[str, tuple[bool, list[dict[str, Any]]]] = {}
@@ -191,6 +205,153 @@ class _StorageProbeCache:
             log.debug("读取 MoviePilot 整理队列异常: %s", exc)
             self._queue_cache = (False, [])
         return self._queue_cache
+
+    async def is_work_in_mp_queue(
+        self,
+        *,
+        source_path: str = "",
+        tmdb_id: int | None = None,
+        title: str = "",
+        season_number: int | None = None,
+    ) -> bool:
+        """检查目标文件或同作品同季当前是否在 MP 整理队列中（规避 JobManager 同季预览锁）。"""
+        ok, tasks = await self.get_mp_queue_tasks()
+        if not ok or not tasks:
+            return False
+        norm_src = normalize_file_path(source_path)
+        title_clean = str(title or "").strip()
+        for q_task in tasks:
+            q_src = normalize_file_path(q_task.get("src_path") or "")
+            if norm_src and q_src and q_src == norm_src:
+                return True
+            q_season = _parse_queue_season_num(q_task.get("season"))
+            q_tmdb = q_task.get("tmdbid")
+            q_title = str(q_task.get("title") or "").strip()
+            if tmdb_id and q_tmdb and int(q_tmdb) == int(tmdb_id) and q_season == season_number:
+                return True
+            if title_clean and q_title and q_title == title_clean and q_season == season_number:
+                return True
+        return False
+
+    async def resolve_expected_target_path(
+        self,
+        *,
+        source_path: str,
+        src_storage: str,
+        src_fileitem: dict[str, Any] | None,
+        media_type: str,
+        title: str,
+        tmdb_id: int | None,
+        season_number: int | None,
+        episode_numbers: list[int],
+        part: str | None = None,
+        episode_offset: int = 0,
+        transfer_type: str | None = None,
+    ) -> dict[str, Any]:
+        """只读解析 MP 预期落盘文件路径（用于 copy 失败且无 dest_fileitem 时的主动目标核查）。"""
+        if not self.mp or not (
+            hasattr(self.mp, "get_manual_target_path") and hasattr(self.mp, "manual_transfer_v2")
+        ):
+            return {"ok": False, "target_path": "", "target_storage": src_storage or "local"}
+
+        norm_src = normalize_file_path(source_path)
+        eff_src_storage = src_storage or "local"
+        cache_key = (
+            eff_src_storage,
+            norm_src,
+            media_type,
+            tmdb_id,
+            season_number,
+            tuple(episode_numbers or []),
+            part or "",
+            int(episode_offset or 0),
+        )
+        if cache_key in self._expected_target_cache:
+            return self._expected_target_cache[cache_key]
+
+        # 避免同作品同季正在 MP 整理队列运行时触发 JobManager._job_view 并发锁
+        if await self.is_work_in_mp_queue(
+            source_path=norm_src,
+            tmdb_id=tmdb_id,
+            title=title,
+            season_number=season_number,
+        ):
+            res = {"ok": False, "skipped_busy": True, "target_path": "", "target_storage": eff_src_storage}
+            self._expected_target_cache[cache_key] = res
+            return res
+
+        parent_dir = posixpath.dirname(norm_src) or "/"
+        cfg_key = (eff_src_storage, parent_dir)
+        if cfg_key not in self._target_cfg_cache:
+            cfg: dict[str, Any] = {
+                "target_storage": eff_src_storage,
+                "target_dir": "",
+                "transfer_type": transfer_type,
+                "scrape": None,
+                "library_type_folder": None,
+                "library_category_folder": None,
+            }
+            try:
+                tp_res = await self.mp.get_manual_target_path(src_fileitem or norm_src, storage=eff_src_storage)
+                tp_data = tp_res.get("data") if isinstance(tp_res, dict) else None
+                if isinstance(tp_data, dict):
+                    cfg["target_storage"] = str(tp_data.get("target_storage") or eff_src_storage)
+                    cfg["target_dir"] = str(tp_data.get("target_path") or "")
+                    cfg["transfer_type"] = tp_data.get("transfer_type") or transfer_type
+                    if isinstance(tp_data.get("scrape"), bool):
+                        cfg["scrape"] = tp_data["scrape"]
+                    if isinstance(tp_data.get("library_type_folder"), bool):
+                        cfg["library_type_folder"] = tp_data["library_type_folder"]
+                    if isinstance(tp_data.get("library_category_folder"), bool):
+                        cfg["library_category_folder"] = tp_data["library_category_folder"]
+            except Exception as exc:
+                log.debug("预期目标目录匹配异常(%s): %s", norm_src, exc)
+            self._target_cfg_cache[cfg_key] = cfg
+
+        cfg = self._target_cfg_cache[cfg_key]
+        target_storage = str(cfg.get("target_storage") or eff_src_storage)
+        target_dir = str(cfg.get("target_dir") or "")
+        payload = build_mp_manual_transfer_payload(
+            logid=None,
+            fileitem=src_fileitem,
+            source_path=norm_src,
+            src_storage=eff_src_storage,
+            media_type=media_type,
+            tmdb_id=tmdb_id,
+            season_number=season_number,
+            episode_numbers=episode_numbers,
+            part=part,
+            episode_offset=int(episode_offset or 0),
+            target_storage=target_storage,
+            target_path=target_dir or None,
+            transfer_type=cfg.get("transfer_type") or transfer_type,
+            scrape=cfg.get("scrape"),
+            library_type_folder=cfg.get("library_type_folder"),
+            library_category_folder=cfg.get("library_category_folder"),
+            preview=True,
+            background=False,
+            allow_logid=False,
+        )
+        try:
+            raw_pv = await self.mp.manual_transfer_v2(payload)
+            parsed = parse_mp_preview_response(raw_pv, expected_source_path=norm_src)
+        except Exception as exc:
+            log.debug("只读预期目标预览异常(%s): %s", norm_src, exc)
+            res = {"ok": False, "target_path": "", "target_storage": target_storage, "error": str(exc)}
+            self._expected_target_cache[cache_key] = res
+            return res
+
+        exp_path = normalize_file_path(parsed.get("target_path") or "")
+        is_file = _is_explicit_video_file_path(exp_path, base_dir=target_dir)
+        res = {
+            "ok": bool(parsed.get("ok") and is_file),
+            "target_path": exp_path if is_file else "",
+            "target_storage": target_storage,
+            "target_dir": target_dir,
+            "reason": str(parsed.get("reason") or ""),
+        }
+        self._expected_target_cache[cache_key] = res
+        return res
 
     async def list_dir(self, storage: str, dir_path: str) -> tuple[bool, list[dict[str, Any]], str]:
         norm_dir = normalize_file_path(dir_path)
@@ -1093,6 +1254,83 @@ async def _diagnose_record_with_probe(
                 archived_target=arch_hit,
             )
 
+    # 6. copy 失败且原历史无 dest_fileitem 时，主动向 MP 只读解析预期目标路径并实盘核查
+    #    防止“拷贝尾步报错但目标视频其实已完整落盘”被误挂为待修复，或残缺目标未被及时拦截
+    can_probe_expected = (
+        storage_healthy
+        and bool(src_probe["exists"])
+        and not dest_path
+        and diag["status"] != "resolved"
+        and diag["error_category"] == "copy_failed"
+        and (
+            (diag["media_type"] == "movie" and bool(diag["tmdb_id"] or diag["title"]))
+            or (
+                diag["media_type"] != "movie"
+                and bool(diag["title"])
+                and diag["season_number"] is not None
+                and bool(diag["episode_numbers"])
+            )
+        )
+    )
+    if can_probe_expected:
+        plan_obj = diag.get("plan_json") or {}
+        exp_res = await probe_cache.resolve_expected_target_path(
+            source_path=src_path,
+            src_storage=src_storage,
+            src_fileitem=src_probe.get("entry") or src_fi or None,
+            media_type=diag["media_type"],
+            title=diag["title"],
+            tmdb_id=diag["tmdb_id"],
+            season_number=diag["season_number"],
+            episode_numbers=list(diag["episode_numbers"] or []),
+            part=diag["part"],
+            episode_offset=int(plan_obj.get("episode_offset") or 0),
+            transfer_type=diag.get("mp_mode") or None,
+        )
+        exp_path = normalize_file_path(exp_res.get("target_path") or "")
+        exp_storage = str(exp_res.get("target_storage") or dest_storage or src_storage)
+        if exp_res.get("ok") and exp_path:
+            exp_probe = await probe_cache.probe_file(exp_storage, exp_path)
+            if exp_probe["healthy"] and exp_probe["exists"]:
+                diag = diagnose_failure_record(
+                    rec,
+                    source_exists=bool(src_probe["exists"]),
+                    target_exists=True,
+                    target_file_size=int(exp_probe["size"] or 0),
+                    source_file_size=int(src_probe["size"] or 0),
+                    storage_healthy=True,
+                    storage_error="",
+                    active_rules=active_rules,
+                    dest_dir_sample=posixpath.dirname(exp_path),
+                    subsequent_success=subsequent_success,
+                    companion_subtitles=subs,
+                    failed_storage="",
+                    failed_dir="",
+                )
+                diag["target_path"] = exp_path
+                diag["dest_storage"] = exp_storage
+                sp_ev = diag.get("evidence_json", {}).get("storage_probe")
+                if isinstance(sp_ev, dict):
+                    sp_ev["target_path"] = exp_path
+                    sp_ev["expected_target_path"] = exp_path
+                    sp_ev["expected_target_storage"] = exp_storage
+                    sp_ev["expected_target_probed"] = True
+                tv_ev = diag.get("target_verify_json")
+                if isinstance(tv_ev, dict):
+                    tv_ev["dest_path"] = exp_path
+                    tv_ev["dest_storage"] = exp_storage
+                pl_ev = diag.get("plan_json")
+                if isinstance(pl_ev, dict):
+                    pl_ev["target_path"] = exp_path
+                    pl_ev["target_dir"] = posixpath.dirname(exp_path)
+                    pl_ev["target_storage"] = exp_storage
+            elif exp_probe["healthy"]:
+                sp_ev = diag.get("evidence_json", {}).get("storage_probe")
+                if isinstance(sp_ev, dict):
+                    sp_ev["expected_target_path"] = exp_path
+                    sp_ev["expected_target_storage"] = exp_storage
+                    sp_ev["expected_target_probed"] = True
+
     return diag, src_probe
 
 
@@ -1643,134 +1881,196 @@ async def preview_repair_item(
         return {"ok": False, "message": "修复项不存在"}
 
     probe_cache = _StorageProbeCache(mp_client)
-    src_storage = item.src_storage or item.storage or "local"
-    src_probe = await probe_cache.probe_file(src_storage, item.source_path)
-    if not src_probe["healthy"]:
-        checked_dir = src_probe.get("checked_dir") or posixpath.dirname(normalize_file_path(item.source_path)) or "/"
-        ev = json.loads(item.evidence_json or "{}")
-        ev.setdefault("storage_probe", {}).update({
-            "storage_healthy": False,
-            "storage_error": src_probe["error"],
-            "checked_storage": src_storage,
-            "checked_dir": checked_dir,
-        })
-        item.evidence_json = json.dumps(ev, ensure_ascii=False)
-        item.status = "waiting_environment"
-        item.skip_reason = None
-        item.main_block_reason = (
-            f"待核实：预览前存储 [{src_storage}] 目录 [{checked_dir}] 读取异常 ({src_probe['error']})，"
-            "保留修复项待恢复后重查"
-        )
-        item.updated_at = _utc_now()
-        await db.commit()
-        return {"ok": False, "message": item.main_block_reason}
-    if not src_probe["exists"]:
-        item.status = "skipped"
-        item.skip_reason = "source_missing"
-        item.main_block_reason = "预览前核实源文件已不存在，跳过修复"
-        item.updated_at = _utc_now()
-        await db.commit()
-        return {"ok": False, "message": item.main_block_reason}
-
-    fresh_fi = src_probe["entry"] or json.loads(item.src_fileitem_json or "{}")
-    if fresh_fi:
-        item.src_fileitem_json = json.dumps(fresh_fi, ensure_ascii=False)
-    item.file_size = int(src_probe["size"] or item.file_size or 0)
-
-    # 调用 MP target-path 匹配推荐目标配置（含目录级 scrape / library_*_folder 策略透传）
-    plan = json.loads(item.plan_json or "{}")
-    target_storage = item.target_storage or item.dest_storage or src_storage
-    target_dir = ""
-    transfer_type = item.mp_mode or None
-    scrape_flag: bool | None = plan.get("scrape") if isinstance(plan.get("scrape"), bool) else None
-    lib_type_folder: bool | None = (
-        plan.get("library_type_folder") if isinstance(plan.get("library_type_folder"), bool) else None
-    )
-    lib_cat_folder: bool | None = (
-        plan.get("library_category_folder") if isinstance(plan.get("library_category_folder"), bool) else None
-    )
-    if hasattr(mp_client, "get_manual_target_path"):
-        tp_res = await mp_client.get_manual_target_path(fresh_fi or item.source_path, storage=src_storage)
-        tp_data = tp_res.get("data") if isinstance(tp_res, dict) else None
-        if isinstance(tp_data, dict):
-            target_storage = tp_data.get("target_storage") or target_storage
-            target_dir = tp_data.get("target_path") or ""
-            transfer_type = tp_data.get("transfer_type") or transfer_type
-            if isinstance(tp_data.get("scrape"), bool):
-                scrape_flag = tp_data["scrape"]
-            if isinstance(tp_data.get("library_type_folder"), bool):
-                lib_type_folder = tp_data["library_type_folder"]
-            if isinstance(tp_data.get("library_category_folder"), bool):
-                lib_cat_folder = tp_data["library_category_folder"]
-
-    episodes = json.loads(item.episode_numbers_json or "[]")
-    dest_risk = bool(plan.get("dest_cleanup_risk") or json.loads(item.dest_fileitem_json or "{}"))
-
-    payload = build_mp_manual_transfer_payload(
-        logid=item.latest_history_id,
-        fileitem=fresh_fi,
-        source_path=item.source_path,
-        src_storage=src_storage,
-        media_type=item.media_type,
-        tmdb_id=item.tmdb_id,
-        season_number=item.season_number,
-        episode_numbers=episodes,
-        part=item.part,
-        episode_offset=int(plan.get("episode_offset") or 0),
-        target_storage=target_storage,
-        target_path=target_dir or None,
-        transfer_type=transfer_type,
-        scrape=scrape_flag,
-        library_type_folder=lib_type_folder,
-        library_category_folder=lib_cat_folder,
-        preview=True,
-        allow_logid=not dest_risk,
-    )
-
     try:
-        raw_preview = await mp_client.manual_transfer_v2(payload)
-    except Exception as exc:
-        return {"ok": False, "message": f"调用 MoviePilot 预览失败: {exc}"}
+        src_storage = item.src_storage or item.storage or "local"
+        src_probe = await probe_cache.probe_file(src_storage, item.source_path)
+        if not src_probe["healthy"]:
+            checked_dir = src_probe.get("checked_dir") or posixpath.dirname(normalize_file_path(item.source_path)) or "/"
+            ev = json.loads(item.evidence_json or "{}")
+            ev.setdefault("storage_probe", {}).update({
+                "storage_healthy": False,
+                "storage_error": src_probe["error"],
+                "checked_storage": src_storage,
+                "checked_dir": checked_dir,
+            })
+            item.evidence_json = json.dumps(ev, ensure_ascii=False)
+            item.status = "waiting_environment"
+            item.skip_reason = None
+            item.main_block_reason = (
+                f"待核实：预览前存储 [{src_storage}] 目录 [{checked_dir}] 读取异常 ({src_probe['error']})，"
+                "保留修复项待恢复后重查"
+            )
+            item.updated_at = _utc_now()
+            await db.commit()
+            return {"ok": False, "message": item.main_block_reason}
+        if not src_probe["exists"]:
+            item.status = "skipped"
+            item.skip_reason = "source_missing"
+            item.main_block_reason = "预览前核实源文件已不存在，跳过修复"
+            item.updated_at = _utc_now()
+            await db.commit()
+            return {"ok": False, "message": item.main_block_reason}
 
-    parsed = parse_mp_preview_response(raw_preview, expected_source_path=item.source_path)
-    preview_record = {
-        "checked_at": _utc_now().isoformat(),
-        "ok": parsed["ok"],
-        "reason": parsed["reason"],
-        "target_path": parsed["target_path"] or target_dir,
-        "target_storage": target_storage,
-        "transfer_type": transfer_type or "",
-        "scrape": scrape_flag,
-        "library_type_folder": lib_type_folder,
-        "library_category_folder": lib_cat_folder,
-        "items": parsed["items"][:5],
-        "source_size_snapshot": item.file_size,
-        "plan_hash": item.plan_hash,
-    }
-    item.preview_json = json.dumps(preview_record, ensure_ascii=False)
-    if parsed["target_path"]:
-        item.target_path = parsed["target_path"]
-        item.target_storage = target_storage
-        plan["target_path"] = parsed["target_path"]
-        plan["target_storage"] = target_storage
-        plan["transfer_type"] = transfer_type or ""
-        if scrape_flag is not None:
-            plan["scrape"] = scrape_flag
-        if lib_type_folder is not None:
-            plan["library_type_folder"] = lib_type_folder
-        if lib_cat_folder is not None:
-            plan["library_category_folder"] = lib_cat_folder
-        item.plan_json = json.dumps(plan, ensure_ascii=False)
-        item.plan_hash = calculate_plan_hash(plan)
-    item.updated_at = _utc_now()
-    await db.commit()
+        fresh_fi = src_probe["entry"] or json.loads(item.src_fileitem_json or "{}")
+        if fresh_fi:
+            item.src_fileitem_json = json.dumps(fresh_fi, ensure_ascii=False)
+        item.file_size = int(src_probe["size"] or item.file_size or 0)
 
-    return {
-        "ok": parsed["ok"],
-        "preview": preview_record,
-        "plan_hash": item.plan_hash,
-        "message": parsed["reason"],
-    }
+        # 调用 MP target-path 匹配推荐目标配置（含目录级 scrape / library_*_folder 策略透传）
+        plan = json.loads(item.plan_json or "{}")
+        target_storage = item.target_storage or item.dest_storage or src_storage
+        target_dir = ""
+        transfer_type = item.mp_mode or None
+        scrape_flag: bool | None = plan.get("scrape") if isinstance(plan.get("scrape"), bool) else None
+        lib_type_folder: bool | None = (
+            plan.get("library_type_folder") if isinstance(plan.get("library_type_folder"), bool) else None
+        )
+        lib_cat_folder: bool | None = (
+            plan.get("library_category_folder") if isinstance(plan.get("library_category_folder"), bool) else None
+        )
+        if hasattr(mp_client, "get_manual_target_path"):
+            tp_res = await mp_client.get_manual_target_path(fresh_fi or item.source_path, storage=src_storage)
+            tp_data = tp_res.get("data") if isinstance(tp_res, dict) else None
+            if isinstance(tp_data, dict):
+                target_storage = tp_data.get("target_storage") or target_storage
+                target_dir = tp_data.get("target_path") or ""
+                transfer_type = tp_data.get("transfer_type") or transfer_type
+                if isinstance(tp_data.get("scrape"), bool):
+                    scrape_flag = tp_data["scrape"]
+                if isinstance(tp_data.get("library_type_folder"), bool):
+                    lib_type_folder = tp_data["library_type_folder"]
+                if isinstance(tp_data.get("library_category_folder"), bool):
+                    lib_cat_folder = tp_data["library_category_folder"]
+
+        episodes = json.loads(item.episode_numbers_json or "[]")
+        dest_risk = bool(plan.get("dest_cleanup_risk") or json.loads(item.dest_fileitem_json or "{}"))
+
+        payload = build_mp_manual_transfer_payload(
+            logid=item.latest_history_id,
+            fileitem=fresh_fi,
+            source_path=item.source_path,
+            src_storage=src_storage,
+            media_type=item.media_type,
+            tmdb_id=item.tmdb_id,
+            season_number=item.season_number,
+            episode_numbers=episodes,
+            part=item.part,
+            episode_offset=int(plan.get("episode_offset") or 0),
+            target_storage=target_storage,
+            target_path=target_dir or None,
+            transfer_type=transfer_type,
+            scrape=scrape_flag,
+            library_type_folder=lib_type_folder,
+            library_category_folder=lib_cat_folder,
+            preview=True,
+            allow_logid=not dest_risk,
+        )
+
+        try:
+            raw_preview = await mp_client.manual_transfer_v2(payload)
+        except Exception as exc:
+            return {"ok": False, "message": f"调用 MoviePilot 预览失败: {exc}"}
+
+        parsed = parse_mp_preview_response(raw_preview, expected_source_path=item.source_path)
+        preview_record = {
+            "checked_at": _utc_now().isoformat(),
+            "ok": parsed["ok"],
+            "reason": parsed["reason"],
+            "target_path": parsed["target_path"] or target_dir,
+            "target_storage": target_storage,
+            "transfer_type": transfer_type or "",
+            "scrape": scrape_flag,
+            "library_type_folder": lib_type_folder,
+            "library_category_folder": lib_cat_folder,
+            "items": parsed["items"][:5],
+            "source_size_snapshot": item.file_size,
+            "plan_hash": item.plan_hash,
+        }
+        item.preview_json = json.dumps(preview_record, ensure_ascii=False)
+        if parsed["target_path"]:
+            item.target_path = parsed["target_path"]
+            item.target_storage = target_storage
+            plan["target_path"] = parsed["target_path"]
+            plan["target_storage"] = target_storage
+            plan["transfer_type"] = transfer_type or ""
+            if scrape_flag is not None:
+                plan["scrape"] = scrape_flag
+            if lib_type_folder is not None:
+                plan["library_type_folder"] = lib_type_folder
+            if lib_cat_folder is not None:
+                plan["library_category_folder"] = lib_cat_folder
+            item.plan_json = json.dumps(plan, ensure_ascii=False)
+            item.plan_hash = calculate_plan_hash(plan)
+
+        # 预览拿到明确目标视频路径后，顺手实盘核查目标是否已完备存在或残缺冲突
+        resolved_by_preview = False
+        conflict_by_preview = False
+        preview_msg = parsed["reason"]
+        if parsed["ok"] and _is_explicit_video_file_path(parsed["target_path"] or "", base_dir=target_dir):
+            target_probe = await probe_cache.probe_file(target_storage, parsed["target_path"])
+            if target_probe["healthy"] and target_probe["exists"]:
+                t_size = int(target_probe["size"] or 0)
+                t_ok, t_reason = is_qualified_target_video(
+                    target_exists=True,
+                    target_file_size=t_size,
+                    source_file_size=int(item.file_size or 0),
+                )
+                ev = json.loads(item.evidence_json or "{}")
+                ev.setdefault("storage_probe", {}).update({
+                    "target_exists": True,
+                    "target_file_size": t_size,
+                    "target_path": parsed["target_path"],
+                    "expected_target_path": parsed["target_path"],
+                    "target_qualified": t_ok,
+                    "target_check_reason": t_reason,
+                })
+                item.evidence_json = json.dumps(ev, ensure_ascii=False)
+                item.target_verify_json = json.dumps(
+                    {
+                        "dest_path": parsed["target_path"],
+                        "dest_storage": target_storage,
+                        "target_exists": True,
+                        "target_file_size": t_size,
+                        "source_file_size": int(item.file_size or 0),
+                        "qualified": t_ok,
+                        "archived_verified": False,
+                        "reason": t_reason,
+                    },
+                    ensure_ascii=False,
+                )
+                if t_ok:
+                    resolved_by_preview = True
+                    item.status = "resolved"
+                    item.resolution_code = "already_present_verified"
+                    if item.resolved_at is None:
+                        item.resolved_at = _utc_now()
+                    item.main_block_reason = f"{t_reason}，无需重复整理；MediaFlow 已核实结案（保留 MP 原历史与源文件）"
+                    preview_record["target_already_present"] = True
+                    preview_record["reason"] = item.main_block_reason
+                    item.preview_json = json.dumps(preview_record, ensure_ascii=False)
+                    preview_msg = item.main_block_reason
+                else:
+                    conflict_by_preview = True
+                    item.status = "conflict"
+                    item.main_block_reason = f"预览发现目标同名文件核验未通过（{t_reason}），禁止自动覆盖；请人工对比处理"
+                    preview_record["ok"] = False
+                    preview_record["reason"] = item.main_block_reason
+                    item.preview_json = json.dumps(preview_record, ensure_ascii=False)
+                    preview_msg = item.main_block_reason
+
+        item.updated_at = _utc_now()
+        await db.commit()
+
+        return {
+            "ok": False if conflict_by_preview else parsed["ok"],
+            "resolved": resolved_by_preview,
+            "status": item.status,
+            "preview": preview_record,
+            "plan_hash": item.plan_hash,
+            "message": preview_msg,
+        }
+    finally:
+        await probe_cache.close()
 
 
 async def verify_repair_item(
@@ -2331,6 +2631,57 @@ async def execute_repair_plans(
                         },
                         ensure_ascii=False,
                     )
+
+            # 提交前核查明确目标文件路径：若目标已完备落盘则直接结案免重复拷贝，若残缺则转冲突保护
+            check_target_path = normalize_file_path(item.target_path or "")
+            if _is_explicit_video_file_path(check_target_path, base_dir=target_dir):
+                pre_t_probe = await probe_cache.probe_file(target_storage, check_target_path)
+                if pre_t_probe["healthy"] and pre_t_probe["exists"]:
+                    t_size = int(pre_t_probe["size"] or 0)
+                    src_size_val = int(src_probe["size"] or item.file_size or 0)
+                    t_ok, t_reason = is_qualified_target_video(
+                        target_exists=True,
+                        target_file_size=t_size,
+                        source_file_size=src_size_val,
+                    )
+                    item.target_verify_json = json.dumps(
+                        {
+                            "dest_path": check_target_path,
+                            "dest_storage": target_storage,
+                            "target_exists": True,
+                            "target_file_size": t_size,
+                            "source_file_size": src_size_val,
+                            "qualified": t_ok,
+                            "archived_verified": False,
+                            "reason": t_reason,
+                        },
+                        ensure_ascii=False,
+                    )
+                    if t_ok:
+                        item.status = "resolved"
+                        item.resolution_code = "already_present_verified"
+                        if item.resolved_at is None:
+                            item.resolved_at = _utc_now()
+                        item.main_block_reason = f"提交前核实{t_reason}，无需重复整理；MediaFlow 已核实结案"
+                        item.updated_at = _utc_now()
+                        results_map[item.id] = {
+                            "id": item.id,
+                            "ok": True,
+                            "status": "resolved",
+                            "verified": True,
+                            "message": item.main_block_reason,
+                        }
+                        continue
+                    item.status = "conflict"
+                    item.main_block_reason = f"提交前检测到目标同名文件核验未通过（{t_reason}），禁止自动覆盖；请人工对比处理"
+                    item.updated_at = _utc_now()
+                    results_map[item.id] = {
+                        "id": item.id,
+                        "ok": False,
+                        "status": "conflict",
+                        "reason": item.main_block_reason,
+                    }
+                    continue
 
             staged.append({
                 "item": item,

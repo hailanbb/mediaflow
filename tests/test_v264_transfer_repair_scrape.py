@@ -134,6 +134,11 @@ class TestV264TransferRepairScrape(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(tuple(int(x) for x in VERSION.split(".")), (2, 6, 4))
         for expected_scrape in (True, False):
             mp = ScrapeAwareMockMP(scrape_cfg=expected_scrape)
+            # 本测试验证尚未落盘文件的预览与执行透传 scrape，先移除预置已落盘季目录避免触发 v2.6.24 防重拷短路结案
+            mp.storage_dirs.pop(
+                ("local", "/video/link/电视剧/综艺/密室大逃脱 (2019) [tmdbid=89861]/Season 7"),
+                None,
+            )
             await get_or_create_baseline(self.db, mp)
             iid = f"item-scrape-{expected_scrape}"
             self.db.add(
