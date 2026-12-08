@@ -13776,9 +13776,12 @@
     let currentRepairDetailItem = null;
     let currentTransferRepairSummary = null;
     let currentTransferRepairItems = [];
+    let currentSkippedRepairItems = [];
+    let currentSkippedRepairTotal = 0;
     let transferRepairPollTimer = null;
     let transferRepairPollingBusy = false;
     const selectedTransferRepairIds = new Set();
+    const selectedSkippedRepairIds = new Set();
 
     function stopTransferRepairAutoPoll() {
       if (transferRepairPollTimer) {
@@ -13963,6 +13966,7 @@
     function switchTransferRepairTab(tab) {
       currentTransferRepairTab = tab;
       selectedTransferRepairIds.clear();
+      selectedSkippedRepairIds.clear();
       updateTransferRepairBatchBtn();
       ['pending', 'executing', 'resolved', 'rules_records'].forEach(t => {
         const btn = document.getElementById(`trTab-${t}`);
@@ -14079,9 +14083,17 @@
           updateTransferRepairBatchBtn();
           const [rules, skippedResp] = await Promise.all([
             api('/api/moviepilot/transfer-repair/rules'),
-            api('/api/moviepilot/transfer-repair/items?tab=rules_records&group_by=none&limit=50'),
+            api('/api/moviepilot/transfer-repair/items?tab=rules_records&group_by=none&limit=200'),
           ]);
-          renderRulesAndRecords(container, rules, skippedResp.items || []);
+          const skippedItems = skippedResp.items || [];
+          const skippedTotal = Math.max(Number(skippedResp.total ?? skippedItems.length) || 0, skippedItems.length);
+          currentSkippedRepairItems = skippedItems;
+          currentSkippedRepairTotal = skippedTotal;
+          const validSkippedIds = new Set(skippedItems.map(it => String(it.id)));
+          Array.from(selectedSkippedRepairIds).forEach(id => {
+            if (!validSkippedIds.has(String(id))) selectedSkippedRepairIds.delete(id);
+          });
+          renderRulesAndRecords(container, rules, skippedItems, skippedTotal);
           return;
         }
 
@@ -14295,7 +14307,14 @@
       `;
     }
 
-    function renderRulesAndRecords(container, rules, skippedItems) {
+    function renderRulesAndRecords(container, rules, skippedItems, skippedTotal = null) {
+      const totalSkipped = Math.max(Number(skippedTotal ?? skippedItems.length) || 0, skippedItems.length);
+      const selectedCnt = skippedItems.filter(it => selectedSkippedRepairIds.has(String(it.id))).length;
+      const allSelected = skippedItems.length > 0 && selectedCnt === skippedItems.length;
+      const skippedCountLabel = totalSkipped > skippedItems.length
+        ? `共 ${totalSkipped} 条 · 当前显示 ${skippedItems.length} 条`
+        : `${totalSkipped} 条`;
+
       const rulesHtml = rules.length === 0 ? `
         <div class="p-4 text-center text-slate-400 text-xs border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
           暂无已保存的智能复用规则。可在“补充选择”弹窗中勾选“记住此下载包/目录模板”以创建规则。
@@ -14310,48 +14329,69 @@
             </div>
             <div class="text-slate-500 font-mono text-[11px] truncate">作用域特征: ${escapeHtml(r.scope_key)}</div>
           </div>
-          <button onclick="deleteRepairRule('${r.id}')" class="text-slate-400 hover:text-red-500 p-1.5 transition"><i class="fa-solid fa-trash-can text-xs"></i></button>
+          <button type="button" onclick="deleteRepairRule('${escapeHtml(r.id)}')" aria-label="删除规则 ${escapeHtml(r.show_title)}" class="text-slate-400 hover:text-red-500 p-1.5 transition"><i class="fa-solid fa-trash-can text-xs" aria-hidden="true"></i></button>
         </div>
       `).join('');
 
       const skippedHtml = skippedItems.length === 0 ? `
         <div class="p-4 text-center text-slate-400 text-xs border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
           暂无被跳过或搁置的记录。
-        </div>` : skippedItems.map(it => `
+        </div>` : skippedItems.map(it => {
+          const safeId = escapeHtml(String(it.id));
+          const fileLabel = escapeHtml(it.file_basename || it.source_path || '');
+          const errLabel = escapeHtml(it.raw_error || it.main_block_reason || '');
+          const checkedAttr = selectedSkippedRepairIds.has(String(it.id)) ? 'checked' : '';
+          const statusTag = it.skip_reason === 'source_missing' ? '源不存在跳过' : (it.is_protected ? '已搁置' : '已记录');
+          return `
         <div class="p-2.5 rounded-lg border border-slate-100 dark:border-slate-800/60 text-xs flex items-center justify-between gap-2">
-          <div class="min-w-0 flex-1">
-            <div class="font-mono truncate text-slate-700 dark:text-slate-300">${escapeHtml(it.file_basename || it.source_path)}</div>
-            <div class="text-[11px] text-slate-400 truncate">${escapeHtml(it.raw_error || it.main_block_reason || '')}</div>
+          <div class="flex items-start gap-2.5 min-w-0 flex-1">
+            <input type="checkbox" id="trSkipChk-${safeId}" ${checkedAttr} onchange="toggleSkippedRepairSelect('${safeId}', this.checked)" class="mt-0.5 rounded accent-indigo-600 flex-shrink-0">
+            <label for="trSkipChk-${safeId}" class="min-w-0 flex-1 cursor-pointer">
+              <div class="font-mono truncate text-slate-700 dark:text-slate-300">${fileLabel}</div>
+              <div class="text-[11px] text-slate-400 truncate">${errLabel}</div>
+            </label>
           </div>
           <div class="flex items-center gap-2 flex-shrink-0">
-            <span class="text-[11px] px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">${it.skip_reason === 'source_missing' ? '源不存在跳过' : (it.is_protected ? '已搁置' : '已记录')}</span>
-            <button onclick="restoreSingleRepair('${it.id}')" class="px-2.5 py-1 rounded border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-[11px] font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-100 transition">恢复待处理</button>
-            <button onclick="openRepairDetailModal('${it.id}')" class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] text-slate-500 hover:text-indigo-600">详情</button>
+            <span class="text-[11px] px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">${statusTag}</span>
+            <button type="button" onclick="restoreSingleRepair('${safeId}')" aria-label="恢复待处理 ${fileLabel}" class="px-2.5 py-1 rounded border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 text-[11px] font-medium text-indigo-600 dark:text-indigo-300 hover:bg-indigo-100 transition">恢复待处理</button>
+            <button type="button" onclick="openRepairDetailModal('${safeId}')" aria-label="详情 ${fileLabel}" class="px-2 py-1 rounded border border-slate-200 dark:border-slate-700 text-[11px] text-slate-500 hover:text-indigo-600">详情</button>
           </div>
         </div>
-      `).join('');
+      `;
+        }).join('');
 
       container.innerHTML = `
         <div class="space-y-4">
           <div>
             <h3 class="text-xs font-bold text-slate-900 dark:text-white mb-2 flex items-center gap-1.5">
-              <i class="fa-solid fa-brain text-indigo-500"></i> 已保存的经验复用规则 (第 6.4 节)
+              <i class="fa-solid fa-brain text-indigo-500" aria-hidden="true"></i> 已保存的经验复用规则 (第 6.4 节)
             </h3>
             <div class="space-y-2">${rulesHtml}</div>
           </div>
 
           <div class="pt-2">
-            <div class="flex items-center justify-between gap-2 mb-1">
+            <div class="flex items-center justify-between gap-2 mb-1 flex-wrap">
               <h3 class="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                <i class="fa-solid fa-forward text-slate-400"></i> 跳过与搁置记录 (${skippedItems.length} 条)
+                <i class="fa-solid fa-forward text-slate-400" aria-hidden="true"></i> 跳过与搁置记录 (${skippedCountLabel})
               </h3>
-              ${skippedItems.length > 0 ? `
-                <button onclick="restoreAllSkippedRepairs()" class="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-600 dark:text-indigo-300 text-[11px] font-semibold transition">
-                  <i class="fa-solid fa-rotate-left mr-1"></i>全部恢复待处理
-                </button>
+              ${totalSkipped > 0 ? `
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <button type="button" id="trSelectAllSkippedBtn" onclick="toggleSelectAllSkippedRepairs()" class="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-medium transition">
+                    ${allSelected ? '取消全选' : `全选当前 (${skippedItems.length})`}
+                  </button>
+                  <button type="button" id="trDeleteSelectedSkippedBtn" onclick="deleteSelectedSkippedRepairs()" class="${selectedCnt > 0 ? '' : 'hidden '}px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold transition">
+                    <i class="fa-solid fa-trash-can mr-1" aria-hidden="true"></i>批量删除所选 (${selectedCnt})
+                  </button>
+                  <button type="button" id="trDeleteAllSkippedBtn" onclick="deleteAllSkippedRepairs()" class="px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 dark:text-rose-300 text-[11px] font-semibold transition">
+                    <i class="fa-solid fa-trash-can mr-1" aria-hidden="true"></i>清空全部 (${totalSkipped})
+                  </button>
+                  <button type="button" onclick="restoreAllSkippedRepairs()" class="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-600 dark:text-indigo-300 text-[11px] font-semibold transition">
+                    <i class="fa-solid fa-rotate-left mr-1" aria-hidden="true"></i>全部恢复待处理
+                  </button>
+                </div>
               ` : ''}
             </div>
-            <p class="text-[11px] text-slate-400 mb-2">源文件已移删自动跳过或手动搁置的条目；点击「恢复待处理」可解除搁置并保留已填季集参数重新归入待处理。</p>
+            <p class="text-[11px] text-slate-400 mb-2">源文件已移删自动跳过或手动搁置的条目；勾选后可批量删除本地记录（绝不删 MoviePilot 历史或媒体文件，且后续扫描不会重新导入已删旧失败），或点击「恢复待处理」保留已填参数重新归入待处理。</p>
             <div class="space-y-1.5">${skippedHtml}</div>
           </div>
         </div>
@@ -14605,10 +14645,97 @@
           method: 'POST',
           body: JSON.stringify({ scope: 'skipped_and_protected' }),
         });
+        selectedSkippedRepairIds.clear();
         showToast(res.message || '已全部恢复至待处理', 'success', 5200);
         loadTransferRepairData();
       } catch (e) {
         showToast(`批量恢复失败: ${e.message}`, 'error', 6000);
+      }
+    }
+
+    function updateSkippedRepairSelectionUI() {
+      const items = currentSkippedRepairItems || [];
+      const selectedCnt = items.filter(it => selectedSkippedRepairIds.has(String(it.id))).length;
+      const allSelected = items.length > 0 && selectedCnt === items.length;
+      const selAllBtn = document.getElementById('trSelectAllSkippedBtn');
+      const delSelBtn = document.getElementById('trDeleteSelectedSkippedBtn');
+
+      if (selAllBtn) {
+        selAllBtn.textContent = allSelected ? '取消全选' : `全选当前 (${items.length})`;
+      }
+      if (delSelBtn) {
+        if (selectedCnt > 0) {
+          delSelBtn.classList.remove('hidden');
+          delSelBtn.innerHTML = `<i class="fa-solid fa-trash-can mr-1" aria-hidden="true"></i>批量删除所选 (${selectedCnt})`;
+        } else {
+          delSelBtn.classList.add('hidden');
+        }
+      }
+    }
+
+    function toggleSkippedRepairSelect(itemId, checked) {
+      const key = String(itemId || '');
+      if (!key) return;
+      if (checked) selectedSkippedRepairIds.add(key);
+      else selectedSkippedRepairIds.delete(key);
+      updateSkippedRepairSelectionUI();
+    }
+
+    function toggleSelectAllSkippedRepairs() {
+      const items = currentSkippedRepairItems || [];
+      if (items.length === 0) return;
+      const allSelected = items.every(it => selectedSkippedRepairIds.has(String(it.id)));
+      items.forEach(it => {
+        const key = String(it.id);
+        if (allSelected) selectedSkippedRepairIds.delete(key);
+        else selectedSkippedRepairIds.add(key);
+        const chk = document.getElementById(`trSkipChk-${key}`);
+        if (chk) chk.checked = !allSelected;
+      });
+      updateSkippedRepairSelectionUI();
+    }
+
+    async function deleteSelectedSkippedRepairs() {
+      const ids = Array.from(selectedSkippedRepairIds);
+      if (ids.length === 0) {
+        showToast('请先勾选需要删除的跳过或搁置记录', 'warning', 3200);
+        return;
+      }
+      if (!confirm(`确认删除已勾选的 ${ids.length} 条跳过/搁置记录吗？\n\n安全提示：仅删除 MediaFlow 本地台账记录，绝不删除 MoviePilot 历史或任何磁盘/网盘文件；已删旧失败 ID 后续扫描不会重新导入。`)) {
+        return;
+      }
+      try {
+        const res = await api('/api/moviepilot/transfer-repair/delete-batch', {
+          method: 'POST',
+          body: JSON.stringify({ item_ids: ids }),
+        });
+        selectedSkippedRepairIds.clear();
+        showToast(res.message || `已删除 ${res.deleted || 0} 条记录`, res.ok ? 'success' : 'warning', 5200);
+        loadTransferRepairData();
+      } catch (e) {
+        showToast(`批量删除失败: ${e.message}`, 'error', 6000);
+      }
+    }
+
+    async function deleteAllSkippedRepairs() {
+      const total = Math.max(Number(currentSkippedRepairTotal || 0), (currentSkippedRepairItems || []).length);
+      if (total <= 0) {
+        showToast('当前没有可清空的跳过或搁置记录', 'info', 3200);
+        return;
+      }
+      if (!confirm(`确认清空全部 ${total} 条跳过与搁置记录吗？\n\n安全提示：仅清理 MediaFlow 本地台账记录，绝不删除 MoviePilot 历史或任何磁盘/网盘文件；已清理的旧失败 ID 后续扫描不会重新导入。`)) {
+        return;
+      }
+      try {
+        const res = await api('/api/moviepilot/transfer-repair/delete-batch', {
+          method: 'POST',
+          body: JSON.stringify({ scope: 'skipped_and_protected' }),
+        });
+        selectedSkippedRepairIds.clear();
+        showToast(res.message || `已清空 ${res.deleted || 0} 条记录`, res.ok ? 'success' : 'warning', 5200);
+        loadTransferRepairData();
+      } catch (e) {
+        showToast(`清空失败: ${e.message}`, 'error', 6000);
       }
     }
 

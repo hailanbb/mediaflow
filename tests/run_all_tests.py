@@ -20,6 +20,8 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.26 媒体整理修复跳过与搁置记录批量删除与防回灌验收", "cmd": [sys.executable, "tests/test_transfer_repair_skipped_batch_delete.py"], "type": "python"},
+    {"name": "v2.6.26 媒体整理修复跳过与搁置记录批量删除前端契约验收", "cmd": ["node", "tests/test_transfer_repair_skipped_delete_ui.js"], "type": "node"},
     {"name": "v2.6.25 GitHub Issues #1/#2：一致版本优先、手工干预、外部刷新与 TMDB 剧集分组处置验收 (V01-V17)", "cmd": [sys.executable, "tests/test_v2625_github_issues.py"], "type": "python"},
     {"name": "v2.6.25 副本预览策略切换、按组手工干预与状态同步前端契约验收", "cmd": ["node", "tests/test_v2625_clean_override_ui.js"], "type": "node"},
     {"name": "v2.6.24 媒体整理修复 copy 失败主动目标核查与预览/执行前防重拷去重验收", "cmd": [sys.executable, "tests/test_v2624_transfer_repair_copy_probe_and_movie_ux.py"], "type": "python"},

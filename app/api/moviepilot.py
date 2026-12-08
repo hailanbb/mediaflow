@@ -1007,6 +1007,11 @@ class TransferRepairBatchRestoreRequest(BaseModel):
     scope: str | None = None
 
 
+class TransferRepairBatchDeleteRequest(BaseModel):
+    item_ids: list[str] | None = None
+    scope: str | None = None
+
+
 class TransferRepairPlanUpdateRequest(BaseModel):
     title: str | None = None
     media_type: str | None = None
@@ -1315,6 +1320,18 @@ async def restore_transfer_repair_items_batch_endpoint(
     finally:
         if mp:
             await mp.close()
+
+
+@router.post("/transfer-repair/delete-batch")
+async def delete_transfer_repair_items_batch_endpoint(
+    req: TransferRepairBatchDeleteRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """批量删除跳过与搁置记录（仅清理 MediaFlow 本地台账并记住已见历史 ID 防回灌，绝不删 MP 历史或媒体文件）。"""
+    from app.services.transfer_repair_service import delete_repair_items_batch
+    item_ids = req.item_ids if req else None
+    scope = req.scope if req else None
+    return await delete_repair_items_batch(db, item_ids=item_ids, scope=scope)
 
 
 @router.post("/transfer-repair/items/{item_id}/protect")

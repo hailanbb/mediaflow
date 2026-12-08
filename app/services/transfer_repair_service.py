@@ -3312,6 +3312,127 @@ async def restore_repair_items_batch(
     }
 
 
+async def delete_repair_items_batch(
+    db: AsyncSession,
+    *,
+    item_ids: list[str] | None = None,
+    scope: str | None = None,
+) -> dict[str, Any]:
+    """批量删除跳过与搁置记录（仅清理 MediaFlow 本地台账，保留已见 MP 历史 ID 防下次扫描回灌）。"""
+    allowed_statuses = ["skipped", "protected"]
+    cleaned_ids = list(dict.fromkeys(str(x).strip() for x in (item_ids or []) if str(x).strip()))
+
+    if cleaned_ids:
+        rows = (
+            await db.execute(
+                select(TransferRepairItem).where(
+                    TransferRepairItem.id.in_(cleaned_ids),
+                    TransferRepairItem.status.in_(allowed_statuses),
+                )
+            )
+        ).scalars().all()
+        ignored_cnt = max(0, len(cleaned_ids) - len(rows))
+    elif scope == "skipped_and_protected":
+        rows = (
+            await db.execute(
+                select(TransferRepairItem).where(
+                    TransferRepairItem.status.in_(allowed_statuses)
+                )
+            )
+        ).scalars().all()
+        ignored_cnt = 0
+    elif scope == "skipped_only":
+        rows = (
+            await db.execute(
+                select(TransferRepairItem).where(
+                    TransferRepairItem.status == "skipped"
+                )
+            )
+        ).scalars().all()
+        ignored_cnt = 0
+    elif scope == "protected_only":
+        rows = (
+            await db.execute(
+                select(TransferRepairItem).where(
+                    TransferRepairItem.status == "protected"
+                )
+            )
+        ).scalars().all()
+        ignored_cnt = 0
+    else:
+        return {
+            "ok": False,
+            "deleted": 0,
+            "ignored": 0,
+            "skipped_deleted": 0,
+            "protected_deleted": 0,
+            "message": "请先勾选要删除的跳过/搁置记录或指定清理范围",
+        }
+
+    if not rows:
+        msg = "当前没有可删除的跳过或搁置记录"
+        if ignored_cnt > 0:
+            msg = f"所选 {ignored_cnt} 条记录均不在跳过/搁置状态，未执行删除"
+        return {
+            "ok": True,
+            "deleted": 0,
+            "ignored": ignored_cnt,
+            "skipped_deleted": 0,
+            "protected_deleted": 0,
+            "message": msg,
+        }
+
+    # 将被删记录关联的 MP 历史 ID 同步沉淀到基线 scan_cursor.seen_history_ids，避免下次扫描回灌旧失败
+    deleted_ids: list[str] = []
+    deleted_history_ids: set[int] = set()
+    skipped_deleted = 0
+    protected_deleted = 0
+    for it in rows:
+        deleted_ids.append(it.id)
+        if it.status == "protected" or it.is_protected:
+            protected_deleted += 1
+        else:
+            skipped_deleted += 1
+        if int(it.latest_history_id or 0) > 0:
+            deleted_history_ids.add(int(it.latest_history_id))
+        try:
+            for hid in json.loads(it.mp_history_ids_json or "[]"):
+                if int(hid or 0) > 0:
+                    deleted_history_ids.add(int(hid))
+        except Exception:
+            pass
+
+    baseline = (await db.execute(select(TransferRepairBaseline).limit(1))).scalar_one_or_none()
+    if baseline is not None and deleted_history_ids:
+        cursor = _load_scan_cursor(baseline)
+        merged_seen = set(cursor.get("seen_history_ids") or []) | deleted_history_ids
+        max_deleted_hid = max(deleted_history_ids)
+        cursor["seen_history_ids"] = list(merged_seen)
+        cursor["latest_checked_id"] = max(int(cursor.get("latest_checked_id") or 0), max_deleted_hid)
+        _save_scan_cursor(baseline, cursor)
+        baseline.last_scanned_history_id = max(int(baseline.last_scanned_history_id or 0), max_deleted_hid)
+        baseline.updated_at = _utc_now()
+
+    await db.execute(delete(TransferRepairItem).where(TransferRepairItem.id.in_(deleted_ids)))
+    await db.commit()
+
+    parts: list[str] = []
+    if skipped_deleted:
+        parts.append(f"跳过记录 {skipped_deleted} 条")
+    if protected_deleted:
+        parts.append(f"搁置记录 {protected_deleted} 条")
+    detail = "（" + "、".join(parts) + "）" if parts else ""
+    extra = f"，另有 {ignored_cnt} 条非跳过/搁置项已自动忽略" if ignored_cnt else ""
+    return {
+        "ok": True,
+        "deleted": len(deleted_ids),
+        "ignored": ignored_cnt,
+        "skipped_deleted": skipped_deleted,
+        "protected_deleted": protected_deleted,
+        "message": f"已删除 {len(deleted_ids)} 条本地记录{detail}{extra}（未触碰 MoviePilot 历史与媒体文件）",
+    }
+
+
 async def scrape_repair_target(
     db: AsyncSession,
     mp_client: MoviePilotClient,

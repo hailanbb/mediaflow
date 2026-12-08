@@ -1,5 +1,10 @@
 # MediaFlow 版本管理
 
+## v2.6.26 媒体整理修复「跳过与搁置记录」勾选批量删除、一键清空与历史 ID 防回灌沉淀（2026-12-08）
+
+- **新增跳过与搁置记录批量删除接口与防回灌沉淀（`POST /api/moviepilot/transfer-repair/delete-batch`）**　在 `app/services/transfer_repair_service.py` 新增 `delete_repair_items_batch`（支持传入 `item_ids` 按勾选删除，或 `scope: "skipped_and_protected" | "skipped_only" | "protected_only"` 按范围清理）：后端强制白名单限定仅删 `status in ('skipped', 'protected')` 条目（误传活跃或已解决 ID 自动忽略并汇报 `ignored`）；删除前将关联的全部 MP 历史 ID 沉淀写入基线 `scan_cursor.seen_history_ids` 并同步对齐 `last_scanned_history_id`，确保下次「立即检查」绝不把已清理的旧失败重新拉回（未来新产生的更大失败 ID 仍按 R33 正常识别），且严守绝不删除 MoviePilot 历史或任何本地/网盘媒体文件的安全底线。
+- **前端真实总数展示、列表勾选与防误触批量删除交互**　将「规则与记录 → 跳过与搁置记录」拉取上限由 `50` 提升至 `200` 并透出真实总数 `total`（超页时显示 `共 N 条 · 当前显示 M 条`）；每行左侧新增显式 `<label for>` 关联的原生勾选框，标题右侧补齐「全选当前 / 取消全选」「批量删除所选 (N)」「清空全部 (总数)」三个操作入口（全量二次 `confirm()` 确认 + 非阻塞 Toast 反馈与计数即时刷新）。新增 `tests/test_transfer_repair_skipped_batch_delete.py` 与 `tests/test_transfer_repair_skipped_delete_ui.js` 并纳入 `tests/run_all_tests.py`，11 套相关回归全部通过；升级《MediaFlow媒体整理智能修复需求与交互方案》至 `v2.6.26`。
+
 ## v2.6.25 同集多版本一致优先与手工干预、外部处理后状态刷新、TMDB 剧集分组取证与尾集番外处置（2026-12-08）
 
 - **响应 GitHub Issue #2：同集多版本「与他集一致优先」策略、副本标记误判修复与按组手工干预闭环**　修复 `review_engine.py` 仅替换 `SxxE{集}` 导致单集标题拆散整季版本组、退化为逐集只比最高画质，以及 `rank_copy` 副本标记正则把 `DDP5.1 / AAC2.0 / Atmos 7.1` 误判为 `(1)` 副本的缺陷；升级 `REVIEW_RULES_VERSION = "v2.6.25"`，新增剥离单集标题的 `extract_release_profile` 发行特征画像与全季锚点多数基准（占比 `>= 50%` 确立主导版本），默认启用 `consistency_first`（与他集一致优先）并支持在清理预览弹窗一键切换为 `quality_first`（最高画质优先）。保留列表全量覆盖目录内保留视频（含超出官方总集数的集号，标注 `超范围，另行处置`）。扩展 `/api/archive/clean-preview` 与 `/api/archive/clean` 支持 `strategy` 与按同内容等价组手工覆盖 `manual_keep_overrides`（优先按稳定 CD2 `file_id` 匹配，前后端双重强制每组至少保留 1 个有效视频，支持全保留与一键「只保留此版」，伴生 `.nfo/.jpg` 随人工选择联动重算，严禁跨组删除加长版/花絮/外挂字幕，并保留 G24 指纹防漂移校验）。

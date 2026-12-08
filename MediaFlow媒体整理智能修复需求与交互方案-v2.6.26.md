@@ -1,14 +1,27 @@
 # MediaFlow「媒体整理修复」智能诊断、自动修复需求与交互方案
 
-现行版本 `v2.6.24` · 2026-12-08。此前实盘记录与环境版本见下文各期核查日期。
+现行版本 `v2.6.26` · 2026-12-08。此前实盘记录与环境版本见下文各期核查日期。
 
 本文对应「MoviePilot 运维 → 媒体整理修复」，重点解决电视剧整理失败时，需要人工寻找记录、选择作品、媒体类型、季号、集号并重新整理的问题；同时覆盖跨机部署（Windows 宿主机 + Linux/Docker NAS + CloudDrive2 源库/归档库双端）下的真实存储核查、跨库归档完备核验、目标落地核验与经验复用闭环。电影共享诊断框架，使用独立的电影身份、简化表单与版本规则。
 
-本次变更见「v2.6.24 运维交互」，历史演进见「v2.6.17 运维交互」、「v2.6.4 运维交互」、「v2.6.3 运维交互」、「v2.6.2 运维交互」与「v2.6.1 运维交互」。第 0 节记录以往版本的实现与实盘验证，第 1 至 13 节保留模块设计和分阶段目标。
+本次变更见「v2.6.26 运维交互」，历史演进见「v2.6.24 运维交互」、「v2.6.17 运维交互」、「v2.6.4 运维交互」、「v2.6.3 运维交互」、「v2.6.2 运维交互」与「v2.6.1 运维交互」。第 0 节记录以往版本的实现与实盘验证，第 1 至 13 节保留模块设计和分阶段目标。
 
 **范围约定：默认仅处理模块启用基线之后新发生的整理失败，启用前的存量失败历史暂不治理。** 旧记录保留在 MoviePilot，不导入默认待处理列表、不自动重试、不计入待修复数。下文 2026-11-18 的 670 条历史快照仅作为错误类型分析样本，不是待执行任务清单。
 
 ---
+
+## v2.6.26 运维交互
+
+### 「跳过与搁置记录」勾选批量删除、一键清空与历史 ID 防回灌沉淀
+
+- **新增跳过与搁置记录批量删除接口与严格安全边界（`POST /api/moviepilot/transfer-repair/delete-batch`）**：针对下载器目录清理后 MoviePilot 批量写入大量「源不存在跳过（`skipped / source_missing`）」记录或历史手动搁置（`protected`）记录堆积在「规则与记录 → 跳过与搁置记录」中难以逐条清理的问题，在 `app/services/transfer_repair_service.py` 新增 `delete_repair_items_batch`（支持传入 `item_ids` 按勾选删除，或 `scope: "skipped_and_protected" | "skipped_only" | "protected_only"` 按范围清理）：
+  - **状态白名单强制隔离**：后端严格限定仅允许删除 `status in ('skipped', 'protected')` 的条目，误传 `ready`、`needs_confirmation`、`submitted`、`verifying`、`resolved` 等活跃或已结案 ID 时自动忽略并汇报 `ignored` 计数，绝不误删；
+  - **防重复回灌沉淀**：删除本地 `transfer_repair_items` 记录前，自动提取被删条目关联的全部 `latest_history_id` 与 `mp_history_ids_json`，合并沉淀至基线 `scan_cursor.seen_history_ids` 并同步校准 `last_scanned_history_id`，确保后续「立即检查」或后台定时扫描绝不会把已删旧失败重新拉回列表；若未来 MoviePilot 对同路径产生新的更大失败 ID 仍按 R33 正常纳入诊断；
+  - **外部零破坏底线**：仅清理 MediaFlow 本地 SQLite 修复台账记录，严禁调用 MoviePilot 历史删除接口，绝不触碰任何磁盘或网盘媒体文件。
+- **前端真实总数展示、列表勾选与防误触批量删除交互**：
+  - 将「规则与记录」页签拉取上限由 `50` 提升至 `200`（对齐后端批量恢复上限），标题与「清空全部」按钮直接透出后端真实总数 `total`（当总数大于当前页展示条数时清晰显示 `共 N 条 · 当前显示 M 条`），解决原先超 50 条被静默截断且总数不可见的问题；
+  - 每条「跳过与搁置记录」左侧补齐原生勾选框并通过显式 `<label for="trSkipChk-{id}">` 关联文件名与错误摘要（扩大点击热区、保持无障碍可读，不嵌套冗余列表语义），标题右侧新增 **「全选当前 / 取消全选」**、**「批量删除所选 (N)」**（勾选后按需显现）与 **「清空全部 (总数)」**（不受当前页展示上限限制，按 `scope: "skipped_and_protected"` 一次性清空）；所有删除按钮均经过二次 `confirm()` 确认并明确告知不删 MP 历史与媒体文件，完成后自动清空选中集合、弹出非阻塞 Toast 并刷新页签计数与列表。
+- **自动化验收**：新增 `tests/test_transfer_repair_skipped_batch_delete.py`（4 项隔离用例验证状态白名单防护、超 50 条全量清空、删后二次扫描零回灌及新失败 ID 正常发现、`skipped_only` 分流）与 `tests/test_transfer_repair_skipped_delete_ui.js`（前端契约验证总数展示、原生 checkbox `for/id` 关联、全选/反选、取消确认不发请求、按勾选删除与清空全部），均已注册至 `tests/run_all_tests.py`。
 
 ## v2.6.24 运维交互
 
@@ -408,6 +421,7 @@ flowchart TD
 | `POST /api/moviepilot/transfer-repair/verify-inflight` | 单轮共享缓存批量推进当前在途（`submitted/verifying`）条目的队列与目标落地核验 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/restore` | 将已搁置保护、源缺失跳过或脱离 MP 队列的卡滞项恢复至待处理（保留用户已确认季集） |
 | `POST /api/moviepilot/transfer-repair/restore-batch` | 单轮共享探测缓存批量恢复跳过/搁置项（`skipped_and_protected`）或批量处理脱离队列的空闲核验项（`stalled_executing`） |
+| `POST /api/moviepilot/transfer-repair/delete-batch` | 批量删除跳过/搁置本地记录（支持 `item_ids` 或 `scope=skipped_and_protected\|skipped_only\|protected_only`），严格锁定仅删 `skipped/protected` 并沉淀已见历史 ID 防回灌，不触碰 MP 历史与媒体文件 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/scrape` | 对已落地条目的所属季/专属目录（或平铺单文件）调用 MP 免重拷补刮削并实盘清点 NFO/图片 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/protect` | 兼容接口：搁置或委派 `restore_repair_item` 恢复待处理（禁止对在途/已结案项加锁） |
 | `GET/PUT /api/moviepilot/transfer-repair/settings` | 读取与保存自动化设置（始终携带 `mp_client` 防 0 基线） |
