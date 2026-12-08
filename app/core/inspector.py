@@ -66,6 +66,10 @@ from app.core.identity_resolver import (
     save_verified_metadata_snapshot,
     translate_search_to_local_episodes,
 )
+from app.core.overflow_order import (
+    investigate_overflow_episode_order,
+    is_non_regular_tmdb_episode,
+)
 
 # 非正片判定正则（预告、片花、特辑、宣传片、花絮、Trailer、Teaser 等，杜绝污染正片总集数）
 NON_REGULAR_EP_PATTERN = re.compile(
@@ -1753,13 +1757,72 @@ async def run_inspection(
                         "episode_numbers": list(ep_cand.episode_numbers or []),
                     })
 
+            # 按需执行 TMDB 超范围直连复核 + 剧集分组（Episode Groups）与本地编号口径取证 (v2.6.25)
+            tmdb_order_evidence: dict[str, Any] | None = None
+            if (
+                recognized
+                and total_eps
+                and total_eps > 0
+                and max(recognized) > total_eps
+                and tmdb_id_num
+                and active_tmdb is not None
+                and not active_mapping
+                and not identity_conflict
+                and not is_period_table_season
+            ):
+                try:
+                    overflow_res = await investigate_overflow_episode_order(
+                        tmdb_id=int(tmdb_id_num),
+                        season_num=season_num,
+                        show_name=show_name,
+                        recognized=recognized,
+                        current_total=int(total_eps),
+                        season_files=season_files,
+                        tmdb_client=active_tmdb,
+                        episodes_from_mp=bool((info or {}).get("episodes_from_mp")),
+                        aired_episodes_info=(info or {}).get("raw_episodes_brief"),
+                        legacy_non_regular_pattern=NON_REGULAR_EP_PATTERN,
+                    )
+                    direct_up = overflow_res.get("direct_upgrade")
+                    if isinstance(direct_up, dict) and int(direct_up.get("total") or 0) > int(total_eps):
+                        upgraded_tot = int(direct_up["total"])
+                        total_eps = upgraded_tot
+                        tmdb_tot = upgraded_tot
+                        if direct_up.get("finished"):
+                            season_finished = True
+                        if isinstance(info, dict):
+                            info["total"] = upgraded_tot
+                            info["raw_tmdb_total"] = int(direct_up.get("raw_tmdb_total") or upgraded_tot)
+                            info["finished"] = season_finished
+                            if direct_up.get("episode_titles"):
+                                info["episode_titles"] = direct_up["episode_titles"]
+                        edition_note = (edition_note or "") + f"（已直连 TMDB 复核更新为最新 {upgraded_tot} 集）"
+                        if db is not None and isinstance(info, dict):
+                            async with db_lock:
+                                await save_inspection_snapshot(
+                                    db, f"tmdb:{int(tmdb_id_num)}:S{season_num}",
+                                    "tmdb_season", str(tmdb_id_num), season_num, info,
+                                )
+                    if isinstance(overflow_res.get("tmdb_order_evidence"), dict):
+                        tmdb_order_evidence = overflow_res["tmdb_order_evidence"]
+                except Exception as _ord_err:
+                    log.debug("TMDB 剧集分组取证异常: %s", _ord_err)
+
             status, detail = diagnose_season(
                 recognized=recognized,
                 total_episodes=total_eps,
                 season_finished=season_finished,
                 has_duplicates=bool(duplicates),
                 duplicate_episodes=duplicates,
+                allow_bonus_specials=False,
             )
+            if tmdb_order_evidence and status == "review_needed" and tmdb_order_evidence.get("explanation"):
+                dup_suffix = ""
+                if duplicates:
+                    pos_d = [d for d in duplicates if d > 0]
+                    if pos_d:
+                        dup_suffix = f"；第 {','.join(map(str, pos_d))} 集另有重复版本"
+                detail = f"{tmdb_order_evidence['explanation']}{dup_suffix}"
             if outlier_nums:
                 detail = f"{detail}（已自动隔离断崖集: {outlier_nums}）"
             if pending_emby_extras and status in ("archive_ready", "period_ready"):
@@ -2555,7 +2618,7 @@ async def run_inspection(
                                 season_finished=season_finished,
                                 has_duplicates=False,
                                 duplicate_episodes=[],
-                                allow_bonus_specials=True,
+                                allow_bonus_specials=False,
                             )
                             status = re_st
                             detail = f"{re_det}（{_rp.get('distinct_retention_note') or '多内容版本均已保留'}）"
@@ -2635,6 +2698,9 @@ async def run_inspection(
                 "period_evidence": period_evidence,
                 "broadcast_evidence": broadcast_evidence_payload,
                 **({"mp_pack_evidence": mp_pack_ev} if mp_pack_ev else {}),
+                **({"tmdb_order_evidence": tmdb_order_evidence} if tmdb_order_evidence else {}),
+                **({"raw_tmdb_total": int(info["raw_tmdb_total"])} if info and info.get("raw_tmdb_total") else {}),
+                **({"filtered_non_regular_episodes": list(info["filtered_non_regular_episodes"])} if info and info.get("filtered_non_regular_episodes") else {}),
                 **({"emby_extras_plan": pending_emby_extras} if pending_emby_extras else {}),
                 **({"source_root_followup": True} if source_root_followup_flag else {}),
                 **({"is_pure_show_root_shell": True} if pure_show_root_shell_flag else {}),
@@ -3389,17 +3455,32 @@ async def _fetch_seasons_by_tmdb_id(
             episodes_info = None
             raw_listed_total = 0
             raw_all_aired = False
+            episodes_from_mp = False
+            filtered_non_regular_episodes: list[dict[str, Any]] = []
+            raw_episodes_brief: list[dict[str, Any]] = []
 
             should_fetch_episodes = (needed_set is None or sn in needed_set) and raw_ep_count > 0
 
             if should_fetch_episodes:
                 try:
                     episodes_info = await mp_client.get_tmdb_episodes(tmdb_id, sn) if mp_client else None
+                    if isinstance(episodes_info, list) and episodes_info:
+                        episodes_from_mp = True
                     if not episodes_info and tmdb_client is not None and callable(getattr(type(tmdb_client), "fetch_season_detail", None)):
                         sd, _, _ = await tmdb_client.fetch_season_detail(tmdb_id, sn)
                         episodes_info = sd.get("episodes") if isinstance(sd, dict) else None
+                        episodes_from_mp = False
                     if isinstance(episodes_info, list) and episodes_info:
                         raw_listed_total = len(episodes_info)
+                        raw_episodes_brief = [
+                            {
+                                "episode_number": ep.get("episode_number"),
+                                "name": str(ep.get("name") or ""),
+                                "air_date": str(ep.get("air_date") or ""),
+                                "episode_type": str(ep.get("episode_type") or ""),
+                            }
+                            for ep in episodes_info
+                        ]
                         raw_aired_cnt = 0
                         raw_future_or_undated = False
                         for raw_ep in episodes_info:
@@ -3424,7 +3505,12 @@ async def _fetch_seasons_by_tmdb_id(
                         regular_eps = []
                         for ep in episodes_info:
                             ep_name = str(ep.get("name") or "")
-                            if NON_REGULAR_EP_PATTERN.search(ep_name):
+                            if is_non_regular_tmdb_episode(ep, NON_REGULAR_EP_PATTERN):
+                                filtered_non_regular_episodes.append({
+                                    "episode_number": ep.get("episode_number"),
+                                    "name": ep_name,
+                                    "air_date": str(ep.get("air_date") or ""),
+                                })
                                 if log:
                                     log.info("TMDB tmdb_id=%d S%02d: 自动剔除非正片条目 [%s]", tmdb_id, sn, ep_name)
                                 continue
@@ -3591,6 +3677,9 @@ async def _fetch_seasons_by_tmdb_id(
                 "raw_episode_count": raw_ep_count,
                 "raw_tmdb_total": raw_listed_total if raw_listed_total > 0 else None,
                 "raw_all_aired": raw_all_aired,
+                "episodes_from_mp": episodes_from_mp,
+                "filtered_non_regular_episodes": filtered_non_regular_episodes,
+                "raw_episodes_brief": raw_episodes_brief,
                 "partial_listing": partial_listing,
                 "parts": parts,
                 "ordinals": ordinals,

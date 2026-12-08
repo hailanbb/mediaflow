@@ -65,6 +65,26 @@ class TMDBClient:
         )
         return (res if isinstance(res, dict) else {}), status_kind, err
 
+    async def fetch_tv_episode_groups(
+        self, tv_id: int
+    ) -> tuple[list[dict], str, str | None]:
+        """获取剧集在 TMDB 上的替代剧集分组列表（DVD Order / Crunchyroll 等）。"""
+        data, status_kind, err = await self._request(f"/tv/{tv_id}/episode_groups")
+        if status_kind == "ok" and isinstance(data, dict):
+            return list(data.get("results") or []), status_kind, err
+        return [], status_kind, err
+
+    async def fetch_episode_group_detail(
+        self, group_id: str, language: str | None = None
+    ) -> tuple[dict, str, str | None]:
+        """获取单个 TMDB 剧集分组的逐季逐集排序详情。"""
+        gid = str(group_id or "").strip()
+        if not gid:
+            return {}, "error", "缺少剧集分组 ID"
+        params = {"language": language} if language else {}
+        res, status_kind, err = await self._request(f"/tv/episode_group/{gid}", **params)
+        return (res if isinstance(res, dict) else {}), status_kind, err
+
     async def fetch_search_tv(
         self, query: str, language: str | None = None
     ) -> tuple[list[dict], str, str | None]:

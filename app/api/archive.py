@@ -9,7 +9,7 @@ import os
 import posixpath
 import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -63,6 +63,8 @@ class _ArchiveRequest(BaseModel):
     plan_id: str | None = None
     batch_id: str | None = None
     expected_fingerprints: dict[str, dict[str, Any]] | None = None
+    strategy: Literal["consistency_first", "quality_first"] = "consistency_first"
+    manual_keep_overrides: dict[str, dict[str, list[str]]] | None = None
 
 
 class ArchivePreviewRequest(BaseModel):
@@ -4211,16 +4213,28 @@ async def _clean_duplicates_impl(
                 errors.append(f"{rec.show_name} S{rec.season_number:02d}: 列出网盘文件失败: {_cleanup_error(e)}")
                 continue
 
-            # 使用统一内容等价组算法生成复核清理计划（G01-G05）
+            # 使用统一内容等价组算法生成复核清理计划（G01-G05, v2.6.25 支持一致版本优先与人工覆盖）
             total_eps = rec.total_episodes or len(all_files)
-            plan = generate_review_clean_plan(
-                files=all_files,
-                season_number=rec.season_number,
-                total_episodes=total_eps,
-                force_clean=body.force_clean,
-                active_download_paths=active_dl_paths if was_airing else None,
-                verified_deleted_video_names=deleted_history.get(rec.id, set()),
+            plan_strategy = (confirmed.get("strategy") if confirmed else None) or body.strategy or "consistency_first"
+            plan_overrides = (
+                confirmed.get("manual_keep_overrides")
+                if confirmed and "manual_keep_overrides" in confirmed
+                else ((body.manual_keep_overrides or {}).get(rec.id) if isinstance(body.manual_keep_overrides, dict) else None)
             )
+            try:
+                plan = generate_review_clean_plan(
+                    files=all_files,
+                    season_number=rec.season_number,
+                    total_episodes=total_eps,
+                    force_clean=body.force_clean,
+                    active_download_paths=active_dl_paths if was_airing else None,
+                    verified_deleted_video_names=deleted_history.get(rec.id, set()),
+                    strategy=plan_strategy,
+                    manual_keep_overrides=plan_overrides,
+                )
+            except ValueError as ov_err:
+                errors.append(f"{rec.show_name} S{rec.season_number:02d}: {ov_err}")
+                continue
 
             # G24: 执行前局部复核文件变化，若预览后新增或变化了视频文件导致范围扩大则阻断并要求重新预览
             if confirmed and _clean_selection(plan) != _clean_selection(confirmed):
@@ -4236,7 +4250,7 @@ async def _clean_duplicates_impl(
                     )
                     continue
 
-            # G26: 若全部同集文件均属于不同内容/剪辑版本（无需删除），落库防循环指纹并直接重新分流
+            # G26 & v2.6.25 V15: 若无可清理副本（或外部已手动清理），必须基于实时 all_files 完整重解析集号再重判状态，严禁沿用旧 recognized_episodes_json
             if not plan.get("can_clean") and (plan.get("all_distinct_retained") or (plan.get("status") == "clean_done" and not plan.get("unparsed_videos") and not plan.get("preserved_subdirs") and not plan.get("deferred_files"))):
                 affected_tasks.add(rec.task_id)
                 try:
@@ -4258,6 +4272,33 @@ async def _clean_duplicates_impl(
                     "all_distinct_retained": bool(plan.get("all_distinct_retained")),
                     "distinct_retention_note": plan.get("distinct_retention_note") or "实时核验已无可清理副本",
                 }
+                # 实时重解析目录内剩余正片（防止外部误删唯一正片导致假齐全）
+                live_parsed = [
+                    parse_episode(f["name"], f["path"], f.get("size", 0))
+                    for f in all_files
+                    if not f.get("isDirectory") and is_video_file(f.get("name", ""))
+                ]
+                regular_live = [ep for ep in live_parsed if _verified_video(ep, rec.season_number)]
+                all_live_eps: list[int] = []
+                for lv in regular_live:
+                    all_live_eps.extend(lv.episode_numbers)
+                live_seg = analyze_regular_segment_integrity(
+                    all_files, rec.season_number, rec.total_episodes, require_positive_size=True
+                )
+                live_inc_eps = (
+                    set(live_seg["incomplete_episodes"].keys())
+                    if (not rec.status.startswith("period_") and rec.total_episodes and live_seg["incomplete_episodes"])
+                    else set()
+                )
+                live_recognized = sorted(set(all_live_eps) - live_inc_eps)
+                live_missing = (
+                    sorted(set(range(1, rec.total_episodes + 1)) - set(live_recognized))
+                    if rec.total_episodes
+                    else []
+                )
+                rec.local_episode_count = len(regular_live)
+                rec.recognized_episodes_json = json.dumps(live_recognized)
+                rec.missing_episodes_json = json.dumps(live_missing)
                 rec.evidence_json = json.dumps(ev_cur, ensure_ascii=False)
                 rec.duplicate_episodes_json = "[]"
                 if was_airing:
@@ -4265,17 +4306,17 @@ async def _clean_duplicates_impl(
                     rec.season_finished = False
                     rec.status_detail = f"多内容版本均已保留，返回连载留源（{plan.get('distinct_retention_note') or ''}）"
                 elif rec.status == "review_needed":
-                    cur_rec_eps = json.loads(rec.recognized_episodes_json or "[]")
                     re_st, re_det = diagnose_season(
-                        recognized=cur_rec_eps,
+                        recognized=live_recognized,
                         total_episodes=rec.total_episodes,
                         season_finished=rec.season_finished,
                         has_duplicates=False,
                         duplicate_episodes=[],
-                        allow_bonus_specials=True,
+                        allow_bonus_specials=False,
                     )
                     rec.status = re_st
-                    rec.status_detail = f"{re_det}（{plan.get('distinct_retention_note') or '多内容版本均已保留'}）"
+                    note_tail = plan.get("distinct_retention_note") or "实时核验已无可清理副本"
+                    rec.status_detail = f"{re_det}（{note_tail}）"
                 continue
 
             if not plan.get("can_clean", False):
@@ -4477,8 +4518,10 @@ async def _clean_duplicates_impl(
                                 season_finished=rec.season_finished,
                                 has_duplicates=bool(fresh_duplicates),
                                 duplicate_episodes=fresh_duplicates,
-                                allow_bonus_specials=True,
+                                allow_bonus_specials=False,
                             )
+                            if (ev_after.get("tmdb_order_evidence") or {}).get("explanation") and new_status == "review_needed":
+                                new_detail = str(ev_after["tmdb_order_evidence"]["explanation"])
                         p_ev = ev_after.get("period_evidence") or {}
                         period_status = p_ev.get("source_status") or (rec.status if rec.status.startswith("period_") else "")
                         if not was_airing and period_status in ("period_ready", "period_missing", "period_review"):
@@ -4529,6 +4572,8 @@ async def _clean_duplicates_impl(
                             "show": rec.show_name,
                             "season": rec.season_number,
                             "plan_id": plan.get("plan_id"),
+                            "strategy": plan.get("strategy", "consistency_first"),
+                            "manual_override_groups": plan.get("manual_override_groups") or [],
                             "version_note": plan["version_note"],
                             "deleted_paths": deleted_files_this_season,
                             "failed_paths": failed_items,
@@ -4583,6 +4628,13 @@ class CleanPreviewItem(BaseModel):
     to_delete: list[dict]
     plan_id: str = ""
     rules_version: str = REVIEW_RULES_VERSION
+    strategy: str = "consistency_first"
+    season_consensus_summary: str = ""
+    decision_groups: list[dict[str, Any]] = []
+    manual_override_groups: list[str] = []
+    manual_kept_all: bool = False
+    already_resolved_on_disk: bool = False
+    resolved_summary: str = ""
     reclaimable_bytes: int = 0
     file_fingerprints: dict[str, dict[str, Any]] = {}
     deferred_files: list[dict] = []
@@ -4654,18 +4706,55 @@ async def clean_duplicates_preview(
                 continue
 
             total_eps = rec.total_episodes or len(all_files)
-            plan = generate_review_clean_plan(
-                verified_deleted_video_names=deleted_history.get(rec.id, set()),
-                files=all_files,
-                season_number=rec.season_number,
-                total_episodes=total_eps,
-                force_clean=body.force_clean,
-                active_download_paths=active_dl_paths if was_airing else None,
+            rec_overrides = (
+                (body.manual_keep_overrides or {}).get(rec.id)
+                if isinstance(body.manual_keep_overrides, dict)
+                else None
+            )
+            try:
+                plan = generate_review_clean_plan(
+                    verified_deleted_video_names=deleted_history.get(rec.id, set()),
+                    files=all_files,
+                    season_number=rec.season_number,
+                    total_episodes=total_eps,
+                    force_clean=body.force_clean,
+                    active_download_paths=active_dl_paths if was_airing else None,
+                    strategy=body.strategy or "consistency_first",
+                    manual_keep_overrides=rec_overrides,
+                )
+            except ValueError as ov_err:
+                previews.append(CleanPreviewItem(
+                    season_record_id=rec.id,
+                    show_name=rec.show_name,
+                    season_number=rec.season_number,
+                    can_clean=False,
+                    reason=str(ov_err),
+                    version_note="",
+                    strategy=body.strategy or "consistency_first",
+                    to_keep=[],
+                    to_delete=[],
+                    is_airing=was_airing,
+                ))
+                continue
+            already_resolved = bool(
+                not plan.get("can_clean")
+                and plan.get("status") == "clean_done"
+                and not plan.get("unparsed_videos")
+                and not plan.get("preserved_subdirs")
+                and not plan.get("deferred_files")
+                and not plan.get("manual_kept_all")
+            )
+            resolved_summary = (
+                "网盘实盘已无可清理的重复副本，无需删除文件，可立即同步最新状态。"
+                if already_resolved
+                else ""
             )
             token = media_plans.new_plan_id()
             pending_plans.append((token, rec.task_id, {
                 "task_id": rec.task_id, "season_record_id": rec.id, "season_path": season_path,
                 "show_path": rec.show_path, "force_clean": body.force_clean, "rules_version": REVIEW_RULES_VERSION,
+                "strategy": plan.get("strategy", "consistency_first"),
+                "manual_keep_overrides": rec_overrides or {},
                 "file_fingerprints": plan.get("file_fingerprints") or {},
                 "to_keep": plan.get("to_keep") or [], "to_delete": plan.get("to_delete") or [],
             }))
@@ -4680,6 +4769,13 @@ async def clean_duplicates_preview(
                 to_delete=list(plan.get("to_delete", [])),
                 plan_id=token,
                 rules_version=str(plan.get("rules_version", REVIEW_RULES_VERSION)),
+                strategy=str(plan.get("strategy", "consistency_first")),
+                season_consensus_summary=str(plan.get("season_consensus_summary", "")),
+                decision_groups=list(plan.get("decision_groups") or []),
+                manual_override_groups=list(plan.get("manual_override_groups") or []),
+                manual_kept_all=bool(plan.get("manual_kept_all", False)),
+                already_resolved_on_disk=already_resolved,
+                resolved_summary=resolved_summary,
                 reclaimable_bytes=int(plan.get("reclaimable_bytes", 0)),
                 file_fingerprints=dict(plan.get("file_fingerprints") or {}),
                 deferred_files=list(plan.get("deferred_files") or []),
@@ -7444,6 +7540,143 @@ async def execute_show_root_cleanup(
         plan_id=body.plan_id,
         selected_show_paths=body.selected_show_paths or None,
     )
+
+
+class OverflowSpecialPreviewRequest(BaseModel):
+    season_record_id: str
+    mode: Literal["move_tail_to_season0", "renumber_dvd_to_aired"] = "move_tail_to_season0"
+    target_special_episode: int | None = None
+    shift_from_position: int | None = None
+
+
+class OverflowSpecialExecuteRequest(BaseModel):
+    plan_id: str
+
+
+@router.post("/overflow-special/preview")
+async def preview_overflow_special(
+    body: OverflowSpecialPreviewRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """生成超范围尾集迁入 Season 0 或 DVD 偏移重编号的只读预览计划（v2.6.25，严格零覆盖）。"""
+    from app.core.overflow_order import build_overflow_special_preview
+
+    rec = await db.get(SeasonRecord, body.season_record_id)
+    if not rec:
+        raise HTTPException(status_code=404, detail="剧季记录不存在")
+    cd2 = CloudDrive2Client()
+    try:
+        plan = await build_overflow_special_preview(
+            cd2,
+            rec,
+            mode=body.mode,
+            target_special_episode=body.target_special_episode,
+            shift_from_position=body.shift_from_position,
+        )
+    finally:
+        await cd2.close()
+    if plan.get("ok") and plan.get("can_execute"):
+        token = media_plans.new_plan_id()
+        await media_plans.save_plans(db, "overflow_special_preview", [(token, rec.task_id, plan)])
+        await db.commit()
+        plan["plan_id"] = token
+    return plan
+
+
+@router.post("/overflow-special/execute")
+async def execute_overflow_special(
+    body: OverflowSpecialExecuteRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """执行已确认预览的 Season 0 迁入或 DVD 偏移重编号计划，完成后强读重算剧季状态。"""
+    from app.core.overflow_order import OVERFLOW_SPECIAL_RULES_VERSION, execute_overflow_special_plan
+
+    confirmed = await media_plans.load_plan(db, body.plan_id, "overflow_special_preview")
+    if not confirmed or confirmed.get("rules_version") != OVERFLOW_SPECIAL_RULES_VERSION:
+        return {"ok": False, "message": "处置计划已变化或过期，请重新预览"}
+    rec = await db.get(SeasonRecord, confirmed.get("season_record_id"))
+    if not rec:
+        return {"ok": False, "message": "剧季记录已不存在"}
+    lock = _RECOMMENDED_TASK_LOCKS.setdefault(rec.task_id, asyncio.Lock())
+    if lock.locked():
+        return {"ok": False, "message": "该任务正在处理，请稍后重试"}
+    async with lock:
+        path_locks = await _acquire_show_locks([rec.show_path])
+        cd2 = CloudDrive2Client()
+        try:
+            exec_res = await execute_overflow_special_plan(cd2, confirmed)
+            if exec_res.get("ok"):
+                # 立即强读目录并基于最新实物重算本季状态
+                fresh_files = await cd2.list_files(rec.season_path, force_refresh=True)
+                fresh_parsed = [
+                    parse_episode(f["name"], f["path"], f.get("size", 0))
+                    for f in fresh_files
+                    if not f.get("isDirectory") and is_video_file(f.get("name", ""))
+                ]
+                regular_fresh = [ep for ep in fresh_parsed if _verified_video(ep, rec.season_number)]
+                all_fresh_eps: list[int] = []
+                for fv in regular_fresh:
+                    all_fresh_eps.extend(fv.episode_numbers)
+                from collections import Counter
+                ep_cnt = Counter(all_fresh_eps)
+                fresh_recognized = sorted(set(all_fresh_eps))
+                fresh_duplicates = sorted(n for n, c in ep_cnt.items() if c > 1)
+                fresh_missing = (
+                    sorted(set(range(1, rec.total_episodes + 1)) - set(fresh_recognized))
+                    if rec.total_episodes
+                    else []
+                )
+                new_status, new_detail = diagnose_season(
+                    recognized=fresh_recognized,
+                    total_episodes=rec.total_episodes,
+                    season_finished=rec.season_finished,
+                    has_duplicates=bool(fresh_duplicates),
+                    duplicate_episodes=fresh_duplicates,
+                    allow_bonus_specials=False,
+                )
+                try:
+                    ev_after = json.loads(rec.evidence_json or "{}") if rec.evidence_json else {}
+                except Exception:
+                    ev_after = {}
+                if isinstance(ev_after, dict):
+                    if not rec.total_episodes or not fresh_recognized or max(fresh_recognized) <= rec.total_episodes:
+                        ev_after.pop("tmdb_order_evidence", None)
+                    ev_after["overflow_special_handled"] = {
+                        "mode": confirmed.get("mode"),
+                        "moved": exec_res.get("moved") or [],
+                        "renamed": exec_res.get("renamed") or [],
+                        "dropped_placeholders": exec_res.get("dropped_placeholders") or [],
+                        "handled_at": datetime.now().isoformat(),
+                    }
+                    rec.evidence_json = json.dumps(ev_after, ensure_ascii=False)
+                rec.local_episode_count = len(regular_fresh)
+                rec.recognized_episodes_json = json.dumps(fresh_recognized)
+                rec.duplicate_episodes_json = json.dumps(fresh_duplicates)
+                rec.missing_episodes_json = json.dumps(fresh_missing)
+                rec.status = new_status
+                rec.status_detail = new_detail
+                db.add(OperationLog(
+                    task_id=rec.task_id,
+                    season_record_id=rec.id,
+                    action="overflow_special_handle",
+                    status="completed",
+                    detail_json=json.dumps({
+                        "mode": confirmed.get("mode"),
+                        "moved": exec_res.get("moved") or [],
+                        "renamed": exec_res.get("renamed") or [],
+                        "dropped_placeholders": exec_res.get("dropped_placeholders") or [],
+                        "next_status": new_status,
+                    }, ensure_ascii=False),
+                ))
+                summary = await _refresh_task_summary(rec.task_id, db)
+                await db.commit()
+                exec_res["status"] = new_status
+                exec_res["status_detail"] = new_detail
+                exec_res["summary"] = summary
+            return exec_res
+        finally:
+            await cd2.close()
+            _release_show_locks(path_locks)
 
 
 # 用户主动放弃缺集季与归档已齐清源分离，旧接口门禁不放宽。

@@ -31,7 +31,7 @@ from app.core.episode_parser import (
     parse_episode,
 )
 
-REVIEW_RULES_VERSION = "v2.6.11"
+REVIEW_RULES_VERSION = "v2.6.25"
 
 # 视频与伴生正则
 MEDIA_REGEX = re.compile(
@@ -61,13 +61,202 @@ SPECIAL_E00_REGEX = re.compile(
 TMP_DOWNLOAD_REGEX = re.compile(r"\.(?:part|tmp|temp|download|downloading|crdownload|!qb|aria2|xltd)$", re.IGNORECASE)
 
 
+_DUP_PAREN_RE = re.compile(r"[\(（]\s*(?!19\d\d|20\d\d)[1-9]\d{0,2}\s*[\)）]")
+_DUP_WORD_RE = re.compile(
+    r"(?:^|[\s._\-\(\[（])(?:副本|复本)(?:\s*\d{1,2})?(?:$|[\s._\-\)\]）])"
+    r"|(?:^|[\s._\-\(\[])copy(?:\s*\d{1,2})?(?:$|[\s._\-\)\]])",
+    re.IGNORECASE,
+)
+_DUP_TRAILING_NUM_RE = re.compile(r"(?:_|\s-\s)(?:1|2)$")
+
+_NON_GROUP_TOKENS = {
+    "1080p", "1080i", "2160p", "4k", "uhd", "720p", "480p", "576p", "fhd", "hd", "sd",
+    "web", "dl", "webdl", "web-dl", "webrip", "bdrip", "bluray", "blu-ray", "remux",
+    "hdtv", "dvd", "dvdrip", "brrip", "x264", "x265", "h264", "h265", "h.264", "h.265",
+    "hevc", "avc", "av1", "vp9", "aac", "ac3", "eac3", "ddp", "dd", "dts", "dtshd",
+    "truehd", "atmos", "flac", "opus", "mp3", "pcm", "lpcm", "hdr", "hdr10", "hdr10+",
+    "dv", "dovi", "dolby", "vision", "sdr", "10bit", "8bit", "60fps", "30fps", "mkv",
+    "mp4", "avi", "mov", "ts", "m2ts", "chs", "cht", "chi", "eng", "jpn", "sc", "tc",
+    "gb", "big5", "bilingual", "dual", "multi", "sub", "subs", "raw", "raws", "uncensored",
+    "extended", "proper", "repack", "internal", "nf", "amzn", "dsnp", "atvp", "baha", "b-global",
+}
+
+
+def has_duplicate_copy_marker(filename: str) -> bool:
+    """判定文件名是否含明确副本后缀（排除 DDP5.1 / AAC2.0 / Atmos 7.1 等声道数字写法）。"""
+    if not filename:
+        return False
+    stem = re.sub(r"\.[^./\\]+$", "", str(filename)).strip()
+    if not stem:
+        return False
+    if _DUP_PAREN_RE.search(stem):
+        return True
+    if _DUP_WORD_RE.search(stem):
+        return True
+    if _DUP_TRAILING_NUM_RE.search(stem):
+        return True
+    return False
+
+
+def extract_release_profile(filename: str, season_number: Optional[int] = None) -> Dict[str, Any]:
+    """剥离季集号与单集标题，提取视频发行版本画像（分辨率/来源/编码/动态范围/发布组/容器）。"""
+    f_name = str(filename or "").strip()
+    m_ext = re.search(r"\.[^./\\]+$", f_name)
+    ext = m_ext.group(0).lower() if m_ext else ""
+    stem = f_name[:-len(ext)] if ext else f_name
+    clean_stem = _DUP_PAREN_RE.sub("", stem)
+    clean_stem = _DUP_WORD_RE.sub(" ", clean_stem).strip()
+
+    # 1. 分辨率
+    resolution = ""
+    if re.search(r"(?:^|[^a-z0-9])(?:2160p|4k|uhd)(?:$|[^a-z0-9])", clean_stem, re.I):
+        resolution = "2160p"
+    elif re.search(r"(?:^|[^a-z0-9])(?:1080p|1080i|fhd)(?:$|[^a-z0-9])", clean_stem, re.I):
+        resolution = "1080p"
+    elif re.search(r"(?:^|[^a-z0-9])(?:720p|hd(?![a-z0-9]))(?:$|[^a-z0-9])", clean_stem, re.I):
+        resolution = "720p"
+    elif re.search(r"(?:^|[^a-z0-9])(?:480p|576p|sd)(?:$|[^a-z0-9])", clean_stem, re.I):
+        resolution = "sd"
+
+    # 2. 来源
+    source = ""
+    if re.search(r"(?:^|[^a-z0-9])remux(?:$|[^a-z0-9])", clean_stem, re.I):
+        source = "remux"
+    elif re.search(r"(?:^|[^a-z0-9])bdrip(?:$|[^a-z0-9])", clean_stem, re.I):
+        source = "bdrip"
+    elif re.search(r"(?:^|[^a-z0-9])blu[-.\s]?ray(?:$|[^a-z0-9])", clean_stem, re.I):
+        source = "bluray"
+    elif re.search(r"(?:^|[^a-z0-9])web[-.\s]?dl(?:$|[^a-z0-9])", clean_stem, re.I):
+        source = "web-dl"
+    elif re.search(r"(?:^|[^a-z0-9])web[-.\s]?rip(?:$|[^a-z0-9])", clean_stem, re.I):
+        source = "webrip"
+    elif re.search(r"(?:^|[^a-z0-9])hdtv(?:$|[^a-z0-9])", clean_stem, re.I):
+        source = "hdtv"
+    elif re.search(r"(?:^|[^a-z0-9])dvd(?:rip)?(?:$|[^a-z0-9])", clean_stem, re.I):
+        source = "dvd"
+
+    # 3. 视频编码
+    codec = ""
+    if re.search(r"(?:^|[^a-z0-9])(?:hevc|h\.?265|x265)(?:$|[^a-z0-9])", clean_stem, re.I):
+        codec = "hevc"
+    elif re.search(r"(?:^|[^a-z0-9])(?:avc|h\.?264|x264)(?:$|[^a-z0-9])", clean_stem, re.I):
+        codec = "avc"
+    elif re.search(r"(?:^|[^a-z0-9])av1(?:$|[^a-z0-9])", clean_stem, re.I):
+        codec = "av1"
+    elif re.search(r"(?:^|[^a-z0-9])vp9(?:$|[^a-z0-9])", clean_stem, re.I):
+        codec = "vp9"
+
+    # 4. 动态范围
+    dynamic_range = ""
+    if re.search(r"(?:^|[^a-z0-9])(?:dv|dovi|dolby[.\s_-]?vision)(?:$|[^a-z0-9])", clean_stem, re.I):
+        dynamic_range = "dv"
+    elif re.search(r"(?:^|[^a-z0-9])hdr10\+", clean_stem, re.I):
+        dynamic_range = "hdr10+"
+    elif re.search(r"(?:^|[^a-z0-9])hdr(?:10)?(?:$|[^a-z0-9])", clean_stem, re.I):
+        dynamic_range = "hdr"
+
+    # 5. 语言/字幕标签
+    lang_tags: List[str] = []
+    for tag, pat in (
+        ("CHS", r"(?:^|[^a-z0-9])(?:chs|sc|gb|简中|简日|简体)(?:$|[^a-z0-9])"),
+        ("CHT", r"(?:^|[^a-z0-9])(?:cht|tc|big5|繁中|繁日|繁体)(?:$|[^a-z0-9])"),
+        ("Bilingual", r"(?:双语|中英|中日|bilingual)"),
+    ):
+        if re.search(pat, clean_stem, re.I):
+            lang_tags.append(tag)
+
+    # 6. 发布组 / 字幕组标签（剥离季集号段后识别）
+    release_group = ""
+    release_group_display = ""
+
+    def _is_valid_group_token(tok: str) -> bool:
+        t = tok.strip()
+        if not t or len(t) < 2 or len(t) > 32:
+            return False
+        tl = t.lower()
+        if tl in _NON_GROUP_TOKENS:
+            return False
+        if re.fullmatch(r"\d+(?:\.\d+)?", tl):
+            return False
+        if re.fullmatch(r"s\d{1,3}e\d{1,4}(?:-e?\d{1,4})?", tl):
+            return False
+        if re.search(r"tmdbid|imdbid", tl):
+            return False
+        # 排除纯复合技术块如 x265.FLAC / 1080p.WEB-DL
+        parts = [p for p in re.split(r"[\s._+&-]+", tl) if p]
+        if parts and all((p in _NON_GROUP_TOKENS or re.fullmatch(r"\d+(?:\.\d+)?(?:ch|bit|fps|p|k)?", p)) for p in parts):
+            return False
+        return True
+
+    # 6A. 末尾连字符发布组：...-ADWeb / ... - SubA / ...-HDSWeb
+    m_dash = re.search(r"(?:-|\s-\s)([A-Za-z][A-Za-z0-9@_.]{1,28})$", clean_stem)
+    if m_dash and _is_valid_group_token(m_dash.group(1)):
+        release_group_display = m_dash.group(1).strip()
+        release_group = release_group_display.lower()
+
+    # 6B. 方括号/中文书名方括号字幕组：[LoliHouse] / 【幻樱字幕组】 / [SubA]
+    if not release_group:
+        for m_br in re.finditer(r"[\[\【]([^\]\】]{2,32})[\]\】]", clean_stem):
+            cand = m_br.group(1).strip()
+            if _is_valid_group_token(cand) and not re.search(r"[Ss]\d{1,2}[Ee]\d+", cand):
+                release_group_display = cand
+                release_group = cand.lower()
+                break
+
+    # 6C. 点分发行风格中位于集号之后的纯英文发布组词（如 Show.S01E01.GroupA.mkv）
+    if not release_group:
+        after_ep = re.split(r"[Ss]\d{1,3}[Ee]\d{1,4}(?:-[Ee]?\d{1,4})?", clean_stem, maxsplit=1)
+        tail_seg = after_ep[1] if len(after_ep) > 1 else ""
+        if tail_seg and not re.search(r"[\u4e00-\u9fff]", tail_seg):
+            for tok in reversed([p for p in re.split(r"[\s._\-]+", tail_seg) if p]):
+                if re.fullmatch(r"[A-Za-z][A-Za-z0-9]{2,24}", tok) and _is_valid_group_token(tok):
+                    release_group_display = tok
+                    release_group = tok.lower()
+                    break
+
+    spec_parts = [p for p in (resolution, source, codec, dynamic_range) if p]
+    spec_key = "|".join([resolution, source, codec, dynamic_range, ext]) if spec_parts else ""
+    has_profile_signal = bool(spec_parts or release_group)
+    exact_key = "|".join([release_group, resolution, source, codec, dynamic_range, ext]) if has_profile_signal else ""
+
+    source_display_map = {
+        "remux": "REMUX", "bluray": "BluRay", "bdrip": "BDRip",
+        "web-dl": "WEB-DL", "webrip": "WEBRip", "hdtv": "HDTV", "dvd": "DVD",
+    }
+    codec_display_map = {"hevc": "HEVC", "avc": "AVC", "av1": "AV1", "vp9": "VP9"}
+    dr_display_map = {"dv": "DV", "hdr10+": "HDR10+", "hdr": "HDR"}
+    summary_parts = [
+        resolution,
+        source_display_map.get(source, source),
+        codec_display_map.get(codec, codec),
+        dr_display_map.get(dynamic_range, dynamic_range),
+        release_group_display,
+    ]
+    profile_summary = " · ".join(p for p in summary_parts if p) or (ext.lstrip(".").upper() if ext else "默认版本")
+
+    return {
+        "resolution": resolution,
+        "source": source,
+        "codec": codec,
+        "dynamic_range": dynamic_range,
+        "release_group": release_group,
+        "release_group_display": release_group_display,
+        "ext": ext,
+        "language_tags": tuple(lang_tags),
+        "spec_key": spec_key,
+        "exact_key": exact_key,
+        "has_profile_signal": has_profile_signal,
+        "spec_signal_count": len(spec_parts),
+        "profile_summary": profile_summary,
+    }
+
+
 def rank_copy(f: Dict[str, Any]) -> Tuple[int, int, int, int, str]:
     """同内容等价组重复副本梯级打分（分辨率规格 > 标准命名规整度 > 文件体积 > 编码偏好 > 修改时间戳）。"""
     f_name = f.get("name", "")
     size = int(f.get("size") or 0)
-    # 规整命名优先（避免带 (1)、_1、副本 等拷贝后缀）
-    has_dup_marker = 1 if re.search(r"[\s._\-(](?:1|2|copy|副本)[\s._\-)]", f_name, re.I) else 0
-    clean_score = 0 if has_dup_marker else 1
+    # 规整命名优先（避免带 (1)、copy、副本 等拷贝后缀，绝不误伤 DDP5.1 / AAC2.0 / 7.1 音轨）
+    clean_score = 0 if has_duplicate_copy_marker(f_name) else 1
 
     # 画质规格偏好
     res_score = 0
@@ -312,6 +501,36 @@ def format_missing_episodes_text(missing_eps: List[int]) -> str:
         return f"缺失第 {sample_str} 等共 {len(missing_eps)} 集"
 
 
+def _make_decision_group_id(
+    eps: List[int],
+    seg_part: Optional[str],
+    content_kind: str,
+    edit_version: str,
+) -> str:
+    ep_str = ",".join(str(e) for e in sorted(set(eps))) if eps else "none"
+    return f"ep:{ep_str}|seg:{seg_part or 'none'}|kind:{content_kind or 'regular'}|ver:{edit_version or 'standard'}"
+
+
+def _normalize_manual_keep_overrides(
+    raw: Optional[Dict[str, List[str]]],
+) -> Dict[str, List[str]]:
+    if not raw or not isinstance(raw, dict):
+        return {}
+    out: Dict[str, List[str]] = {}
+    for k, vals in raw.items():
+        gk = str(k or "").strip()
+        if not gk:
+            continue
+        if isinstance(vals, (list, tuple, set)):
+            cleaned = [str(v).strip() for v in vals if str(v or "").strip()]
+        elif isinstance(vals, str) and vals.strip():
+            cleaned = [vals.strip()]
+        else:
+            cleaned = []
+        out[gk] = cleaned
+    return out
+
+
 def generate_review_clean_plan(
     files: List[Dict[str, Any]],
     season_number: int,
@@ -319,28 +538,42 @@ def generate_review_clean_plan(
     force_clean: bool = False,
     active_download_paths: Optional[Set[str]] = None,
     verified_deleted_video_names: Optional[Set[str]] = None,
+    strategy: str = "consistency_first",
+    manual_keep_overrides: Optional[Dict[str, List[str]]] = None,
 ) -> Dict[str, Any]:
     """
-    v2.5.45 统一内容等价组复核清理计划生成器（预览与执行共用同一计划与证据版本）。
+    v2.6.25 统一内容等价组复核清理计划生成器（预览与执行共用同一计划与证据版本）。
 
     核心约束：
     1. 统一内容单元：(集号元组, 分段, 内容类别, 剪辑版本)。
        - 普通版与加长版（edit_version="extended"）绝不互相淘汰 (G04)；
        - 正片与 Vlog/加更/纯享/先导/彩蛋等衍生内容（content_kind != "regular"）绝不互相淘汰 (G03)；
        - 上/中/下段与整期版（segment_part）在无完整包含证据前绝不互相淘汰，且单个分段/子目录不阻塞其他已证实重复副本的清理 (G05)；
-    2. 质量优选（rank_copy / score_group）仅在同内容等价组内进行；
-    3. 临时下载中或活动下载路径依赖的组仅局部延后，不阻塞其他已稳定副本 (G02)；
-    4. 最终单调性校验按内容等价键校验，且产出 plan_id、rules_version、file_fingerprints 及 all_distinct_retained (G24, G26)。
+    2. 双策略优选（默认 consistency_first 与他集一致优先，可切换 quality_first 最高画质优先），仅在同内容等价组内进行；
+    3. 支持 manual_keep_overrides 按等价组手工指定保留项，强制每组至少保留 1 个有效视频，伴生刮削随人工选择重算；
+    4. 临时下载中或活动下载路径依赖的组仅局部延后，不阻塞其他已稳定副本 (G02)；
+    5. 保留列表覆盖目录内全部保留视频（含超出总集数的集号，标注超范围另行处置）；
+    6. 最终单调性校验按内容等价键校验，且产出 plan_id、rules_version、file_fingerprints 及 all_distinct_retained (G24, G26)。
     """
     from collections import Counter
     import hashlib
+
+    norm_strategy = "quality_first" if str(strategy or "").strip().lower() == "quality_first" else "consistency_first"
+    norm_overrides = _normalize_manual_keep_overrides(manual_keep_overrides)
+    override_sig = json.dumps(
+        {k: sorted(v) for k, v in sorted(norm_overrides.items())},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ) if norm_overrides else ""
 
     file_fingerprints = build_file_fingerprints(files)
     fp_sig = "|".join(
         f"{k}:{v.get('size', 0)}:{v.get('modified', '')}"
         for k, v in sorted(file_fingerprints.items())
     )
-    plan_hash = hashlib.sha1(f"{REVIEW_RULES_VERSION}:{season_number}:{total_episodes}:{fp_sig}".encode("utf-8")).hexdigest()[:12]
+    plan_hash = hashlib.sha1(
+        f"{REVIEW_RULES_VERSION}:{norm_strategy}:{override_sig}:{season_number}:{total_episodes}:{fp_sig}".encode("utf-8")
+    ).hexdigest()[:12]
     plan_id = f"plan_clean_{plan_hash}"
     active_paths_norm = {
         str(p).strip().rstrip("/").lower()
@@ -366,6 +599,11 @@ def generate_review_clean_plan(
         return {
             "plan_id": plan_id,
             "rules_version": REVIEW_RULES_VERSION,
+            "strategy": norm_strategy,
+            "season_consensus_summary": "",
+            "decision_groups": [],
+            "manual_override_groups": [],
+            "manual_kept_all": False,
             "file_fingerprints": file_fingerprints,
             "can_clean": False,
             "reason": f"发现 {len(zero_byte)} 个 0 字节损坏视频 ({names})，熔断保护",
@@ -485,7 +723,10 @@ def generate_review_clean_plan(
         key = re.sub(r"\s+", " ", template).strip().lower() + ext
 
         content_unit_key = (tuple(eps), seg_part, c_kind, e_ver)
+        rel_profile = extract_release_profile(f_name, season_number=season_number)
+        group_id_for_item = _make_decision_group_id(eps, seg_part, c_kind, e_ver)
         item_dict = {
+            "file_id": str(f.get("id") or ""),
             "episode": eps[0] if eps else None,
             "episodes": eps,
             "key": key,
@@ -498,6 +739,9 @@ def generate_review_clean_plan(
             "segment_part": seg_part,
             "content_label": c_label,
             "content_unit_key": content_unit_key,
+            "group_id": group_id_for_item,
+            "profile": rel_profile,
+            "profile_summary": rel_profile["profile_summary"],
         }
 
         if c_kind == "regular" and e_ver == "standard" and seg_part is None and eps and all(e > 0 for e in eps):
@@ -516,19 +760,146 @@ def generate_review_clean_plan(
                 all_found_eps.update(e for e in (p.get("episodes") or []) if e > 0)
     found_episodes = sorted(all_found_eps)
     expected_range = list(range(1, max(int(total_episodes or 0), 0) + 1))
+    expected_set = set(expected_range)
 
     to_keep: List[Dict[str, Any]] = []
     to_delete: List[Dict[str, Any]] = []
     version_notes: List[str] = []
 
-    # 3. 普通正片整期流 (regular + standard + segment_part=None) 完整版/残卷组内仲裁
+    # 3. 计算全季多数版本基准（以仅存在单版本的锚点集为主，严格要求占优，避免随机混版误导）
+    ep_to_std_items: Dict[int, List[Dict[str, Any]]] = {}
+    for p in regular_standard_parsed:
+        for e_num in p.get("episodes", []):
+            ep_to_std_items.setdefault(e_num, []).append(p)
+
+    anchor_eps: Set[int] = {ep for ep, items in ep_to_std_items.items() if len(items) == 1}
+    total_std_eps_count = len(ep_to_std_items)
+
+    exact_anchor_eps: Dict[str, Set[int]] = {}
+    exact_total_eps: Dict[str, Set[int]] = {}
+    group_anchor_eps: Dict[str, Set[int]] = {}
+    group_total_eps: Dict[str, Set[int]] = {}
+    spec_anchor_eps: Dict[str, Set[int]] = {}
+    spec_total_eps: Dict[str, Set[int]] = {}
+    res_anchor_eps: Dict[str, Set[int]] = {}
+    res_total_eps: Dict[str, Set[int]] = {}
+    profile_summary_by_exact: Dict[str, str] = {}
+    profile_summary_by_spec: Dict[str, str] = {}
+    group_display_by_key: Dict[str, str] = {}
+
+    for ep, items in ep_to_std_items.items():
+        is_anchor = ep in anchor_eps
+        for it in items:
+            prof = it["profile"]
+            ek = prof["exact_key"]
+            gk = prof["release_group"]
+            sk = prof["spec_key"]
+            rk = prof["resolution"]
+            if ek:
+                exact_total_eps.setdefault(ek, set()).add(ep)
+                profile_summary_by_exact.setdefault(ek, prof["profile_summary"])
+                if is_anchor:
+                    exact_anchor_eps.setdefault(ek, set()).add(ep)
+            if gk:
+                group_total_eps.setdefault(gk, set()).add(ep)
+                group_display_by_key.setdefault(gk, prof["release_group_display"] or gk)
+                if is_anchor:
+                    group_anchor_eps.setdefault(gk, set()).add(ep)
+            if sk:
+                spec_total_eps.setdefault(sk, set()).add(ep)
+                profile_summary_by_spec.setdefault(sk, prof["profile_summary"])
+                if is_anchor:
+                    spec_anchor_eps.setdefault(sk, set()).add(ep)
+            if rk:
+                res_total_eps.setdefault(rk, set()).add(ep)
+                if is_anchor:
+                    res_anchor_eps.setdefault(rk, set()).add(ep)
+
+    def _pick_dominant(anchor_map: Dict[str, Set[int]], total_map: Dict[str, Set[int]]) -> Tuple[str, int, int]:
+        """仅当存在明确多数（占锚点集 >= 50%，且锚点 >= 2 或唯一锚点全匹配）时确立全季基准。"""
+        if not anchor_eps:
+            return "", 0, 0
+        scored = [
+            (len(eps_set), len(total_map.get(k, set())), k)
+            for k, eps_set in anchor_map.items()
+            if k and eps_set
+        ]
+        if not scored:
+            return "", 0, 0
+        scored.sort(reverse=True)
+        top_anchor, top_total, top_key = scored[0]
+        if len(scored) > 1 and scored[1][0] == top_anchor:
+            # 平局无明确多数基准
+            return "", 0, 0
+        share = top_anchor / max(len(anchor_eps), 1)
+        if share < 0.5:
+            return "", 0, 0
+        if len(anchor_eps) >= 2 and top_anchor < 2:
+            return "", 0, 0
+        return top_key, top_anchor, top_total
+
+    dom_exact, dom_exact_anchor, dom_exact_total = _pick_dominant(exact_anchor_eps, exact_total_eps)
+    dom_group, dom_group_anchor, dom_group_total = _pick_dominant(group_anchor_eps, group_total_eps)
+    dom_spec, dom_spec_anchor, dom_spec_total = _pick_dominant(spec_anchor_eps, spec_total_eps)
+    dom_res, dom_res_anchor, dom_res_total = _pick_dominant(res_anchor_eps, res_total_eps)
+
+    season_consensus_summary = ""
+    if dom_exact:
+        season_consensus_summary = f"本季基准：{profile_summary_by_exact.get(dom_exact, dom_exact)}（其余 {dom_exact_anchor} 集一致）"
+    elif dom_group:
+        season_consensus_summary = f"本季基准：{group_display_by_key.get(dom_group, dom_group)}（其余 {dom_group_anchor} 集一致）"
+    elif dom_spec:
+        season_consensus_summary = f"本季基准：{profile_summary_by_spec.get(dom_spec, dom_spec)}（其余 {dom_spec_anchor} 集一致）"
+    elif dom_res:
+        season_consensus_summary = f"本季基准：{dom_res}（其余 {dom_res_anchor} 集一致）"
+
+    def _consistency_metrics(item: Dict[str, Any]) -> Tuple[int, int, int, bool]:
+        prof = item["profile"]
+        ek = prof["exact_key"]
+        gk = prof["release_group"]
+        sk = prof["spec_key"]
+        rk = prof["resolution"]
+        tier = 0
+        if dom_exact and ek == dom_exact:
+            tier = 4
+        elif dom_group and gk == dom_group:
+            tier = 3
+        elif dom_spec and sk == dom_spec and prof.get("spec_signal_count", 0) >= 2:
+            tier = 2
+        elif dom_res and rk == dom_res:
+            tier = 1
+        a_cnt = len(exact_anchor_eps.get(ek, set())) if ek else 0
+        t_cnt = len(exact_total_eps.get(ek, set())) if ek else 0
+        if a_cnt == 0 and gk:
+            a_cnt = len(group_anchor_eps.get(gk, set()))
+            t_cnt = max(t_cnt, len(group_total_eps.get(gk, set())))
+        if a_cnt == 0 and sk:
+            a_cnt = len(spec_anchor_eps.get(sk, set()))
+            t_cnt = max(t_cnt, len(spec_total_eps.get(sk, set())))
+        return tier, a_cnt, t_cnt, tier > 0
+
+    def _copy_sort_key(item: Dict[str, Any]) -> Tuple[Any, ...]:
+        if norm_strategy == "consistency_first":
+            tier, a_cnt, t_cnt, matched = _consistency_metrics(item)
+            if matched:
+                return (tier, a_cnt, t_cnt, rank_copy(item))
+        return (0, 0, 0, rank_copy(item))
+
+    # 3B. 普通正片整期流 (regular + standard + segment_part=None) 版本族聚合（兼容单集标题差异）
     groups: Dict[str, Dict[str, Any]] = {}
     for p in regular_standard_parsed:
-        k = p["key"]
-        if k not in groups:
-            groups[k] = {"key": k, "files": [], "episodes": []}
-        groups[k]["files"].append(p)
-        groups[k]["episodes"].extend(p.get("episodes", []))
+        prof = p["profile"]
+        # 当文件名具备有效技术/发布组特征时，按 exact_key 聚合版本族，防止单集标题打散整季版本
+        g_key = f"profile:{prof['exact_key']}" if prof["has_profile_signal"] else f"tpl:{p['key']}"
+        if g_key not in groups:
+            groups[g_key] = {
+                "key": g_key,
+                "display_key": prof["profile_summary"] if prof["has_profile_signal"] else p["key"],
+                "files": [],
+                "episodes": [],
+            }
+        groups[g_key]["files"].append(p)
+        groups[g_key]["episodes"].extend(p.get("episodes", []))
 
     for g in groups.values():
         g_eps = sorted(set(g["episodes"]))
@@ -538,87 +909,186 @@ def generate_review_clean_plan(
 
     complete_groups = [g for g in groups.values() if g["complete"]]
 
-    def _pick_best_for_ep(copies: List[Dict[str, Any]], dup_reason: str) -> None:
-        copies_sorted = sorted(copies, key=rank_copy, reverse=True)
+    # 追踪所有可仲裁（>=2 候选）的内容等价组，支撑预览展示与人工覆盖
+    arbitrable_groups: Dict[str, Dict[str, Any]] = {}
+
+    def _register_decision_group(
+        copies: List[Dict[str, Any]],
+        recommended_paths: Set[str],
+        *,
+        is_out_of_range: bool = False,
+    ) -> None:
+        if len(copies) < 2:
+            return
+        first = copies[0]
+        gid = first["group_id"]
+        if gid in arbitrable_groups:
+            return
+        eps_list = sorted(set(first.get("episodes") or []))
+        if len(eps_list) == 1:
+            ep_label = f"第 {eps_list[0]:02d} 集"
+        elif eps_list:
+            ep_label = f"第 {eps_list[0]:02d}-{eps_list[-1]:02d} 集"
+        else:
+            ep_label = "未编号"
+        arbitrable_groups[gid] = {
+            "group_id": gid,
+            "episodes": eps_list,
+            "episode_label": ep_label,
+            "content_label": first.get("content_label") or "正片·普通版",
+            "is_out_of_range": is_out_of_range,
+            "candidates": [dict(c) for c in copies],
+            "recommended_keys": set(recommended_paths),
+        }
+
+    def _item_unique_key(item: Dict[str, Any]) -> str:
+        return str(item.get("path") or item.get("name") or "")
+
+    def _pick_best_for_ep(
+        copies: List[Dict[str, Any]],
+        dup_reason: str,
+        *,
+        is_out_of_range: bool = False,
+    ) -> Dict[str, Any]:
+        copies_sorted = sorted(copies, key=_copy_sort_key, reverse=True)
         chosen = dict(copies_sorted[0])
-        chosen.setdefault("keep_reason", f"{chosen.get('content_label', '正片·普通版')}优选保留")
-        chosen_key = chosen.get("path") or chosen.get("name") or ""
-        if not any((k.get("path") or k.get("name") or "") == chosen_key for k in to_keep):
+        tier, a_cnt, t_cnt, matched_cons = _consistency_metrics(chosen)
+        chosen["matches_season_consensus"] = matched_cons
+        chosen["consensus_match_count"] = a_cnt
+        if is_out_of_range:
+            chosen["is_out_of_range"] = True
+            chosen["keep_reason"] = (
+                f"超范围集号，默认保留（另行处置）"
+                if len(copies_sorted) == 1
+                else f"超范围集号优选保留（{chosen.get('profile_summary') or '正片'}，另行处置）"
+            )
+        elif len(copies_sorted) > 1 and norm_strategy == "consistency_first" and matched_cons and a_cnt > 0:
+            chosen["keep_reason"] = f"与本季其余 {a_cnt} 集一致（{chosen.get('profile_summary') or '同版本'}）"
+        else:
+            chosen.setdefault("keep_reason", f"{chosen.get('content_label', '正片·普通版')}优选保留")
+        chosen_key = _item_unique_key(chosen)
+        if not any(_item_unique_key(k) == chosen_key for k in to_keep):
             to_keep.append(chosen)
+        _register_decision_group(copies_sorted, {chosen_key}, is_out_of_range=is_out_of_range)
         for dup in copies_sorted[1:]:
             d_item = dict(dup)
-            d_item["reason"] = dup_reason
+            _, dup_a_cnt, _, dup_matched = _consistency_metrics(dup)
+            d_item["matches_season_consensus"] = dup_matched
+            d_item["consensus_match_count"] = dup_a_cnt
+            if norm_strategy == "consistency_first" and matched_cons and a_cnt > 0 and not dup_matched:
+                d_item["reason"] = f"与本季其余 {a_cnt} 集版本不一致（保留一致版本）"
+            else:
+                d_item["reason"] = dup_reason
             d_item["replaced_by"] = chosen["name"]
             d_item["replaced_by_path"] = chosen["path"]
-            d_item["equivalence_basis"] = f"同内容等价组（{chosen.get('content_label', '正片·普通版')}），由更高画质/规范副本 [{chosen['name']}] 替代"
-            d_key = d_item.get("path") or d_item.get("name") or ""
-            if not any((d.get("path") or d.get("name") or "") == d_key for d in to_delete) and not any((k.get("path") or k.get("name") or "") == d_key for k in to_keep):
+            d_item["equivalence_basis"] = f"同内容等价组（{chosen.get('content_label', '正片·普通版')}），由 [{chosen['name']}] 替代"
+            d_key = _item_unique_key(d_item)
+            if not any(_item_unique_key(d) == d_key for d in to_delete) and not any(_item_unique_key(k) == d_key for k in to_keep):
                 to_delete.append(d_item)
+        return chosen
+
+    def _complete_group_sort_key(g: Dict[str, Any]) -> Tuple[Any, ...]:
+        if norm_strategy == "consistency_first" and anchor_eps:
+            g_anchor_hits = sum(
+                1 for ep in anchor_eps
+                if any(ep in f.get("episodes", []) for f in g["files"])
+            )
+            return (g_anchor_hits, score_group(g))
+        return (0, score_group(g))
+
+    # 对每个普通正片集号按统一策略仲裁（同时保证超范围集号全部纳入保留列表 V17）
+    all_std_eps = sorted(ep_to_std_items.keys())
+    in_range_std_eps = [e for e in all_std_eps if not expected_set or e in expected_set]
+    out_of_range_std_eps = [e for e in all_std_eps if expected_set and e not in expected_set]
 
     if len(complete_groups) > 1:
-        complete_groups.sort(key=score_group, reverse=True)
+        complete_groups.sort(key=_complete_group_sort_key, reverse=True)
         best = complete_groups[0]
-        version_notes.append(f"正片普通版存在 {len(complete_groups)} 个完整版本，优选保留 [{best['key']}]，淘汰低质版本")
-        best_by_ep: Dict[int, Dict[str, Any]] = {}
-        for ep in expected_range:
-            copies = [f for f in best["files"] if ep in f.get("episodes", [])]
-            if not copies:
+        strat_label = "优先保留一致完整版本" if norm_strategy == "consistency_first" else "优选保留最高画质完整版本"
+        version_notes.append(f"正片普通版存在 {len(complete_groups)} 个完整版本，{strat_label} [{best['display_key']}]")
+        best_file_keys = {_item_unique_key(f) for f in best["files"]}
+        for ep in in_range_std_eps:
+            all_ep_copies = ep_to_std_items.get(ep) or []
+            best_copies = [f for f in best["files"] if ep in f.get("episodes", [])]
+            if not best_copies:
                 continue
-            _pick_best_for_ep(copies, "同版本较旧或冗余副本")
-            best_by_ep[ep] = sorted(copies, key=rank_copy, reverse=True)[0]
-        for inferior_g in complete_groups[1:]:
-            for f in inferior_g["files"]:
-                d_item = dict(f)
-                rep = best_by_ep.get(f["episode"])
-                d_item["reason"] = f"淘汰低画质完整版本 ({inferior_g['key']})"
-                d_item["replaced_by"] = rep["name"] if rep else best["key"]
-                d_item["equivalence_basis"] = f"同正片普通版等价组，由更优完整版 [{d_item['replaced_by']}] 覆盖"
-                to_delete.append(d_item)
-        for k, g in groups.items():
-            if g in complete_groups:
-                continue
-            for f in g["files"]:
-                d_item = dict(f)
-                rep = best_by_ep.get(f["episode"])
-                d_item["reason"] = "其他不完整残卷版本"
-                d_item["replaced_by"] = rep["name"] if rep else best["key"]
-                d_item["equivalence_basis"] = f"同正片普通版等价组，由完整版 [{d_item['replaced_by']}] 覆盖"
-                to_delete.append(d_item)
+            best_copies_sorted = sorted(best_copies, key=rank_copy, reverse=True)
+            chosen = dict(best_copies_sorted[0])
+            _, a_cnt, _, matched_cons = _consistency_metrics(chosen)
+            chosen["matches_season_consensus"] = matched_cons
+            chosen["consensus_match_count"] = a_cnt
+            chosen["keep_reason"] = f"完整版本保留（{best['display_key']}）"
+            chosen_key = _item_unique_key(chosen)
+            if not any(_item_unique_key(k) == chosen_key for k in to_keep):
+                to_keep.append(chosen)
+            _register_decision_group(all_ep_copies, {chosen_key})
+            for dup in all_ep_copies:
+                d_key = _item_unique_key(dup)
+                if d_key == chosen_key:
+                    continue
+                d_item = dict(dup)
+                if d_key in best_file_keys:
+                    d_item["reason"] = "同版本较旧或冗余副本"
+                else:
+                    d_item["reason"] = f"淘汰其他完整或残卷版本（保留 {best['display_key']}）"
+                d_item["replaced_by"] = chosen["name"]
+                d_item["replaced_by_path"] = chosen["path"]
+                d_item["equivalence_basis"] = f"同正片普通版等价组，由 [{chosen['name']}] 覆盖"
+                if not any(_item_unique_key(d) == d_key for d in to_delete) and not any(_item_unique_key(k) == d_key for k in to_keep):
+                    to_delete.append(d_item)
+        for ep in out_of_range_std_eps:
+            _pick_best_for_ep(ep_to_std_items[ep], "超范围集号重复副本", is_out_of_range=True)
     elif len(complete_groups) == 1:
         best = complete_groups[0]
-        version_notes.append(f"保留正片普通版完整版本: {best['key']}")
-        best_by_ep = {}
-        for ep in expected_range:
-            copies = [f for f in best["files"] if ep in f.get("episodes", [])]
-            if not copies:
-                continue
-            _pick_best_for_ep(copies, "同版本较旧或冗余副本")
-            best_by_ep[ep] = sorted(copies, key=rank_copy, reverse=True)[0]
-        for k, g in groups.items():
-            if k == best["key"]:
-                continue
-            for f in g["files"]:
-                d_item = dict(f)
-                rep = best_by_ep.get(f["episode"])
-                d_item["reason"] = "零散不完整残卷版本"
-                d_item["replaced_by"] = rep["name"] if rep else best["key"]
-                d_item["equivalence_basis"] = f"同正片普通版等价组，由完整版 [{d_item['replaced_by']}] 覆盖"
-                to_delete.append(d_item)
+        if norm_strategy == "quality_first":
+            version_notes.append(f"按最高画质优先策略核对各集副本（完整参考版本：{best['display_key']}）")
+            for ep in in_range_std_eps:
+                _pick_best_for_ep(ep_to_std_items[ep], "同集较低画质或冗余副本")
+        else:
+            version_notes.append(f"保留正片普通版完整一致版本：{best['display_key']}")
+            best_file_keys = {_item_unique_key(f) for f in best["files"]}
+            for ep in in_range_std_eps:
+                all_ep_copies = ep_to_std_items.get(ep) or []
+                best_copies = [f for f in best["files"] if ep in f.get("episodes", [])]
+                if not best_copies:
+                    continue
+                best_copies_sorted = sorted(best_copies, key=rank_copy, reverse=True)
+                chosen = dict(best_copies_sorted[0])
+                _, a_cnt, _, matched_cons = _consistency_metrics(chosen)
+                chosen["matches_season_consensus"] = True
+                chosen["consensus_match_count"] = max(a_cnt, len(best["episodes"]) - 1)
+                chosen["keep_reason"] = f"与本季完整版本一致（{best['display_key']}）"
+                chosen_key = _item_unique_key(chosen)
+                if not any(_item_unique_key(k) == chosen_key for k in to_keep):
+                    to_keep.append(chosen)
+                _register_decision_group(all_ep_copies, {chosen_key})
+                for dup in all_ep_copies:
+                    d_key = _item_unique_key(dup)
+                    if d_key == chosen_key:
+                        continue
+                    d_item = dict(dup)
+                    d_item["reason"] = "同版本较旧或冗余副本" if d_key in best_file_keys else "零散不完整残卷版本"
+                    d_item["replaced_by"] = chosen["name"]
+                    d_item["replaced_by_path"] = chosen["path"]
+                    d_item["equivalence_basis"] = f"同正片普通版等价组，由完整一致版 [{chosen['name']}] 覆盖"
+                    if not any(_item_unique_key(d) == d_key for d in to_delete) and not any(_item_unique_key(k) == d_key for k in to_keep):
+                        to_delete.append(d_item)
+        for ep in out_of_range_std_eps:
+            _pick_best_for_ep(ep_to_std_items[ep], "超范围集号重复副本", is_out_of_range=True)
     elif regular_standard_parsed:
-        std_eps = sorted({e for p in regular_standard_parsed for e in p.get("episodes", [])})
         all_missing = [n for n in expected_range if n not in found_episodes]
         missing_desc = format_missing_episodes_text(all_missing) if all_missing else ""
-        if all_missing:
-            version_notes.append(f"{missing_desc}，按已有同内容组优选最佳画质并清理冗余副本")
-            target_eps = std_eps
+        if norm_strategy == "consistency_first" and season_consensus_summary:
+            prefix = f"{missing_desc}，" if missing_desc else ""
+            version_notes.append(f"{prefix}按与本季其他集一致优先清理冗余副本（{season_consensus_summary}）")
+        elif all_missing:
+            version_notes.append(f"{missing_desc}，按同内容组优选最佳画质并清理冗余副本")
         else:
-            version_notes.append(f"各集版本不同但已拼齐 (共 {total_episodes} 集)，按同内容组优选各集最佳画质")
-            target_eps = std_eps
-        for ep in target_eps:
-            copies = [p for p in regular_standard_parsed if ep in p.get("episodes", [])]
-            if not copies:
-                continue
-            _pick_best_for_ep(copies, "同集较低画质或冗余副本")
+            version_notes.append(f"按同内容组优选各集版本并清理冗余副本（共 {len(all_std_eps)} 集）")
+        for ep in in_range_std_eps:
+            _pick_best_for_ep(ep_to_std_items[ep], "同集较低画质或冗余副本")
+        for ep in out_of_range_std_eps:
+            _pick_best_for_ep(ep_to_std_items[ep], "超范围集号重复副本", is_out_of_range=True)
 
     # 4. 其他内容等价组（加长版、Vlog、加更、纯享、先导、上下段等）：各自独立成组，绝不跨组淘汰！
     retained_distinct_labels: List[str] = []
@@ -642,20 +1112,74 @@ def generate_review_clean_plan(
                 to_keep.append(kept_one)
         else:
             # 同一正片剪辑版/分段等价组（如加长版 1080p vs 2160p）内存在多个技术副本时，仅在组内优选清理真副本 (G04)
-            grp_sorted = sorted(grp_items, key=rank_copy, reverse=True)
+            grp_sorted = sorted(grp_items, key=_copy_sort_key, reverse=True)
             chosen = dict(grp_sorted[0])
             chosen["keep_reason"] = f"{label}组内优选保留"
+            chosen_key = _item_unique_key(chosen)
             to_keep.append(chosen)
+            _register_decision_group(grp_sorted, {chosen_key})
             for dup in grp_sorted[1:]:
                 d_item = dict(dup)
                 d_item["reason"] = f"同【{label}】内容组内的低画质或冗余技术副本"
                 d_item["replaced_by"] = chosen["name"]
                 d_item["replaced_by_path"] = chosen["path"]
-                d_item["equivalence_basis"] = f"同内容等价组（{label}），由更高画质/规范副本 [{chosen['name']}] 替代"
+                d_item["equivalence_basis"] = f"同内容等价组（{label}），由 [{chosen['name']}] 替代"
                 to_delete.append(d_item)
 
     if retained_distinct_labels:
         version_notes.append(f"已独立保留内容版本：{'、'.join(retained_distinct_labels[:6])}")
+
+    # 4B. 应用人工按组覆盖选择（manual_keep_overrides）：严格校验证明组内至少保留 1 份有效视频
+    manual_override_groups: List[str] = []
+    if norm_overrides:
+        for gid, kept_tokens in norm_overrides.items():
+            if gid not in arbitrable_groups:
+                raise ValueError(f"无法人工修改受保护或不存在的版本组: {gid}")
+            grp_info = arbitrable_groups[gid]
+            cands = grp_info["candidates"]
+            token_set = set(kept_tokens)
+            selected_cands: List[Dict[str, Any]] = []
+            for c in cands:
+                fid = str(c.get("file_id") or "")
+                cpath = str(c.get("path") or "")
+                cname = str(c.get("name") or "")
+                if (fid and fid in token_set) or (cpath and cpath in token_set) or (cname and cname in token_set):
+                    selected_cands.append(c)
+            valid_selected = [c for c in selected_cands if int(c.get("size") or 0) > 0]
+            if not valid_selected:
+                raise ValueError(f"{grp_info['episode_label']} 至少须保留 1 个有效视频，不能全部删除")
+
+            selected_keys = {_item_unique_key(c) for c in valid_selected}
+            cand_keys = {_item_unique_key(c) for c in cands}
+
+            # 从自动结果中移除该组全部旧条目，再按人工选择重新写入
+            to_keep = [k for k in to_keep if _item_unique_key(k) not in cand_keys]
+            to_delete = [d for d in to_delete if _item_unique_key(d) not in cand_keys]
+
+            kept_names_joined = "、".join(c["name"] for c in valid_selected[:2])
+            for c in cands:
+                ckey = _item_unique_key(c)
+                if ckey in selected_keys:
+                    k_item = dict(c)
+                    k_item["keep_reason"] = (
+                        "人工指定保留（本组全部保留）"
+                        if len(selected_keys) == len(cands)
+                        else "人工指定保留"
+                    )
+                    k_item["manual_override"] = True
+                    to_keep.append(k_item)
+                else:
+                    d_item = dict(c)
+                    d_item["reason"] = f"人工选择淘汰（保留 {kept_names_joined}）"
+                    d_item["replaced_by"] = valid_selected[0]["name"]
+                    d_item["replaced_by_path"] = valid_selected[0]["path"]
+                    d_item["equivalence_basis"] = f"同内容等价组（{grp_info['content_label']}），由人工指定保留项替代"
+                    d_item["manual_override"] = True
+                    to_delete.append(d_item)
+            manual_override_groups.append(gid)
+
+        if manual_override_groups:
+            version_notes.append(f"已应用人工调整（{len(manual_override_groups)} 组）")
 
     # 未识别视频 / 活动延后视频保留，防止其伴生文件被误删
     for uv in unparsed_videos:
@@ -766,16 +1290,19 @@ def generate_review_clean_plan(
     missing_desc = format_missing_episodes_text(all_missing) if all_missing else ""
 
     raw_dup_eps = sorted(ep for ep, cnt in raw_ep_counter.items() if cnt > 1)
-    all_distinct_retained = bool(raw_dup_eps and not can_clean and not deferred_files)
+    manual_kept_all = bool(manual_override_groups and not can_clean and arbitrable_groups)
+    all_distinct_retained = bool(raw_dup_eps and not can_clean and not deferred_files and not manual_kept_all)
     distinct_retention_note = (
         f"多内容版本均已保留（第 {','.join(map(str, raw_dup_eps[:8]))} 集共存不同版本/衍生/分段，无可淘汰重复副本）"
         if all_distinct_retained
         else ""
     )
 
-    # 兼容无其它可删文件但存在临时下载文件/子目录时的明确提示
+    # 兼容无其它可删文件但存在临时下载文件/子目录/手工全保留时的明确提示
     if can_clean:
         reason = "OK"
+    elif manual_kept_all:
+        reason = "已手工选择保留全部版本，无需删除任何文件"
     elif tmp_files:
         reason = "发现临时下载文件，等待完成"
     elif preserved_subdirs and not regular_standard_parsed and not other_content_groups:
@@ -789,11 +1316,60 @@ def generate_review_clean_plan(
     else:
         reason = "全剧已就绪，无需清理任何文件"
 
-    # 序列化时将 tuple 类型的 content_unit_key 转为 list 以便 JSON 持久化
+    # 构建前端可交互的 decision_groups（含伴生清单与最终保留/删除状态）
+    final_kept_keys = {_item_unique_key(k) for k in to_keep}
+    scrape_files_all = [
+        f for f in files
+        if not f.get("isDirectory")
+        and SCRAPE_REGEX.search(f.get("name", ""))
+        and not SHARED_SCRAPE.search(re.sub(r"\.[^.]+$", "", f.get("name", "")))
+    ]
+    decision_groups: List[Dict[str, Any]] = []
+    for gid, ginfo in sorted(
+        arbitrable_groups.items(),
+        key=lambda kv: (kv[1]["episodes"][0] if kv[1]["episodes"] else 99999, kv[0]),
+    ):
+        cand_rows: List[Dict[str, Any]] = []
+        for c in ginfo["candidates"]:
+            ckey = _item_unique_key(c)
+            _, a_cnt, _, matched_cons = _consistency_metrics(c)
+            comp_names = [
+                sf.get("name", "")
+                for sf in scrape_files_all
+                if companion_matches_video(sf.get("name", ""), c.get("name", ""))
+            ]
+            cand_rows.append({
+                "file_id": str(c.get("file_id") or ""),
+                "select_token": str(c.get("file_id") or c.get("path") or c.get("name") or ""),
+                "path": str(c.get("path") or ""),
+                "name": str(c.get("name") or ""),
+                "size": int(c.get("size") or 0),
+                "profile_summary": str(c.get("profile_summary") or ""),
+                "matches_season_consensus": bool(matched_cons),
+                "consensus_match_count": int(a_cnt),
+                "recommended_keep": ckey in ginfo["recommended_keys"],
+                "selected_action": "keep" if ckey in final_kept_keys else "delete",
+                "companions": comp_names,
+            })
+        decision_groups.append({
+            "group_id": gid,
+            "episodes": list(ginfo["episodes"]),
+            "episode_label": ginfo["episode_label"],
+            "content_label": ginfo["content_label"],
+            "is_out_of_range": bool(ginfo.get("is_out_of_range")),
+            "strategy_used": norm_strategy,
+            "is_manual_override": gid in manual_override_groups,
+            "season_consensus_hint": season_consensus_summary,
+            "candidates": cand_rows,
+        })
+
+    # 序列化时将 tuple 类型的 content_unit_key / profile 清理以便 JSON 持久化
     for coll in (to_keep, to_delete):
         for item in coll:
             if isinstance(item.get("content_unit_key"), tuple):
                 item["content_unit_key"] = list(item["content_unit_key"])
+            if "profile" in item:
+                item.pop("profile", None)
 
     reclaimable_bytes = sum(int(d.get("size") or 0) for d in to_delete)
     version_note = "；".join(version_notes) if version_notes else (distinct_retention_note or reason)
@@ -801,6 +1377,11 @@ def generate_review_clean_plan(
     return {
         "plan_id": plan_id,
         "rules_version": REVIEW_RULES_VERSION,
+        "strategy": norm_strategy,
+        "season_consensus_summary": season_consensus_summary,
+        "decision_groups": decision_groups,
+        "manual_override_groups": manual_override_groups,
+        "manual_kept_all": manual_kept_all,
         "file_fingerprints": file_fingerprints,
         "can_clean": can_clean,
         "reason": reason,
@@ -813,5 +1394,5 @@ def generate_review_clean_plan(
         "unparsed_videos": [u.get("name", "") for u in unparsed_videos if u.get("key") == "unparsed"],
         "all_distinct_retained": all_distinct_retained,
         "distinct_retention_note": distinct_retention_note,
-        "status": "ready" if can_clean else ("skip" if (tmp_files or not videos) else "clean_done"),
+        "status": "ready" if can_clean else ("skip" if (tmp_files or not videos or manual_kept_all) else "clean_done"),
     }

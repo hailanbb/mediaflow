@@ -118,7 +118,13 @@ def _is_distinct_retained_valid(evidence: dict[str, Any]) -> bool:
 
 
 def supplemental_coverage_preserved(rec: Any, evidence: dict[str, Any]) -> bool:
-    """齐全且已播毕的已核实作品，少量相邻扩展集号保留；不改写资料总数。"""
+    """齐全且已播毕的已核实作品，少量相邻扩展集号保留；不改写资料总数。
+    若命中尚未处置的 TMDB 替代剧集分组（番外/偏移）则不自动放行。
+    """
+    from app.core.overflow_order import has_unresolved_tmdb_order_issue
+
+    if has_unresolved_tmdb_order_issue(evidence):
+        return False
     total = int(get_record_field(rec, 'total_episodes') or 0)
     episodes = set(_safe_json(get_record_field(rec, 'recognized_episodes_json') or
                               get_record_field(rec, 'recognized_episodes'), []))
