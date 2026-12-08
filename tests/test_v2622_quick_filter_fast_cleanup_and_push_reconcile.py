@@ -407,6 +407,88 @@ class V2622SubscriptionGovernanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("/subscription-operations/' + r.operation_id + '/progress", html)
         self.assertIn("reconcileAuditQueueWithMp", html)
 
+    async def test_05_batch_delete_handles_already_gone_incremental_flush_and_details(self) -> None:
+        """v2.6.23 批量退订+删源：增量落盘快照、MP已不存在项自动核销不报失败、失败与删源跳过明细直接透出。"""
+        from app.api.moviepilot import BatchDeleteSubscriptionsRequest, batch_delete_subscriptions
+
+        subs_live = [
+            {"id": 9901, "name": "剧集A", "type": "电视剧", "season": 1, "tmdbid": 990101, "total_episode": 10, "completed_episode": 4, "lack_episode": 6, "state": "P"},
+            {"id": 9902, "name": "剧集B", "type": "电视剧", "season": 1, "tmdbid": 990102, "total_episode": 10, "completed_episode": 4, "lack_episode": 6, "state": "P"},
+            {"id": 9903, "name": "剧集C", "type": "电视剧", "season": 1, "tmdbid": 990103, "total_episode": 10, "completed_episode": 4, "lack_episode": 6, "state": "P"},
+            {"id": 9904, "name": "剧集D", "type": "电视剧", "season": 1, "tmdbid": 990104, "total_episode": 10, "completed_episode": 4, "lack_episode": 6, "state": "P"},
+            {"id": 9905, "name": "多目录剧集", "type": "电视剧", "season": 4, "tmdbid": 990105, "total_episode": 12, "completed_episode": 8, "lack_episode": 4, "state": "P"},
+            {"id": 9907, "name": "队列中剧集", "type": "电视剧", "season": 2, "tmdbid": 990107, "total_episode": 12, "completed_episode": 6, "lack_episode": 6, "state": "P"},
+        ]
+        # 9906 不在 MP 实时列表中（模拟上轮中断后残留的快照幽灵项）
+        mp = AsyncMock()
+        mp.list_subscriptions = AsyncMock(return_value=subs_live)
+        mp.get_active_downloads = AsyncMock(return_value=[
+            {"title": "队列中剧集 S02E07", "tmdbid": 990107, "season": 2, "state": "downloading"}
+        ])
+        mp.get_transfer_queue = AsyncMock(return_value=[])
+        mp.delete_subscription = AsyncMock(return_value={})
+        mp.close = AsyncMock()
+
+        disk = AsyncMock()
+        disk.close = AsyncMock()
+
+        async def _fake_cleanup(db, disk_arg, sub_arg, **kwargs):
+            if int(sub_arg["id"]) == 9905:
+                return {"status": "skipped", "reason": "定位到 2 个源季候选目录，为安全起见跳过自动删源"}
+            return {"status": "no_source", "deleted_files": 0, "season_dir_deleted": False, "show_dir_deleted": False}
+
+        snap_subs = [
+            {"id": sid, "name": f"剧集{sid}", "media_type": "tv", "clean_rule": "stalled", "clean_confidence": "medium", "clean_eligible": True}
+            for sid in (9901, 9902, 9903, 9904, 9905, 9906, 9907)
+        ]
+        flush_calls: list[list[int]] = []
+        orig_mutate = sgs.mutate_unified_snapshot_on_delete
+
+        async def _spy_mutate(db, deleted_ids):
+            flush_calls.append(list(deleted_ids))
+            return await orig_mutate(db, deleted_ids)
+
+        async with async_session() as db:
+            await sgs.save_unified_snapshot(
+                db,
+                {
+                    "has_snapshot": True,
+                    "queried_at": "2026-12-08 10:00:00",
+                    "overall": {"total": 7, "high": 0, "medium": 7, "protected": 0, "clean_eligible": 7},
+                    "tv": {"total": 7, "high": 0, "medium": 7, "protected": 0, "clean_eligible": 7},
+                    "movie": {"total": 0, "high": 0, "medium": 0, "protected": 0, "clean_eligible": 0},
+                    "subscriptions": snap_subs,
+                },
+            )
+            body = BatchDeleteSubscriptionsRequest(
+                sub_ids=[9901, 9902, 9903, 9904, 9905, 9906, 9907],
+                titles=["剧集A", "剧集B", "剧集C", "剧集D", "多目录剧集", "幽灵剧集", "队列中剧集"],
+                force=False,
+                cleanup_source=True,
+            )
+            with (
+                patch("app.api.moviepilot._check_mp_configured"),
+                patch("app.api.moviepilot.MoviePilotClient", return_value=mp),
+                patch("app.clients.clouddrive2.CloudDrive2Client", return_value=disk),
+                patch("app.services.subscription_service.cleanup_subscription_source_season", side_effect=_fake_cleanup),
+                patch("app.services.subscription_governance_service.mutate_unified_snapshot_on_delete", side_effect=_spy_mutate),
+            ):
+                resp = await batch_delete_subscriptions(body, db)
+
+            self.assertTrue(resp.ok)
+            self.assertIn("成功退订 5 项", resp.message)
+            self.assertIn("另有 1 项已在 MoviePilot 中不存在，已同步移出本地列表", resp.message)
+            self.assertIn("退订失败 1 项", resp.message)
+            self.assertIn("退订失败明细：", resp.message)
+            self.assertIn("《队列中剧集》：本剧该季尚在下载队列中处理，请先处理队列", resp.message)
+            self.assertIn("删源跳过明细（已成功退订）：", resp.message)
+            self.assertIn("《多目录剧集》：定位到 2 个源季候选目录", resp.message)
+            # 验证 6 条可核销项触发了分批增量落盘（>=2 次调用：第 5 项触发一次 + 末尾一次）
+            self.assertGreaterEqual(len(flush_calls), 2)
+            snap_after = await sgs.load_unified_snapshot(db)
+            remaining_ids = [int(x["id"]) for x in (snap_after or {}).get("subscriptions", [])]
+            self.assertEqual(remaining_ids, [9907])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -702,6 +702,7 @@ async def batch_delete_subscriptions(
     cleanup_source = bool(getattr(body, "cleanup_source", False))
     disk = CloudDrive2Client() if cleanup_source else None
     success_count = 0
+    already_gone_count = 0
     fail_count = 0
     cleaned_seasons = 0
     cleaned_show_dirs = 0
@@ -709,7 +710,10 @@ async def batch_delete_subscriptions(
     no_source_count = 0
     source_skipped_count = 0
     deleted_ids: list[int] = []
+    unflushed_evict_ids: list[int] = []
+    unflushed_op_logs: list[OperationLog] = []
     errors: list[str] = []
+    source_skipped_notes: list[str] = []
     total_count = len(body.sub_ids)
     action_label = "批量取消订阅+删源" if cleanup_source else "批量取消订阅"
 
@@ -730,11 +734,13 @@ async def batch_delete_subscriptions(
         # 一次性预拉取订阅映射、活跃/整理队列及 CD2 快照，消除循环内 2N 次远程请求与 N 次快照反序列化
         sub_name_map: dict[int, str] = {}
         sub_obj_map: dict[int, dict] = {}
+        mp_list_loaded = False
         prefetched_queues: tuple[list[dict], list[dict]] | None = None
         shared_cd2_snap: dict | None = None
         cd2_snap_dirty = False
         try:
             current_subs = await mp.list_subscriptions()
+            mp_list_loaded = True
             for cs in current_subs:
                 cs_id = cs.get("id") or cs.get("sub_id")
                 if cs_id is not None:
@@ -758,6 +764,23 @@ async def batch_delete_subscriptions(
             except Exception:
                 shared_cd2_snap = None
 
+        async def _flush_batch_checkpoint() -> None:
+            nonlocal cd2_snap_dirty
+            if not unflushed_op_logs and not unflushed_evict_ids and not cd2_snap_dirty:
+                return
+            if unflushed_op_logs:
+                for entry in unflushed_op_logs:
+                    db.add(entry)
+                await db.commit()
+                unflushed_op_logs.clear()
+            if cd2_snap_dirty and isinstance(shared_cd2_snap, dict):
+                await save_cd2_snapshot(db, shared_cd2_snap)
+                cd2_snap_dirty = False
+            if unflushed_evict_ids:
+                evict_chunk = list(unflushed_evict_ids)
+                unflushed_evict_ids.clear()
+                await mutate_unified_snapshot_on_delete(db, evict_chunk)
+
         for idx, sid in enumerate(body.sub_ids):
             title = (
                 sub_name_map.get(sid)
@@ -774,89 +797,108 @@ async def batch_delete_subscriptions(
             mp_deleted = False
             cleanup_info: dict | None = None
             try:
-                current_sub = sub_obj_map.get(int(sid)) if sub_obj_map else await subscription(mp, sid)
-                if not current_sub or (not getattr(body, "force", False) and diagnose_subscription(current_sub).is_protected):
-                    raise ValueError("订阅已不存在或处于保护状态，请重新核查")
-                if cleanup_source and not is_movie_sub(current_sub):
-                    await check_queues(mp, current_sub, prefetched_queues=prefetched_queues)
-                await mp.delete_subscription(sid)
-                mp_deleted = True
+                current_sub = sub_obj_map.get(int(sid)) if mp_list_loaded else await subscription(mp, sid)
+                if not current_sub:
+                    # MoviePilot 中已不存在（例如上轮任务中途重启前已退订）：自动核销陈旧快照条目，不误报退订失败
+                    already_gone_count += 1
+                    deleted_ids.append(int(sid))
+                    unflushed_evict_ids.append(int(sid))
+                else:
+                    if not getattr(body, "force", False):
+                        cur_diag = diagnose_subscription(current_sub)
+                        if cur_diag.is_protected:
+                            raise ValueError(f"订阅处于保护状态（{cur_diag.clean_rule_name}），已拦截退订")
+                    if cleanup_source and not is_movie_sub(current_sub):
+                        await check_queues(mp, current_sub, prefetched_queues=prefetched_queues)
+                    await mp.delete_subscription(sid)
+                    mp_deleted = True
 
-                if cleanup_source and disk is not None and not is_movie_sub(current_sub):
-                    def _on_clean_step(done_f: int, total_f: int, stage: str) -> None:
-                        sub_ratio = (done_f / max(1, total_f)) * 0.85 if stage == "deleting_files" else 0.92
-                        step_note = (
-                            f"清理源文件 {done_f}/{total_f}"
-                            if stage == "deleting_files"
-                            else "核验空目录并刷新 CD2"
-                        )
-                        update_batch_action_progress(
-                            processed=idx,
-                            current_title=title,
-                            progress_pct=min(99, base_pct + int(span_pct * sub_ratio)),
-                            message=f"第 {idx + 1}/{total_count} 项：《{title}》 · {step_note}...",
-                        )
+                    if cleanup_source and disk is not None and not is_movie_sub(current_sub):
+                        def _on_clean_step(done_f: int, total_f: int, stage: str) -> None:
+                            sub_ratio = (done_f / max(1, total_f)) * 0.85 if stage == "deleting_files" else 0.92
+                            step_note = (
+                                f"清理源文件 {done_f}/{total_f}"
+                                if stage == "deleting_files"
+                                else "核验空目录并刷新 CD2"
+                            )
+                            update_batch_action_progress(
+                                processed=idx,
+                                current_title=title,
+                                progress_pct=min(99, base_pct + int(span_pct * sub_ratio)),
+                                message=f"第 {idx + 1}/{total_count} 项：《{title}》 · {step_note}...",
+                            )
 
-                    try:
-                        cleanup_info = await cleanup_subscription_source_season(
-                            db,
-                            disk,
-                            current_sub,
-                            cd2_snapshot=shared_cd2_snap,
-                            persist_cd2_snapshot=shared_cd2_snap is None,
-                            progress_cb=_on_clean_step,
-                        )
-                        c_status = cleanup_info.get("status")
-                        if c_status == "cleaned":
-                            cleaned_seasons += 1
-                            deleted_files_total += int(cleanup_info.get("deleted_files") or 0)
-                            if cleanup_info.get("show_dir_deleted"):
-                                cleaned_show_dirs += 1
-                            if cleanup_info.get("snapshot_mutated"):
-                                cd2_snap_dirty = True
-                        elif c_status == "no_source":
-                            no_source_count += 1
-                        else:
+                        try:
+                            cleanup_info = await cleanup_subscription_source_season(
+                                db,
+                                disk,
+                                current_sub,
+                                cd2_snapshot=shared_cd2_snap,
+                                persist_cd2_snapshot=shared_cd2_snap is None,
+                                progress_cb=_on_clean_step,
+                            )
+                            c_status = cleanup_info.get("status")
+                            if c_status == "cleaned":
+                                cleaned_seasons += 1
+                                deleted_files_total += int(cleanup_info.get("deleted_files") or 0)
+                                if cleanup_info.get("show_dir_deleted"):
+                                    cleaned_show_dirs += 1
+                                if cleanup_info.get("snapshot_mutated"):
+                                    cd2_snap_dirty = True
+                            elif c_status == "no_source":
+                                no_source_count += 1
+                            else:
+                                source_skipped_count += 1
+                                source_skipped_notes.append(
+                                    f"《{title}》：{cleanup_info.get('reason') or '安全核验跳过删源'}"
+                                )
+                        except Exception as clean_err:
                             source_skipped_count += 1
-                    except Exception as clean_err:
-                        source_skipped_count += 1
-                        cleanup_info = {"status": "error", "reason": str(clean_err)}
-                        log.warning("批量退订后删源失败 (sub_id=%s, title=%s): %s", sid, title, clean_err)
+                            err_text = str(getattr(clean_err, "detail", clean_err))
+                            cleanup_info = {"status": "error", "reason": err_text}
+                            source_skipped_notes.append(f"《{title}》：{err_text}")
+                            log.warning("批量退订后删源失败 (sub_id=%s, title=%s): %s", sid, title, clean_err)
 
-                op_log = OperationLog(
-                    action="unsubscribe_and_cleanup" if cleanup_source else "unsubscribe",
-                    status="completed",
-                    detail_json=json.dumps(
-                        {"sub_id": sid, "title": title, "cleanup_source": cleanup_source, "cleanup_info": cleanup_info},
-                        ensure_ascii=False,
-                    ),
-                )
-                db.add(op_log)
-                success_count += 1
-                deleted_ids.append(int(sid))
+                    op_log = OperationLog(
+                        action="unsubscribe_and_cleanup" if cleanup_source else "unsubscribe",
+                        status="completed",
+                        detail_json=json.dumps(
+                            {"sub_id": sid, "title": title, "cleanup_source": cleanup_source, "cleanup_info": cleanup_info},
+                            ensure_ascii=False,
+                        ),
+                    )
+                    unflushed_op_logs.append(op_log)
+                    success_count += 1
+                    deleted_ids.append(int(sid))
+                    unflushed_evict_ids.append(int(sid))
             except Exception as e:
+                err_detail = str(getattr(e, "detail", e))
                 if mp_deleted:
                     success_count += 1
                     deleted_ids.append(int(sid))
-                    errors.append(f"退订 {title} 在 MP 已生效，但后续记录写入失败: {e}")
+                    unflushed_evict_ids.append(int(sid))
+                    errors.append(f"《{title}》：MP 退订已生效，但后续记录写入失败（{err_detail}）")
                 else:
                     fail_count += 1
-                    errors.append(f"退订 {title} 失败: {e}")
+                    errors.append(f"《{title}》：{err_detail}")
+
+            if len(unflushed_evict_ids) >= 5:
+                try:
+                    await _flush_batch_checkpoint()
+                except Exception as fl_err:
+                    log.warning("批量退订增量落盘快照失败（将在批次末尾重试）: %s", fl_err)
 
             extra_prog = f" · 已删源 {cleaned_seasons} 季" if cleanup_source else ""
+            gone_prog = f" · 已核销 {already_gone_count}" if already_gone_count > 0 else ""
             update_batch_action_progress(
                 processed=idx + 1,
                 success_count=success_count,
                 fail_count=fail_count,
                 progress_pct=min(99, int(100 * (idx + 1) / max(1, total_count))),
-                message=f"已完成 {idx + 1}/{total_count} 项：《{title}》 (退订成功 {success_count}{extra_prog} · 失败 {fail_count})",
+                message=f"已完成 {idx + 1}/{total_count} 项：《{title}》 (退订成功 {success_count}{extra_prog}{gone_prog} · 失败 {fail_count})",
             )
 
-        if success_count > 0:
-            await db.commit()
-            if cd2_snap_dirty and isinstance(shared_cd2_snap, dict):
-                await save_cd2_snapshot(db, shared_cd2_snap)
-            await mutate_unified_snapshot_on_delete(db, deleted_ids)
+        await _flush_batch_checkpoint()
 
         if cleanup_source:
             msg = f"批量退订+删源完成：成功退订 {success_count} 项"
@@ -871,8 +913,23 @@ async def batch_delete_subscriptions(
                 msg += f"；{source_skipped_count} 项删源因安全核验跳过"
         else:
             msg = f"批量清理完成：成功退订 {success_count} 项（本地媒体文件完整保留）"
+        if already_gone_count > 0:
+            msg += f"；另有 {already_gone_count} 项已在 MoviePilot 中不存在，已同步移出本地列表"
         if fail_count > 0:
             msg += f"，退订失败 {fail_count} 项"
+
+        detail_sections: list[str] = []
+        if errors:
+            shown_errs = errors[:10]
+            if len(errors) > 10:
+                shown_errs.append(f"... 另有 {len(errors) - 10} 项失败")
+            detail_sections.append("退订失败明细：\n• " + "\n• ".join(shown_errs))
+        if source_skipped_notes:
+            shown_skips = source_skipped_notes[:10]
+            if len(source_skipped_notes) > 10:
+                shown_skips.append(f"... 另有 {len(source_skipped_notes) - 10} 项删源跳过")
+            detail_sections.append("删源跳过明细（已成功退订）：\n• " + "\n• ".join(shown_skips))
+        full_msg = msg + ("\n\n" + "\n\n".join(detail_sections) if detail_sections else "")
 
         update_batch_action_progress(
             status="completed",
@@ -882,7 +939,7 @@ async def batch_delete_subscriptions(
             progress_pct=100,
             message=msg,
         )
-        return StatusResponse(ok=success_count > 0, message=msg)
+        return StatusResponse(ok=(success_count > 0 or already_gone_count > 0), message=full_msg)
     finally:
         await mp.close()
         if disk is not None:
