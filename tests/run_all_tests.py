@@ -20,6 +20,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.22 订阅二级快速筛选栏、退订删源并发提速与实时进度弹窗、补缺推送假失败队列对账验收", "cmd": [sys.executable, "tests/test_v2622_quick_filter_fast_cleanup_and_push_reconcile.py"], "type": "python"},
     {"name": "v2.6.21 Emby官方命名规范全覆盖与重名刮削副本原地清理验收", "cmd": [sys.executable, "tests/test_v2621_emby_naming_and_duplicate_scrape_copies.py"], "type": "python"},
     {"name": "v2.6.19 订阅删源孤儿多目录组免疫、实盘单目录自愈放行与过期站点资源一键重查验收", "cmd": [sys.executable, "tests/test_v2619_orphan_group_and_site_recheck.py"], "type": "python"},
     {"name": "v2.6.18 订阅治理衍生占号集数识别、单卡退订删源连删纯刮削剧根与活跃连载已播缺集补缺验收", "cmd": [sys.executable, "tests/test_v2618_subscription_variety_and_active_gap.py"], "type": "python"},

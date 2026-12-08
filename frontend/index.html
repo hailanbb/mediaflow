@@ -367,13 +367,17 @@
     dialog:modal {
       overscroll-behavior: contain;
     }
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
     dialog::backdrop {
       overflow: hidden;
       overscroll-behavior: contain;
       background-color: rgba(15, 23, 42, 0.58);
       backdrop-filter: blur(2px);
     }
-    #directoryLedgerDialog[open] {
+    #directoryLedgerDialog[open],
+    #subSingleOpDialog[open] {
       display: flex;
       flex-direction: column;
     }
@@ -436,6 +440,115 @@
     }
     .dark .sub-filter-tab.is-active {
       background-color: #334155;
+    }
+
+    /* 二级快速筛选工具栏（分段胶囊槽，遵循 toolbar 无障碍与触控尺寸规范） */
+    .sub-quick-toolbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 0.75rem; padding: 0.5rem 0.875rem; border-radius: 0.875rem;
+      background: #f8fafc; border: 1px solid #e2e8f0;
+    }
+    .dark .sub-quick-toolbar {
+      background: rgba(15, 23, 42, 0.68); border-color: #1e293b;
+    }
+    .sub-quick-left {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 0.625rem; min-width: 0;
+    }
+    .sub-quick-label {
+      display: inline-flex; align-items: center; gap: 0.375rem;
+      font-size: 0.75rem; font-weight: 600; color: #64748b; white-space: nowrap;
+    }
+    .dark .sub-quick-label { color: #94a3b8; }
+    .sub-quick-track {
+      display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.375rem;
+      padding: 0.25rem; border-radius: 0.75rem;
+      background: #eef2f6; border: 1px solid rgba(203, 213, 225, 0.65);
+    }
+    .dark .sub-quick-track {
+      background: rgba(30, 41, 59, 0.78); border-color: rgba(51, 65, 85, 0.8);
+    }
+    .sub-quick-btn {
+      min-inline-size: 2.5rem; min-block-size: 2.125rem;
+      padding: 0.35rem 0.75rem; border-radius: 0.5rem;
+      border: 1px solid transparent; background: transparent;
+      display: inline-flex; align-items: center; gap: 0.45rem;
+      font-size: 0.75rem; font-weight: 600; color: #475569;
+      cursor: pointer; white-space: nowrap;
+    }
+    .dark .sub-quick-btn { color: #cbd5e1; }
+    @media (pointer: coarse) {
+      .sub-quick-btn { min-block-size: 2.5rem; padding: 0.45rem 0.875rem; }
+    }
+    @media (prefers-reduced-motion: no-preference) {
+      .sub-quick-btn { transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease; }
+    }
+    @media (hover: hover) {
+      .sub-quick-btn[aria-pressed="false"]:hover {
+        background: rgba(255, 255, 255, 0.65); color: #0f172a;
+      }
+      .dark .sub-quick-btn[aria-pressed="false"]:hover {
+        background: rgba(51, 65, 85, 0.65); color: #f8fafc;
+      }
+    }
+    .sub-quick-btn:focus-visible {
+      outline: 2px solid #6366f1; outline-offset: 2px;
+    }
+    .sub-quick-badge {
+      display: inline-flex; align-items: center; justify-content: center;
+      min-inline-size: 1.375rem; padding: 0.0625rem 0.425rem; border-radius: 9999px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11px; font-weight: 700; line-height: 1.35;
+      background: rgba(148, 163, 184, 0.2); color: #475569;
+    }
+    .dark .sub-quick-badge {
+      background: rgba(15, 23, 42, 0.6); color: #cbd5e1;
+    }
+    .sub-quick-btn[aria-pressed="true"] {
+      background: #ffffff; color: #1e1b4b;
+      border-color: rgba(99, 102, 241, 0.38);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.1), 0 0 0 1px rgba(99, 102, 241, 0.12);
+    }
+    .dark .sub-quick-btn[aria-pressed="true"] {
+      background: #0f172a; color: #f8fafc;
+      border-color: #6366f1;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    }
+    .sub-quick-btn[aria-pressed="true"] .sub-quick-badge {
+      background: #eef2ff; color: #4338ca;
+    }
+    .dark .sub-quick-btn[aria-pressed="true"] .sub-quick-badge {
+      background: rgba(79, 70, 229, 0.3); color: #c7d2fe;
+    }
+    .sub-quick-btn[data-tone="emerald"][aria-pressed="true"] {
+      color: #065f46; border-color: rgba(16, 185, 129, 0.48);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(16, 185, 129, 0.16);
+    }
+    .dark .sub-quick-btn[data-tone="emerald"][aria-pressed="true"] {
+      color: #6ee7b7; border-color: #10b981;
+    }
+    .sub-quick-btn[data-tone="emerald"][aria-pressed="true"] .sub-quick-badge {
+      background: #d1fae5; color: #065f46;
+    }
+    .dark .sub-quick-btn[data-tone="emerald"][aria-pressed="true"] .sub-quick-badge {
+      background: rgba(16, 185, 129, 0.25); color: #a7f3d0;
+    }
+    .sub-quick-btn[data-tone="amber"][aria-pressed="true"] {
+      color: #92400e; border-color: rgba(245, 158, 11, 0.5);
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 0 0 1px rgba(245, 158, 11, 0.16);
+    }
+    .dark .sub-quick-btn[data-tone="amber"][aria-pressed="true"] {
+      color: #fcd34d; border-color: #f59e0b;
+    }
+    .sub-quick-btn[data-tone="amber"][aria-pressed="true"] .sub-quick-badge {
+      background: #fef3c7; color: #92400e;
+    }
+    .dark .sub-quick-btn[data-tone="amber"][aria-pressed="true"] .sub-quick-badge {
+      background: rgba(245, 158, 11, 0.25); color: #fde68a;
+    }
+    @media (forced-colors: active) {
+      .sub-quick-btn[aria-pressed="true"] {
+        border: 2px solid Highlight; color: ButtonText;
+      }
     }
 
     .sub-modal-card {
@@ -886,6 +999,9 @@
 
           <!-- 当前分类专属功能操作栏（每个分类仅展示其对应的核心功能按钮） -->
           <div id="subContextBanner" class="hidden px-4 py-3 rounded-xl text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3"></div>
+
+          <!-- 独立二级快速筛选工具栏（置于列表正上方，与分类操作横幅解耦） -->
+          <div id="subSecondaryFilterBar" role="toolbar" focusgroup="toolbar wrap" aria-label="当前分类二级快速筛选" aria-controls="subListContainer" class="hidden"></div>
 
           <!-- 真实订阅动态渲染容器 -->
           <div class="sub-list-viewport space-y-2 max-h-[600px] overflow-y-auto pr-1" id="subListContainer">
@@ -1880,6 +1996,10 @@
       <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800 flex-shrink-0">
         <span id="subAuditFooterHint" class="text-[11px] text-slate-400">提示：补缺推送前会自动校验 MoviePilot 活跃队列防重；退订操作绝不删本地文件</span>
         <div class="flex items-center justify-end gap-2">
+          <button type="button" onclick="reconcileAuditQueueWithMp(this)" id="subAuditReconcileQueueBtn" class="px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/80 dark:bg-indigo-950/50 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 text-xs font-semibold flex items-center gap-1.5 transition" title="与 MoviePilot 当前实时下载队列对账，自动消除已入队任务的假失败/待确认状态">
+            <i class="fa-solid fa-arrows-rotate text-[11px]" aria-hidden="true"></i>
+            <span>对账下载队列</span>
+          </button>
           <button onclick="closeModal('subBatchAuditModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">关闭</button>
           <button onclick="executeAuditBatchGapFill()" id="subAuditPushGapFillBtn" class="hidden px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition">
             <i class="fa-solid fa-cloud-arrow-down text-xs"></i>
@@ -1893,6 +2013,62 @@
       </div>
     </div>
   </div>
+
+  <!-- 原生模态弹窗：单条取消订阅 / 取消订阅+删源 确认与实时进度 -->
+  <dialog id="subSingleOpDialog" aria-labelledby="subSingleOpDialogTitle" class="rounded-2xl p-0 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-800 shadow-2xl max-w-2xl w-[calc(100%-2rem)] max-h-[88vh] overflow-hidden">
+    <div class="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3 flex-shrink-0">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <div id="subSingleOpIconWrap" class="w-8 h-8 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center flex-shrink-0">
+          <i id="subSingleOpHeaderIcon" class="fa-solid fa-trash-can text-sm" aria-hidden="true"></i>
+        </div>
+        <div class="min-w-0">
+          <h1 id="subSingleOpDialogTitle" class="text-sm font-bold text-slate-900 dark:text-white truncate">确认取消订阅</h1>
+          <p id="subSingleOpDialogSub" class="text-[11px] text-slate-500 dark:text-slate-400 truncate"></p>
+        </div>
+      </div>
+      <span id="subSingleOpModeBadge" class="px-2.5 py-0.5 rounded-full text-[11px] font-bold flex-shrink-0"></span>
+    </div>
+
+    <div class="p-5 space-y-3.5 overflow-y-auto flex-1 text-xs">
+      <!-- 安全边界与目录摘要 -->
+      <div id="subSingleOpSummaryBox" class="p-3.5 rounded-xl border space-y-2"></div>
+
+      <!-- 拟清理源文件清单（仅删源模式展示） -->
+      <div id="subSingleOpFilesSection" class="hidden space-y-1.5">
+        <div class="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400">
+          <span id="subSingleOpFilesHeader" class="font-semibold text-slate-700 dark:text-slate-300">拟清理受控源季文件清单</span>
+          <span id="subSingleOpBytesBadge" class="font-mono"></span>
+        </div>
+        <div id="subSingleOpFilesList" class="max-h-44 overflow-y-auto rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 p-2.5 space-y-1 font-mono text-[11px] text-slate-600 dark:text-slate-300"></div>
+      </div>
+
+      <!-- 实时执行进度面板 -->
+      <div id="subSingleOpProgressSection" class="hidden p-3.5 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/35 border border-indigo-200 dark:border-indigo-800/70 space-y-2.5">
+        <div id="subSingleOpStepper" class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px]"></div>
+        <div class="flex items-center justify-between gap-2">
+          <span id="subSingleOpProgressMsg" class="font-medium text-indigo-900 dark:text-indigo-200 truncate">正在准备执行...</span>
+          <span id="subSingleOpProgressPct" class="font-mono font-bold text-indigo-600 dark:text-indigo-400 flex-shrink-0">0%</span>
+        </div>
+        <div class="w-full h-2 bg-indigo-100 dark:bg-slate-800 rounded-full overflow-hidden" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="subSingleOpProgressTrack">
+          <div id="subSingleOpProgressBar" class="h-full bg-gradient-to-r from-indigo-600 to-rose-500 transition-all duration-200" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <!-- 失败回执提示（可原单重试） -->
+      <div id="subSingleOpErrorBox" class="hidden p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 leading-relaxed"></div>
+    </div>
+
+    <div class="px-5 py-3.5 border-t border-slate-100 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 flex-shrink-0">
+      <span id="subSingleOpLockHint" style="visibility: hidden;" class="text-[11px] text-amber-600 dark:text-amber-400 font-medium">正在执行网盘清理与退订，请勿关闭窗口...</span>
+      <div class="flex items-center justify-end gap-2.5">
+        <button type="button" id="subSingleOpCancelBtn" autofocus class="px-4 py-2 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition">返回</button>
+        <button type="button" id="subSingleOpConfirmBtn" aria-describedby="subSingleOpLockHint" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold shadow-sm transition inline-flex items-center gap-1.5">
+          <i id="subSingleOpConfirmIcon" class="fa-solid fa-check text-xs" aria-hidden="true"></i>
+          <span id="subSingleOpConfirmText">确认执行</span>
+        </button>
+      </div>
+    </div>
+  </dialog>
 
   <!-- 弹窗：清理源端冗余确认框 -->
   <div id="cleanRedundantModal" class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
@@ -10537,12 +10713,13 @@
           short_tv: [], low_quality: [], protected: [],
           low_quality_cleanable_count: 0,
           stalled_meta: { dl: [], noRes: [], queuedCount: 0, uncheckedCount: 0 },
+          stalled_meta: { dl: [], noRes: [], queued: [], unchecked: [], queuedCount: 0, uncheckedCount: 0 },
           active_meta: { partial: [], zero: [], dl: [], noRes: [], queuedCount: 0, skippedCount: 0, uncheckedCount: 0 },
         },
         movie: {
           all: [], safe: [], old_zombie: [], low_quality: [], upcoming: [],
           low_quality_cleanable_count: 0,
-          stalled_meta: { dl: [], noRes: [], queuedCount: 0, uncheckedCount: 0 },
+          stalled_meta: { dl: [], noRes: [], queued: [], unchecked: [], queuedCount: 0, uncheckedCount: 0 },
         },
       };
 
@@ -10566,8 +10743,13 @@
             b.partial_stalled.push(s);
             if (s.resource_status === 'downloadable') b.stalled_meta.dl.push(s);
             else if (_isNoResourceStatus(s.resource_status)) b.stalled_meta.noRes.push(s);
-            else if (s.resource_status === 'already_queued') b.stalled_meta.queuedCount++;
-            else b.stalled_meta.uncheckedCount++;
+            else if (s.resource_status === 'already_queued') {
+              b.stalled_meta.queued.push(s);
+              b.stalled_meta.queuedCount++;
+            } else {
+              b.stalled_meta.unchecked.push(s);
+              b.stalled_meta.uncheckedCount++;
+            }
           } else if (s.clean_rule === 'zombie') b.never_downloaded.push(s);
           else if (s.clean_rule === 'short_tv_stalled') b.short_tv.push(s);
           if (s.is_low_quality) {
@@ -10596,8 +10778,13 @@
             b.old_zombie.push(s);
             if (s.resource_status === 'downloadable') b.stalled_meta.dl.push(s);
             else if (_isNoResourceStatus(s.resource_status)) b.stalled_meta.noRes.push(s);
-            else if (s.resource_status === 'already_queued') b.stalled_meta.queuedCount++;
-            else b.stalled_meta.uncheckedCount++;
+            else if (s.resource_status === 'already_queued') {
+              b.stalled_meta.queued.push(s);
+              b.stalled_meta.queuedCount++;
+            } else {
+              b.stalled_meta.unchecked.push(s);
+              b.stalled_meta.uncheckedCount++;
+            }
           } else if (s.clean_rule === 'upcoming_protect') b.upcoming.push(s);
           if (s.is_low_quality) {
             b.low_quality.push(s);
@@ -10842,17 +11029,9 @@
 
         el.className = "px-4 py-3 rounded-xl text-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 text-slate-800 dark:text-slate-200";
         el.innerHTML = `
-          <div class="space-y-1.5">
-            <div>
-              <span class="font-bold">${labelTitle}（共 ${count} 部）：</span>
-              <span>已搜到合格补缺站点资源 <b class="text-emerald-600 dark:text-emerald-400">${dlCount}</b> 部 · 暂无合格资源 <b class="text-amber-700 dark:text-amber-400">${noResCount}</b> 部${queuedCount > 0 ? ` · 已在下载队列 <b>${queuedCount}</b> 部` : ''}${uncheckedCount > 0 ? ` · 待核实 <b class="text-slate-500">${uncheckedCount}</b> 部` : ''}</span>
-            </div>
-            <div class="flex flex-wrap items-center gap-1.5">
-              <span class="text-[11px] text-slate-500">快速筛选：</span>
-              <button onclick="switchStalledResourceSubFilter('all')" class="px-2 py-0.5 rounded text-[11px] font-semibold ${currentStalledResourceSubFilter === 'all' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'}">全部 (${count})</button>
-              <button onclick="switchStalledResourceSubFilter('downloadable')" class="px-2 py-0.5 rounded text-[11px] font-semibold ${currentStalledResourceSubFilter === 'downloadable' ? 'bg-emerald-600 text-white' : 'bg-white dark:bg-slate-800 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800'}">🎯 有源可补缺 (${dlCount})</button>
-              <button onclick="switchStalledResourceSubFilter('no_resource')" class="px-2 py-0.5 rounded text-[11px] font-semibold ${currentStalledResourceSubFilter === 'no_resource' ? 'bg-amber-600 text-white' : 'bg-white dark:bg-slate-800 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800'}">⚪ 无合格资源 (${noResCount})</button>
-            </div>
+          <div class="leading-relaxed">
+            <span class="font-bold">${labelTitle}（共 ${count} 部）：</span>
+            <span>已搜到合格补缺站点资源 <b class="text-emerald-600 dark:text-emerald-400">${dlCount}</b> 部 · 暂无合格资源 <b class="text-amber-700 dark:text-amber-400">${noResCount}</b> 部${queuedCount > 0 ? ` · 已在下载队列 <b class="text-indigo-600 dark:text-indigo-400">${queuedCount}</b> 部` : ''}${uncheckedCount > 0 ? ` · 待核实 <b class="text-slate-600 dark:text-slate-300">${uncheckedCount}</b> 部` : ''}</span>
           </div>
           <div class="flex flex-wrap items-center gap-2 flex-shrink-0">
             <button onclick="openStalledRecheckModal('${modeKey}')" ${count === 0 ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-bold transition shadow-sm flex items-center gap-1.5" title="无需重扫 CD2 全盘，直接按补缺站点配置重新查询过期或待核实条目的 PT 资源">
@@ -10941,19 +11120,10 @@
 
         el.className = "px-4 py-3 rounded-xl text-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/60 text-blue-900 dark:text-blue-200";
         el.innerHTML = `
-          <div class="space-y-1.5">
-            <div>
-              <i class="fa-solid fa-lock text-blue-500 mr-1"></i>
-              <span class="font-bold">🔵 活跃连载保护中（共 ${count} 部 · 自动锁定禁批量退订）：</span>
-              <span>已入库部分集数、可核查已播缺集 <b>${partialCount}</b> 部${dlCount > 0 ? ` · 已筛出可补缺 <b class="text-emerald-600 dark:text-emerald-400">${dlCount}</b> 部` : ''}${queuedCount > 0 ? ` · 已在下载队列 <b>${queuedCount}</b> 部` : ''}${skippedCount > 0 ? ` · 已追平待播 <b>${skippedCount}</b> 部` : ''}（严格按 TMDB 已播日期补缺，不碰未播集）。</span>
-            </div>
-            <div class="flex flex-wrap items-center gap-1.5">
-              <span class="text-[11px] text-slate-500">快速筛选：</span>
-              <button onclick="switchStalledResourceSubFilter('all')" class="px-2 py-0.5 rounded text-[11px] font-semibold ${currentStalledResourceSubFilter === 'all' ? 'bg-blue-600 text-white' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'}">全部 (${count})</button>
-              <button onclick="switchStalledResourceSubFilter('active_partial')" class="px-2 py-0.5 rounded text-[11px] font-semibold ${currentStalledResourceSubFilter === 'active_partial' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800'}">已下部分·可查缺集 (${partialCount})</button>
-              <button onclick="switchStalledResourceSubFilter('downloadable')" class="px-2 py-0.5 rounded text-[11px] font-semibold ${currentStalledResourceSubFilter === 'downloadable' ? 'bg-emerald-600 text-white' : 'bg-white dark:bg-slate-800 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800'}">🎯 有源可补缺 (${dlCount})</button>
-              <button onclick="switchStalledResourceSubFilter('active_zero')" class="px-2 py-0.5 rounded text-[11px] font-semibold ${currentStalledResourceSubFilter === 'active_zero' ? 'bg-slate-700 text-white' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'}">0集待播/待下 (${zeroCount})</button>
-            </div>
+          <div class="leading-relaxed">
+            <i class="fa-solid fa-lock text-blue-500 mr-1"></i>
+            <span class="font-bold">🔵 活跃连载保护中（共 ${count} 部 · 自动锁定禁批量退订）：</span>
+            <span>已入库部分集数、可核查已播缺集 <b>${partialCount}</b> 部${dlCount > 0 ? ` · 已筛出可补缺 <b class="text-emerald-600 dark:text-emerald-400">${dlCount}</b> 部` : ''}${queuedCount > 0 ? ` · 已在下载队列 <b>${queuedCount}</b> 部` : ''}${skippedCount > 0 ? ` · 已追平待播 <b>${skippedCount}</b> 部` : ''}（严格按 TMDB 已播日期补缺，不碰未播集）。</span>
           </div>
           <div class="flex flex-wrap items-center gap-2 flex-shrink-0">
             <button onclick="openActiveGapAuditModal('active_partial')" ${count === 0 ? 'disabled' : ''} class="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-bold transition shadow-sm flex items-center gap-1.5" title="结合 TMDB 分集播期，批量筛查活跃连载中已播出但缺失的集数种子（仅补缺不退订）">
@@ -10980,6 +11150,133 @@
 
       el.className = "hidden";
       el.innerHTML = "";
+    }
+
+    let _subQuickToolbarBound = false;
+    function _ensureSubQuickToolbarRovingFocus() {
+      const bar = document.getElementById('subSecondaryFilterBar');
+      if (!bar || ('focusGroup' in HTMLElement.prototype)) return;
+      const getItems = () => Array.from(bar.querySelectorAll('button.sub-quick-btn'));
+      const syncTabStops = (preferred) => {
+        const items = getItems();
+        if (!items.length) return;
+        const activeBtn = (preferred && items.includes(preferred))
+          ? preferred
+          : (items.find(b => b.getAttribute('aria-pressed') === 'true') || items[0]);
+        items.forEach(b => { b.tabIndex = b === activeBtn ? 0 : -1; });
+      };
+      syncTabStops();
+      if (_subQuickToolbarBound) return;
+      _subQuickToolbarBound = true;
+      bar.addEventListener('focusin', ({ target }) => {
+        const items = getItems();
+        if (items.includes(target)) syncTabStops(target);
+      });
+      bar.addEventListener('keydown', (e) => {
+        const items = getItems();
+        if (!items.length) return;
+        const idx = items.indexOf(document.activeElement);
+        if (idx < 0) return;
+        const rtl = getComputedStyle(bar).direction === 'rtl';
+        const steps = { ArrowRight: rtl ? -1 : 1, ArrowLeft: rtl ? 1 : -1 };
+        let nextIdx = -1;
+        if (e.key in steps) {
+          nextIdx = (idx + steps[e.key] + items.length) % items.length;
+        } else if (e.key === 'Home') {
+          nextIdx = 0;
+        } else if (e.key === 'End') {
+          nextIdx = items.length - 1;
+        }
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          syncTabStops(items[nextIdx]);
+          items[nextIdx].focus();
+        }
+      });
+    }
+
+    function renderSubSecondaryFilterBar(categoryList, bucketScope, displayedCount, hasSearchQuery) {
+      const bar = document.getElementById('subSecondaryFilterBar');
+      if (!bar) return;
+      if (!hasSubSnapshot || allSubscriptions.length === 0) {
+        bar.className = 'hidden';
+        bar.innerHTML = '';
+        return;
+      }
+
+      const f = currentMediaTab === 'tv' ? currentTvFilter : currentMovieFilter;
+      const totalInCat = categoryList.length;
+      let pills = null;
+
+      if ((currentMediaTab === 'tv' && f === 'partial_stalled') || (currentMediaTab === 'movie' && f === 'old_zombie')) {
+        const sm = bucketScope ? bucketScope.stalled_meta : null;
+        const dlCount = sm ? sm.dl.length : categoryList.filter(s => s.resource_status === 'downloadable').length;
+        const noResCount = sm ? sm.noRes.length : categoryList.filter(s => _isNoResourceStatus(s.resource_status)).length;
+        const queuedCount = sm ? sm.queuedCount : categoryList.filter(s => s.resource_status === 'already_queued').length;
+        const uncheckedCount = sm ? sm.uncheckedCount : categoryList.filter(s => !['downloadable', 'already_queued', 'no_resource'].includes(s.resource_status)).length;
+        pills = [
+          { key: 'all', label: '全部', count: totalInCat, tone: 'default' },
+          { key: 'downloadable', label: '🎯 有源可补缺', count: dlCount, tone: 'emerald' },
+          { key: 'no_resource', label: '⚪ 无合格资源', count: noResCount, tone: 'amber' },
+        ];
+        if (queuedCount > 0) {
+          pills.push({ key: 'already_queued', label: '⏳ 已在下载队列', count: queuedCount, tone: 'default' });
+        }
+        if (uncheckedCount > 0) {
+          pills.push({ key: 'unchecked', label: '🔍 待核实/已过期', count: uncheckedCount, tone: 'default' });
+        }
+      } else if (currentMediaTab === 'tv' && f === 'protected') {
+        const am = bucketScope ? bucketScope.active_meta : null;
+        const partialCount = am ? am.partial.length : categoryList.filter(s => (s.current_episodes || 0) > 0 && (s.lack_episodes == null || s.lack_episodes > 0)).length;
+        const dlCount = am ? am.dl.length : categoryList.filter(s => s.resource_status === 'downloadable').length;
+        const zeroCount = am ? am.zero.length : categoryList.filter(s => (s.current_episodes || 0) === 0).length;
+        pills = [
+          { key: 'all', label: '全部', count: totalInCat, tone: 'default' },
+          { key: 'active_partial', label: '📺 已下部分·可查缺集', count: partialCount, tone: 'default' },
+          { key: 'downloadable', label: '🎯 有源可补缺', count: dlCount, tone: 'emerald' },
+          { key: 'active_zero', label: '🕒 0集待播/待下', count: zeroCount, tone: 'default' },
+        ];
+      }
+
+      if (!pills) {
+        bar.className = 'hidden';
+        bar.innerHTML = '';
+        return;
+      }
+
+      if (!pills.some(p => p.key === currentStalledResourceSubFilter)) {
+        currentStalledResourceSubFilter = 'all';
+      }
+
+      const pillsHtml = pills.map(p => {
+        const pressed = currentStalledResourceSubFilter === p.key ? 'true' : 'false';
+        return `<button type="button" class="sub-quick-btn" data-tone="${p.tone}" aria-pressed="${pressed}" onclick="switchStalledResourceSubFilter('${p.key}')"><span>${p.label}</span><span class="sub-quick-badge">${p.count}</span></button>`;
+      }).join('');
+
+      const isFiltered = currentStalledResourceSubFilter !== 'all' || Boolean(hasSearchQuery);
+      const resetHtml = isFiltered
+        ? `<button type="button" onclick="resetSubSecondaryAndSearch()" class="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold ml-2">重置筛选</button>`
+        : '';
+
+      bar.className = 'sub-quick-toolbar';
+      bar.innerHTML = `
+        <div class="sub-quick-left">
+          <span class="sub-quick-label"><i class="fa-solid fa-sliders text-indigo-500 text-[11px]" aria-hidden="true"></i><span>快速筛选</span></span>
+          <div role="group" aria-label="列表资源状态过滤" class="sub-quick-track">${pillsHtml}</div>
+        </div>
+        <div class="text-xs text-slate-500 dark:text-slate-400 flex items-center flex-shrink-0">
+          <span>当前展示 <b class="text-slate-800 dark:text-slate-100 font-mono">${displayedCount}</b> / <span class="font-mono">${totalInCat}</span> 部</span>
+          ${resetHtml}
+        </div>
+      `;
+      _ensureSubQuickToolbarRovingFocus();
+    }
+
+    function resetSubSecondaryAndSearch() {
+      currentStalledResourceSubFilter = 'all';
+      const inp = document.getElementById('subSearchInput');
+      if (inp && inp.value) inp.value = '';
+      renderSubscriptionList();
     }
 
     function _classifyCd2Path(rawPath) {
@@ -11203,8 +11500,8 @@
                     : '')}
               ${s.state === 'R' ? `<button onclick="toggleSubStatus(${s.id}, 'S')" class="sub-act-btn sub-act-pause" title="置为暂停观察">暂停</button>` : `<button onclick="toggleSubStatus(${s.id}, 'R')" class="sub-act-btn sub-act-resume" title="恢复活跃追更">恢复</button>`}
               ${shouldSingleSubCleanupSource(s)
-                ? `<button onclick="triggerDeleteSingleSub(${s.id})" class="sub-act-btn sub-act-unsub" title="取消此条订阅并彻底清理 CD2 受控源目录该季及空剧集目录（绝不删除归档库文件）">取消订阅+删源</button>`
-                : `<button onclick="triggerDeleteSingleSub(${s.id})" class="sub-act-btn sub-act-unsub" title="取消此条订阅（绝不删除本地媒体文件）">取消订阅</button>`}
+                ? `<button onclick="triggerDeleteSingleSub(${s.id}, this)" class="sub-act-btn sub-act-unsub" title="取消此条订阅并彻底清理 CD2 受控源目录该季及空剧集目录（绝不删除归档库文件）">取消订阅+删源</button>`
+                : `<button onclick="triggerDeleteSingleSub(${s.id}, this)" class="sub-act-btn sub-act-unsub" title="取消此条订阅（绝不删除本地媒体文件）">取消订阅</button>`}
             </div>
           </div>
         </div>`;
@@ -11301,6 +11598,7 @@
         subListActiveItems = [];
         subListRenderedCount = 0;
         renderSubContextBanner([]);
+        renderSubSecondaryFilterBar([], null, 0, false);
         const isRunning = subUnifiedQueryState && subUnifiedQueryState.status === 'running';
         const targetType = currentMediaTab === 'movie' ? '电影' : '电视剧';
         container.innerHTML = `
@@ -11343,6 +11641,10 @@
           list = bucketScope.stalled_meta.dl;
         } else if (currentStalledResourceSubFilter === 'no_resource') {
           list = bucketScope.stalled_meta.noRes;
+        } else if (currentStalledResourceSubFilter === 'already_queued') {
+          list = bucketScope.stalled_meta.queued;
+        } else if (currentStalledResourceSubFilter === 'unchecked') {
+          list = bucketScope.stalled_meta.unchecked;
         }
       } else if (
         currentMediaTab === 'tv' &&
@@ -11362,6 +11664,8 @@
       if (q) {
         list = list.filter(s => (s._searchKey || '').includes(q));
       }
+
+      renderSubSecondaryFilterBar(categoryList, bucketScope, list.length, Boolean(q));
 
       if (list.length === 0) {
         subListActiveItems = [];
@@ -11487,9 +11791,9 @@
       }
     }
 
-    async function triggerDeleteSingleSub(subId) {
+    async function triggerDeleteSingleSub(subId, btnEl = null) {
       const target = allSubscriptions.find(s => Number(s.id) === Number(subId));
-      await planSubOperation(subId, shouldSingleSubCleanupSource(target));
+      await planSubOperation(subId, shouldSingleSubCleanupSource(target), btnEl);
     }
 
     function isBatchCleanupSourceMode(mediaType, mode) {
@@ -12235,84 +12539,327 @@
       } catch (e) { alert(e.message); }
     }
 
-    async function planSubOperation(id, cleanup) {
-      try {
-        let effectiveCleanup = Boolean(cleanup);
-        let season_record_id = null;
-        let noSourceFallback = false;
-        if (effectiveCleanup) {
-          const sources = await api('/api/moviepilot/subscriptions/' + id + '/sources');
-          if (!sources.length) {
-            effectiveCleanup = false;
-            noSourceFallback = true;
-          } else {
-            const index = sources.length === 1 ? 0 : Number(prompt('选择源季目录序号\n' +
-              sources.map((s, i) => (i + 1) + '. ' + s.path).join('\n'))) - 1;
-            if (!sources[index]) return;
-            season_record_id = sources[index].id;
-          }
-        }
-        const r = await api('/api/moviepilot/subscriptions/' + id + '/operation-preview',
-          {method:'POST', body:JSON.stringify({cleanup: effectiveCleanup, season_record_id})});
-        if (noSourceFallback) r._no_source_fallback = true;
-        await confirmSubOperation(r);
-      } catch (e) { alert(e.message); }
+    function _formatSubFileBytes(bytes) {
+      const b = Number(bytes || 0);
+      if (!Number.isFinite(b) || b <= 0) return '0 B';
+      const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+      let val = b;
+      let u = 0;
+      while (val >= 1024 && u < units.length - 1) {
+        val /= 1024;
+        u += 1;
+      }
+      return `${val >= 100 || u === 0 ? Math.round(val) : val.toFixed(2)} ${units[u]}`;
     }
 
-    function showSubscriptionPlan(text) {
-      return new Promise(resolve => {
-        const dialog = document.createElement('dialog');
-        dialog.className = 'rounded-xl p-5 bg-white dark:bg-slate-900 dark:text-white max-w-3xl w-full';
-        const title = document.createElement('h3');
-        title.textContent = '确认订阅操作';
-        title.className = 'font-semibold mb-3';
-        const body = document.createElement('pre');
-        body.textContent = text;
-        body.className = 'whitespace-pre-wrap break-all text-xs overflow-y-auto max-h-96';
-        const cancel = document.createElement('button');
-        cancel.textContent = '返回';
-        cancel.className = 'px-4 py-2 mr-2';
-        const execute = document.createElement('button');
-        execute.textContent = '确认执行以上操作';
-        execute.className = 'px-4 py-2 mt-4 bg-rose-600 text-white rounded-lg';
-        let accepted = false;
-        cancel.addEventListener('click', () => dialog.close());
-        execute.addEventListener('click', () => { accepted = true; dialog.close(); });
-        dialog.addEventListener('close', () => { dialog.remove(); resolve(accepted); }, {once:true});
-        dialog.append(title, body, cancel, execute);
-        document.body.append(dialog);
-        dialog.showModal();
-      });
+    async function planSubOperation(id, cleanup, btnEl = null) {
+      const origHtml = btnEl ? btnEl.innerHTML : '';
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.innerHTML = `<i class="fa-solid fa-spinner fa-spin" aria-hidden="true"></i> ${cleanup ? '核验源目录...' : '准备中...'}`;
+      }
+      try {
+        let effectiveCleanup = Boolean(cleanup);
+        let r = await api('/api/moviepilot/subscriptions/' + id + '/operation-preview', {
+          method: 'POST',
+          body: JSON.stringify({
+            cleanup: effectiveCleanup,
+            season_record_id: null,
+            skip_live_resource_check: true,
+            auto_degrade_no_source: true,
+          }),
+        });
+        if (r && r.needs_source_choice && Array.isArray(r.sources) && r.sources.length > 0) {
+          const index = Number(prompt('检测到多个候选源季目录，请选择要清理的序号：\n' +
+            r.sources.map((s, i) => (i + 1) + '. ' + s.path).join('\n'))) - 1;
+          if (!r.sources[index]) return;
+          r = await api('/api/moviepilot/subscriptions/' + id + '/operation-preview', {
+            method: 'POST',
+            body: JSON.stringify({
+              cleanup: true,
+              season_record_id: r.sources[index].id,
+              skip_live_resource_check: true,
+              auto_degrade_no_source: false,
+            }),
+          });
+        }
+        await confirmSubOperation(r);
+      } catch (e) {
+        alert(e.message);
+      } finally {
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.innerHTML = origHtml;
+        }
+      }
+    }
+
+    function _renderSingleOpStepperHtml(isCleanup, activeStage) {
+      const steps = isCleanup
+        ? [
+            { key: 'verify', label: '① 校验队列与目录' },
+            { key: 'unsubscribe', label: '② 取消 MP 订阅' },
+            { key: 'delete_files', label: '③ 清理源文件' },
+            { key: 'finish_dirs', label: '④ 刷新 CD2 与快照' },
+          ]
+        : [
+            { key: 'verify', label: '① 校验活动队列' },
+            { key: 'unsubscribe', label: '② 取消 MP 订阅并更新快照' },
+          ];
+      const order = steps.map(s => s.key);
+      const curIdx = activeStage === 'done' ? steps.length : Math.max(0, order.indexOf(activeStage));
+      return steps.map((st, idx) => {
+        const isDone = activeStage === 'done' || idx < curIdx;
+        const isCur = activeStage !== 'done' && idx === curIdx;
+        const cls = isDone
+          ? 'bg-emerald-100/80 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
+          : (isCur
+              ? 'bg-indigo-600 text-white border-indigo-600 font-bold shadow-sm'
+              : 'bg-white/70 dark:bg-slate-900/60 text-slate-400 border-slate-200 dark:border-slate-800');
+        const icon = isDone ? '<i class="fa-solid fa-check mr-1" aria-hidden="true"></i>' : (isCur ? '<i class="fa-solid fa-spinner fa-spin mr-1" aria-hidden="true"></i>' : '');
+        return `<div class="px-2 py-1 rounded-lg border text-center truncate ${cls}">${icon}${st.label}</div>`;
+      }).join('');
+    }
+
+    async function _syncUiAfterSingleSubDeleted(removedId) {
+      allSubscriptions = allSubscriptions.filter(s => Number(s.id) !== Number(removedId));
+      rebuildSubBucketIndex();
+      renderSubFilters(true);
+      if (currentPreviewData && Array.isArray(currentPreviewData.to_clean)) {
+        currentPreviewData.to_clean = currentPreviewData.to_clean.filter(x => Number(x.id) !== Number(removedId));
+        currentPreviewData.matched_count = currentPreviewData.to_clean.length;
+        modalSelectedIds.delete(Number(removedId));
+        const countEl = document.getElementById('modalMatchedCount');
+        if (countEl) countEl.textContent = currentPreviewData.matched_count;
+        updateSelectedCount();
+        renderModalCleanItems();
+      }
+      renderSubscriptionList({ preserveScroll: true });
+      await loadSubscriptions({ cachedOnly: true, silent: true, preserveScroll: true });
     }
 
     async function confirmSubOperation(r) {
-      const files = r.files || [];
-      const remaining = files.filter(f => !(r.deleted || []).includes(f.path));
-      const unsubOnlyDesc = r._no_source_fallback
-        ? '仅退订（CD2 受控源目录无该季残留文件，归档库文件受保护保留）'
-        : '仅退订（本地与媒体库文件完整保留）';
-      const text = (r.subscription.name || '') + '\n' + r.evidence.message +
-        '\n' + (r.cleanup ? '退订并彻底删除以下源文件（包含视频、同季衍生/花絮、字幕、NFO及元数据）：\n' + remaining.map(f => f.path + ' (' + f.size + ' 字节)').join('\n') +
-          '\n【彻底删源规则】删空本季目录后，若源端该剧无其它季度（即使根目录留有 tvshow.nfo / poster.jpg 等刮削元数据），将一并彻底删除源端剧集主目录并通过 CD2 强制刷新（绝不触碰归档库）。' : unsubOnlyDesc) +
-        '\n操作编号 ' + r.operation_id;
-      if (!await showSubscriptionPlan(text)) return;
-      const out = await api('/api/moviepilot/subscription-operations/' + r.operation_id + '/execute', {method:'POST'});
-      alert(out.message + '\n操作编号 ' + r.operation_id);
-      if (out && out.ok) {
-        const removedId = Number(r.sub_id);
-        allSubscriptions = allSubscriptions.filter(s => Number(s.id) !== removedId);
-        rebuildSubBucketIndex();
-        if (currentPreviewData && Array.isArray(currentPreviewData.to_clean)) {
-          currentPreviewData.to_clean = currentPreviewData.to_clean.filter(x => Number(x.id) !== removedId);
-          currentPreviewData.matched_count = currentPreviewData.to_clean.length;
-          modalSelectedIds.delete(removedId);
-          const countEl = document.getElementById('modalMatchedCount');
-          if (countEl) countEl.textContent = currentPreviewData.matched_count;
-          updateSelectedCount();
-          renderModalCleanItems();
-        }
-        await loadSubscriptions({ cachedOnly: true, silent: true });
+      const dialog = document.getElementById('subSingleOpDialog');
+      if (!dialog || typeof dialog.showModal !== 'function') {
+        // 极端降级兼容
+        if (!confirm(`${(r.subscription && r.subscription.name) || ''}\n${r.notice || ''}\n确认执行？`)) return;
+        const out = await api('/api/moviepilot/subscription-operations/' + r.operation_id + '/execute', { method: 'POST' });
+        alert(out.message);
+        if (out && out.ok) await _syncUiAfterSingleSubDeleted(r.sub_id);
+        return;
       }
+
+      const sub = r.subscription || {};
+      const isCleanup = Boolean(r.cleanup);
+      const subName = sub.name || `订阅 #${r.sub_id}`;
+      const seasonTxt = r.media_type === 'movie' ? '电影' : formatSubscriptionSeason(sub.season);
+      const tmdbTxt = (sub.tmdbid || sub.tmdb_id) ? ` · TMDB ${sub.tmdbid || sub.tmdb_id}` : '';
+      const files = Array.isArray(r.files) ? r.files : [];
+      const remaining = files.filter(f => !(r.deleted || []).includes(f.path));
+      const totalBytes = remaining.reduce((acc, f) => acc + Number(f.size || 0), 0);
+
+      const titleEl = document.getElementById('subSingleOpDialogTitle');
+      const subEl = document.getElementById('subSingleOpDialogSub');
+      const badgeEl = document.getElementById('subSingleOpModeBadge');
+      const iconWrapEl = document.getElementById('subSingleOpIconWrap');
+      const headerIconEl = document.getElementById('subSingleOpHeaderIcon');
+      const summaryBox = document.getElementById('subSingleOpSummaryBox');
+      const filesSection = document.getElementById('subSingleOpFilesSection');
+      const filesHeader = document.getElementById('subSingleOpFilesHeader');
+      const bytesBadge = document.getElementById('subSingleOpBytesBadge');
+      const filesList = document.getElementById('subSingleOpFilesList');
+      const progSection = document.getElementById('subSingleOpProgressSection');
+      const stepperEl = document.getElementById('subSingleOpStepper');
+      const progMsgEl = document.getElementById('subSingleOpProgressMsg');
+      const progPctEl = document.getElementById('subSingleOpProgressPct');
+      const progBarEl = document.getElementById('subSingleOpProgressBar');
+      const progTrackEl = document.getElementById('subSingleOpProgressTrack');
+      const errBox = document.getElementById('subSingleOpErrorBox');
+      const lockHint = document.getElementById('subSingleOpLockHint');
+      const cancelBtn = document.getElementById('subSingleOpCancelBtn');
+      const confirmBtn = document.getElementById('subSingleOpConfirmBtn');
+      const confirmIcon = document.getElementById('subSingleOpConfirmIcon');
+      const confirmText = document.getElementById('subSingleOpConfirmText');
+
+      if (titleEl) titleEl.textContent = `${isCleanup ? '取消订阅并清理源目录' : '确认取消订阅'} · 《${subName}》`;
+      if (subEl) subEl.textContent = `${seasonTxt}${tmdbTxt} · 操作单号 ${r.operation_id}`;
+      if (badgeEl) {
+        badgeEl.textContent = isCleanup ? '退订 + 删源' : (r._no_source_fallback ? '源端无文件 · 仅退订' : '仅退订保留文件');
+        badgeEl.className = isCleanup
+          ? 'px-2.5 py-0.5 rounded-full text-[11px] font-bold flex-shrink-0 bg-rose-100 dark:bg-rose-950/70 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+          : 'px-2.5 py-0.5 rounded-full text-[11px] font-bold flex-shrink-0 bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800';
+      }
+      if (iconWrapEl && headerIconEl) {
+        iconWrapEl.className = isCleanup
+          ? 'w-8 h-8 rounded-xl bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center flex-shrink-0'
+          : 'w-8 h-8 rounded-xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center flex-shrink-0';
+        headerIconEl.className = `fa-solid fa-${isCleanup ? 'trash-can' : 'ban'} text-sm`;
+      }
+
+      const evMsg = (r.evidence && r.evidence.message) ? escapeHtml(r.evidence.message) : '';
+      if (isCleanup) {
+        summaryBox.className = 'p-3.5 rounded-xl border border-rose-200/80 dark:border-rose-900/60 bg-rose-50/50 dark:bg-rose-950/25 space-y-2';
+        summaryBox.innerHTML = `
+          <div class="flex flex-wrap items-center gap-2 text-slate-800 dark:text-slate-100">
+            <span class="font-bold">受控源季路径：</span>
+            <code class="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800/70 font-mono text-[11px] break-all">${escapeHtml(r.path || '')}</code>
+          </div>
+          ${evMsg ? `<div class="text-slate-600 dark:text-slate-300"><span class="font-semibold">站点核验记录：</span>${evMsg}</div>` : ''}
+          <div class="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium flex items-start gap-1.5 pt-0.5">
+            <i class="fa-solid fa-shield-halved mt-0.5 flex-shrink-0" aria-hidden="true"></i>
+            <span>安全边界：仅清理受控源目录本季文件（无其他季时一并清理空剧集目录并刷新 CD2）；归档成品库文件绝对锁定保护。</span>
+          </div>`;
+        filesSection.classList.remove('hidden');
+        if (filesHeader) filesHeader.textContent = `拟清理源文件清单（共 ${remaining.length} 个文件）`;
+        if (bytesBadge) bytesBadge.textContent = _formatSubFileBytes(totalBytes);
+        const previewFiles = remaining.slice(0, 60);
+        filesList.innerHTML = previewFiles.map((f, idx) => {
+          const baseName = String(f.path || f.name || '').split('/').pop();
+          return `<div class="flex items-center justify-between gap-2 py-0.5 border-b border-slate-100 dark:border-slate-800/60 last:border-0"><span class="truncate" title="${escapeHtml(f.path || '')}">${idx + 1}. ${escapeHtml(baseName)}</span><span class="text-slate-400 flex-shrink-0">${_formatSubFileBytes(f.size)}</span></div>`;
+        }).join('') + (remaining.length > 60 ? `<div class="pt-1 text-center text-slate-400">... 另有 ${remaining.length - 60} 个同季文件将一并清理</div>` : '');
+      } else {
+        summaryBox.className = 'p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/40 space-y-2';
+        summaryBox.innerHTML = `
+          <div class="font-semibold text-slate-800 dark:text-slate-100">
+            ${r._no_source_fallback
+              ? 'CD2 受控源目录中无该季残留文件，已自动安全转为「仅取消订阅」。'
+              : '本次仅取消 MoviePilot 订阅追更，本地源目录与归档媒体库文件均完整保留。'}
+          </div>
+          ${evMsg ? `<div class="text-slate-600 dark:text-slate-300"><span class="font-semibold">站点核验记录：</span>${evMsg}</div>` : ''}`;
+        filesSection.classList.add('hidden');
+      }
+
+      progSection.classList.add('hidden');
+      errBox.classList.add('hidden');
+      errBox.textContent = '';
+      lockHint.style.visibility = 'hidden';
+      cancelBtn.disabled = false;
+      confirmBtn.disabled = false;
+      confirmBtn.className = `px-4 py-2 rounded-xl ${isCleanup ? 'bg-rose-600 hover:bg-rose-700' : 'bg-indigo-600 hover:bg-indigo-700'} disabled:opacity-50 text-white text-xs font-bold shadow-sm transition inline-flex items-center gap-1.5`;
+      if (confirmIcon) confirmIcon.className = `fa-solid fa-${isCleanup ? 'trash-can' : 'check'} text-xs`;
+      if (confirmText) confirmText.textContent = isCleanup ? `确认退订并删源 (${remaining.length}个文件)` : '确认取消订阅';
+
+      return new Promise(resolve => {
+        let isExecuting = false;
+        let pollTimer = null;
+
+        const stopPoll = () => {
+          if (pollTimer) clearTimeout(pollTimer);
+          pollTimer = null;
+        };
+
+        const updateProgressUi = (pct, stage, msg) => {
+          const clamped = Math.max(0, Math.min(100, Number(pct || 0)));
+          if (stepperEl) {
+            stepperEl.className = `grid ${isCleanup ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-2'} gap-1.5 text-[11px]`;
+            stepperEl.innerHTML = _renderSingleOpStepperHtml(isCleanup, stage);
+          }
+          if (progMsgEl && msg) progMsgEl.textContent = msg;
+          if (progPctEl) progPctEl.textContent = `${clamped}%`;
+          if (progBarEl) progBarEl.style.width = `${clamped}%`;
+          if (progTrackEl) progTrackEl.setAttribute('aria-valuenow', String(clamped));
+        };
+
+        const startOpPoll = () => {
+          stopPoll();
+          const _tick = async () => {
+            if (!isExecuting) return;
+            try {
+              const st = await api('/api/moviepilot/subscription-operations/' + r.operation_id + '/progress');
+              if (st && isExecuting) {
+                const fileHint = (st.total_files > 0 && st.stage === 'delete_files')
+                  ? `${st.message || '正在清理源文件...'} (${st.deleted_files || 0}/${st.total_files})`
+                  : (st.message || '正在执行...');
+                updateProgressUi(st.progress_pct ?? 15, st.stage || 'verify', fileHint);
+              }
+            } catch (_) {
+              // ignore transient poll errors
+            }
+            if (isExecuting) pollTimer = setTimeout(_tick, 280);
+          };
+          pollTimer = setTimeout(_tick, 220);
+        };
+
+        const onCancelEvent = (e) => {
+          if (isExecuting) {
+            e.preventDefault();
+            lockHint.style.visibility = 'visible';
+          }
+        };
+
+        const onCancelClick = () => {
+          if (isExecuting) return;
+          dialog.returnValue = '';
+          dialog.close();
+        };
+
+        const onConfirmClick = async () => {
+          if (isExecuting) return;
+          isExecuting = true;
+          errBox.classList.add('hidden');
+          progSection.classList.remove('hidden');
+          lockHint.style.visibility = 'visible';
+          cancelBtn.disabled = true;
+          confirmBtn.disabled = true;
+          if (confirmIcon) confirmIcon.className = 'fa-solid fa-spinner fa-spin text-xs';
+          if (confirmText) confirmText.textContent = isCleanup ? '正在退订并删源...' : '正在取消订阅...';
+          updateProgressUi(8, 'verify', isCleanup ? '正在校验活动队列与受控源目录...' : '正在向 MoviePilot 提交取消订阅...');
+          startOpPoll();
+
+          try {
+            const out = await api('/api/moviepilot/subscription-operations/' + r.operation_id + '/execute', { method: 'POST' });
+            isExecuting = false;
+            stopPoll();
+            lockHint.style.visibility = 'hidden';
+
+            if (out && out.ok) {
+              updateProgressUi(100, 'done', out.message || '操作已完成');
+              if (confirmIcon) confirmIcon.className = 'fa-solid fa-circle-check text-xs';
+              if (confirmText) confirmText.textContent = '已完成';
+              await _syncUiAfterSingleSubDeleted(r.sub_id);
+              await new Promise(res => setTimeout(res, 320));
+              if (typeof showToast === 'function') {
+                showToast(out.message || '已成功取消订阅', 'success', 4800);
+              }
+              dialog.returnValue = 'done';
+              dialog.close();
+            } else {
+              errBox.textContent = (out && out.message) ? `${out.message}（操作单号 ${r.operation_id}）` : '操作未完成，可点击重试';
+              errBox.classList.remove('hidden');
+              cancelBtn.disabled = false;
+              confirmBtn.disabled = false;
+              if (confirmIcon) confirmIcon.className = 'fa-solid fa-rotate-right text-xs';
+              if (confirmText) confirmText.textContent = '重试当前操作';
+            }
+          } catch (err) {
+            isExecuting = false;
+            stopPoll();
+            lockHint.style.visibility = 'hidden';
+            errBox.textContent = `执行异常：${err.message || err}（操作单号 ${r.operation_id}）`;
+            errBox.classList.remove('hidden');
+            cancelBtn.disabled = false;
+            confirmBtn.disabled = false;
+            if (confirmIcon) confirmIcon.className = 'fa-solid fa-rotate-right text-xs';
+            if (confirmText) confirmText.textContent = '重试当前操作';
+          }
+        };
+
+        const cleanupListeners = () => {
+          stopPoll();
+          dialog.removeEventListener('cancel', onCancelEvent);
+          cancelBtn.removeEventListener('click', onCancelClick);
+          confirmBtn.removeEventListener('click', onConfirmClick);
+          const done = dialog.returnValue === 'done';
+          dialog.returnValue = '';
+          resolve(done);
+        };
+
+        dialog.addEventListener('cancel', onCancelEvent);
+        cancelBtn.addEventListener('click', onCancelClick);
+        confirmBtn.addEventListener('click', onConfirmClick);
+        dialog.addEventListener('close', cleanupListeners, { once: true });
+        dialog.showModal();
+      });
     }
 
     async function resumeSubOperations() {
@@ -12765,6 +13312,39 @@
           </div>
         `;
       }).join('');
+    }
+
+    async function reconcileAuditQueueWithMp(btnEl = null) {
+      const origHtml = btnEl ? btnEl.innerHTML : '';
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-[11px]" aria-hidden="true"></i><span>正在对账...</span>';
+      }
+      try {
+        const res = await api('/api/moviepilot/subscriptions/reconcile-download-queue', { method: 'POST' });
+        const cnt = Number((res && res.updated_count) || 0);
+        await loadSubscriptions({ cachedOnly: true, silent: true, preserveScroll: true });
+        if (!currentSubAuditId || currentSubAuditId === 'unified') {
+          const activeBucket = String(currentSubAuditData?.bucket || document.getElementById('subAuditBucketSelect')?.value || '');
+          openUnifiedGapFillModal(activeBucket.startsWith('active_') ? 'protected' : null);
+        }
+        if (typeof showToast === 'function') {
+          showToast(
+            cnt > 0
+              ? `已与 MoviePilot 实时队列完成对账：自动校准 ${cnt} 部已入队作品状态`
+              : '对账完成：本地列表与 MoviePilot 当前下载队列一致',
+            cnt > 0 ? 'success' : 'info',
+            4500
+          );
+        }
+      } catch (e) {
+        alert('对账下载队列失败: ' + e.message);
+      } finally {
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.innerHTML = origHtml;
+        }
+      }
     }
 
     async function executeAuditBatchGapFill() {

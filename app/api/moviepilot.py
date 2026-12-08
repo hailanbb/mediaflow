@@ -27,6 +27,8 @@ router = APIRouter()
 class SubscriptionPlanRequest(BaseModel):
     cleanup: bool = False
     season_record_id: str | None = None
+    skip_live_resource_check: bool = False
+    auto_degrade_no_source: bool = False
 
 
 @router.post("/subscriptions/{sub_id}/resource-check")
@@ -66,7 +68,16 @@ async def preview_subscription_operation(sub_id: int, body: SubscriptionPlanRequ
     _check_mp_configured()
     mp, disk = MoviePilotClient(), CloudDrive2Client()
     try:
-        return await preview(db, mp, disk, sub_id, body.cleanup, body.season_record_id)
+        return await preview(
+            db,
+            mp,
+            disk,
+            sub_id,
+            body.cleanup,
+            body.season_record_id,
+            skip_live_resource_check=bool(body.skip_live_resource_check),
+            auto_degrade_no_source=bool(body.auto_degrade_no_source),
+        )
     finally:
         await mp.close()
         await disk.close()
@@ -79,6 +90,31 @@ async def list_subscription_operations(db: AsyncSession = Depends(get_db)):
     logs = await db.scalars(select(OperationLog).where(OperationLog.action == "subscription_cleanup",
         OperationLog.status != "completed").order_by(OperationLog.created_at.desc()).limit(100))
     return [{"operation_id": op.id, "status": op.status, **json.loads(op.detail_json)} for op in logs]
+
+
+@router.get("/subscription-operations/{operation_id}/progress")
+async def get_subscription_operation_progress(operation_id: str, db: AsyncSession = Depends(get_db)):
+    from app.models.operation import OperationLog
+    from app.services.subscription_service import get_single_operation_progress
+
+    live = get_single_operation_progress(operation_id)
+    if live is not None:
+        return live
+    op = await db.get(OperationLog, operation_id)
+    if not op or op.action != "subscription_cleanup":
+        raise HTTPException(404, "操作不存在")
+    detail = json.loads(op.detail_json or "{}")
+    files = detail.get("files") or []
+    deleted = detail.get("deleted") or []
+    return {
+        "operation_id": operation_id,
+        "status": "completed" if op.status == "completed" else ("running" if op.status == "executing" else op.status),
+        "stage": op.status,
+        "progress_pct": 100 if op.status == "completed" else int(100 * len(deleted) / max(1, len(files))),
+        "deleted_files": len(deleted),
+        "total_files": len(files),
+        "message": "操作已完成" if op.status == "completed" else "正在处理中...",
+    }
 
 
 @router.post("/subscription-operations/{operation_id}/execute")
@@ -289,6 +325,16 @@ async def audit_single_subscription_gap_fill_endpoint(
     if not res.get("ok") and "已不存在" in str(res.get("message") or ""):
         raise HTTPException(404, res.get("message") or "订阅不存在")
     return res
+
+
+@router.post("/subscriptions/reconcile-download-queue")
+async def reconcile_subscription_download_queue(
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """将本地补缺资源缓存与 MoviePilot 当前活跃下载队列实时对账校准。"""
+    _check_mp_configured()
+    from app.services.subscription_governance_service import sync_resource_cache_with_mp_queue
+    return await sync_resource_cache_with_mp_queue(db)
 
 
 @router.post("/subscriptions/batch-gap-fill-push")
@@ -638,8 +684,10 @@ async def batch_delete_subscriptions(
         return StatusResponse(ok=False, message="未选择任何订阅")
 
     _check_mp_configured()
+    import asyncio
     from app.clients.clouddrive2 import CloudDrive2Client
     from app.models.operation import OperationLog
+    from app.services.subscription_cd2_index import load_cd2_snapshot, save_cd2_snapshot
     from app.services.subscription_governance_service import (
         mutate_unified_snapshot_on_delete,
         update_batch_action_progress,
@@ -679,9 +727,12 @@ async def batch_delete_subscriptions(
     )
 
     try:
-        # 一次性获取当前订阅列表建立 id -> sub_dict 映射（避免在循环中重复请求 N 次 list_subscriptions）
+        # 一次性预拉取订阅映射、活跃/整理队列及 CD2 快照，消除循环内 2N 次远程请求与 N 次快照反序列化
         sub_name_map: dict[int, str] = {}
         sub_obj_map: dict[int, dict] = {}
+        prefetched_queues: tuple[list[dict], list[dict]] | None = None
+        shared_cd2_snap: dict | None = None
+        cd2_snap_dirty = False
         try:
             current_subs = await mp.list_subscriptions()
             for cs in current_subs:
@@ -693,15 +744,31 @@ async def batch_delete_subscriptions(
         except Exception as map_err:
             log.warning("获取订阅列表映射失败: %s", map_err)
 
+        if cleanup_source:
+            try:
+                q_dl, q_tr = await asyncio.gather(mp.get_active_downloads(), mp.get_transfer_queue())
+                if isinstance(q_dl, list) and isinstance(q_tr, list):
+                    prefetched_queues = (q_dl, q_tr)
+            except Exception as q_err:
+                log.debug("预获取 MP 队列失败，回退按条校验: %s", q_err)
+            try:
+                loaded_snap = await load_cd2_snapshot(db)
+                if isinstance(loaded_snap, dict):
+                    shared_cd2_snap = loaded_snap
+            except Exception:
+                shared_cd2_snap = None
+
         for idx, sid in enumerate(body.sub_ids):
             title = (
                 sub_name_map.get(sid)
                 or (body.titles[idx] if body.titles and idx < len(body.titles) else f"订阅#{sid}")
             )
+            base_pct = int(100 * idx / max(1, total_count))
+            span_pct = max(1, int(100 / max(1, total_count)))
             update_batch_action_progress(
                 processed=idx,
                 current_title=title,
-                progress_pct=int(100 * idx / max(1, total_count)),
+                progress_pct=base_pct,
                 message=f"正在执行第 {idx + 1}/{total_count} 项（已完成 {idx} 项）{action_label}：《{title}》...",
             )
             mp_deleted = False
@@ -711,19 +778,42 @@ async def batch_delete_subscriptions(
                 if not current_sub or (not getattr(body, "force", False) and diagnose_subscription(current_sub).is_protected):
                     raise ValueError("订阅已不存在或处于保护状态，请重新核查")
                 if cleanup_source and not is_movie_sub(current_sub):
-                    await check_queues(mp, current_sub)
+                    await check_queues(mp, current_sub, prefetched_queues=prefetched_queues)
                 await mp.delete_subscription(sid)
                 mp_deleted = True
 
                 if cleanup_source and disk is not None and not is_movie_sub(current_sub):
+                    def _on_clean_step(done_f: int, total_f: int, stage: str) -> None:
+                        sub_ratio = (done_f / max(1, total_f)) * 0.85 if stage == "deleting_files" else 0.92
+                        step_note = (
+                            f"清理源文件 {done_f}/{total_f}"
+                            if stage == "deleting_files"
+                            else "核验空目录并刷新 CD2"
+                        )
+                        update_batch_action_progress(
+                            processed=idx,
+                            current_title=title,
+                            progress_pct=min(99, base_pct + int(span_pct * sub_ratio)),
+                            message=f"第 {idx + 1}/{total_count} 项：《{title}》 · {step_note}...",
+                        )
+
                     try:
-                        cleanup_info = await cleanup_subscription_source_season(db, disk, current_sub)
+                        cleanup_info = await cleanup_subscription_source_season(
+                            db,
+                            disk,
+                            current_sub,
+                            cd2_snapshot=shared_cd2_snap,
+                            persist_cd2_snapshot=shared_cd2_snap is None,
+                            progress_cb=_on_clean_step,
+                        )
                         c_status = cleanup_info.get("status")
                         if c_status == "cleaned":
                             cleaned_seasons += 1
                             deleted_files_total += int(cleanup_info.get("deleted_files") or 0)
                             if cleanup_info.get("show_dir_deleted"):
                                 cleaned_show_dirs += 1
+                            if cleanup_info.get("snapshot_mutated"):
+                                cd2_snap_dirty = True
                         elif c_status == "no_source":
                             no_source_count += 1
                         else:
@@ -764,6 +854,8 @@ async def batch_delete_subscriptions(
 
         if success_count > 0:
             await db.commit()
+            if cd2_snap_dirty and isinstance(shared_cd2_snap, dict):
+                await save_cd2_snapshot(db, shared_cd2_snap)
             await mutate_unified_snapshot_on_delete(db, deleted_ids)
 
         if cleanup_source:

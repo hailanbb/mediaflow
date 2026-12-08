@@ -1,0 +1,412 @@
+"""v2.6.22 回归测试：二级快速筛选工具栏、退订删源并发提速与实时进度、补缺推送假失败队列对账。"""
+
+from __future__ import annotations
+
+import atexit
+import os
+import shutil
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+_TMP_DIR = tempfile.mkdtemp(prefix="mf_test_v2622_")
+os.environ["MF_DATA_DIR"] = _TMP_DIR
+os.environ["MEDIAFLOW_ISOLATED_TEST"] = "1"
+atexit.register(lambda: shutil.rmtree(_TMP_DIR, ignore_errors=True))
+
+from app.database import async_session, init_db  # noqa: E402
+from app.services import subscription_governance_service as sgs  # noqa: E402
+from app.services.subscription_cd2_index import load_cd2_snapshot, save_cd2_snapshot  # noqa: E402
+from app.services.subscription_service import (  # noqa: E402
+    cleanup_subscription_source_season,
+    execute,
+    get_single_operation_progress,
+    preview,
+)
+
+
+class V2622SubscriptionGovernanceTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        await init_db()
+        sgs._memory_resource_cache = None
+
+    async def test_01_fast_preview_skips_live_pt_search_and_auto_degrades_zero_source(self) -> None:
+        """单条退订快速预览：直接复用本地站点核验缓存（0 次全网 PT 搜种），源端无文件时自动安全降级为仅退订。"""
+        sub_stalled = {
+            "id": 2851,
+            "name": "我在天庭收废品",
+            "type": "电视剧",
+            "season": 1,
+            "tmdbid": 281599,
+            "total_episode": 60,
+            "completed_episode": 40,
+            "lack_episode": 20,
+            "state": "R",
+        }
+        mp = AsyncMock()
+        mp.list_subscriptions = AsyncMock(return_value=[sub_stalled])
+        mp.search_resources = AsyncMock(side_effect=AssertionError("快速退订预览严禁触发全网 PT 搜种"))
+        mp.get_active_downloads = AsyncMock(return_value=[])
+        mp.get_transfer_queue = AsyncMock(return_value=[])
+
+        disk = AsyncMock()
+        disk.list_files = AsyncMock(return_value=[])
+
+        fake_settings = type(
+            "Settings",
+            (),
+            {
+                "source_root": "/nas",
+                "archive_root": "/nas.finish",
+                "library_root": "/nas.finish",
+                "enable_multi_dir_governance": False,
+            },
+        )()
+
+        with patch("app.services.subscription_service.get_settings", return_value=fake_settings):
+            async with async_session() as db:
+                await save_cd2_snapshot(
+                    db,
+                    {
+                        "version": 1,
+                        "tv_scanned_ok": True,
+                        "tv_by_key": {},
+                    },
+                )
+                res_cache: dict = {}
+                sgs._store_item_in_resource_cache(
+                    res_cache,
+                    {
+                        "id": 2851,
+                        "media_type": "tv",
+                        "tmdb_id": "281599",
+                        "season": 1,
+                        "audit_status": "no_resource",
+                        "reason": "缺 20 集，所选站点无合格方案",
+                        "checked_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    },
+                )
+                await sgs.save_resource_audit_cache(db, res_cache)
+                await db.commit()
+
+                plan = await preview(
+                    db,
+                    mp,
+                    disk,
+                    2851,
+                    True,
+                    skip_live_resource_check=True,
+                    auto_degrade_no_source=True,
+                )
+                mp.search_resources.assert_not_awaited()
+                self.assertFalse(plan["cleanup"])
+                self.assertTrue(plan.get("_no_source_fallback"))
+                self.assertEqual(plan["evidence"]["site_coverage"], "cached")
+                self.assertIn("无合格方案", plan["evidence"]["message"])
+
+    async def test_02_concurrent_season_cleanup_and_live_operation_progress(self) -> None:
+        """大季目录（30 个文件）删源：首文件探针 + 8 并发批量删除，零冗余 get_file_info，并实时更新操作进度。"""
+        cat_dir = "/nas/电视剧/国产剧"
+        show_dir = f"{cat_dir}/测试长剧 (2025) [tmdbid=600123]"
+        s1_dir = f"{show_dir}/Season 1"
+
+        season_files = []
+        for ep in range(1, 11):
+            season_files.append({"name": f"S01E{ep:02d}.mp4", "path": f"{s1_dir}/S01E{ep:02d}.mp4", "size": 1000 + ep, "isDirectory": False})
+            season_files.append({"name": f"S01E{ep:02d}.nfo", "path": f"{s1_dir}/S01E{ep:02d}.nfo", "size": 120, "isDirectory": False})
+            season_files.append({"name": f"S01E{ep:02d}.jpg", "path": f"{s1_dir}/S01E{ep:02d}.jpg", "size": 240, "isDirectory": False})
+
+        fs_tree = {
+            cat_dir: [{"name": "测试长剧 (2025) [tmdbid=600123]", "path": show_dir, "isDirectory": True}],
+            show_dir: [
+                {"name": "Season 1", "path": s1_dir, "isDirectory": True},
+                {"name": "tvshow.nfo", "path": f"{show_dir}/tvshow.nfo", "size": 500, "isDirectory": False},
+            ],
+            s1_dir: list(season_files),
+        }
+        deleted_log: list[str] = []
+
+        async def _list_files(path: str, force_refresh: bool = False):
+            return list(fs_tree.get(path, []))
+
+        async def _delete_file(path: str):
+            deleted_log.append(path)
+            fs_tree.pop(path, None)
+            parent = "/".join(path.split("/")[:-1])
+            if parent in fs_tree:
+                fs_tree[parent] = [x for x in fs_tree[parent] if x["path"] != path]
+            return {"success": True}
+
+        disk = AsyncMock()
+        disk.list_files = AsyncMock(side_effect=_list_files)
+        disk.delete_file = AsyncMock(side_effect=_delete_file)
+        disk.get_file_info = AsyncMock(side_effect=AssertionError("并发删源不应再逐文件调用冗余 get_file_info"))
+
+        sub_obj = {
+            "id": 6001,
+            "name": "测试长剧",
+            "type": "电视剧",
+            "season": 1,
+            "tmdbid": 600123,
+            "total_episode": 20,
+            "completed_episode": 10,
+            "lack_episode": 10,
+            "state": "R",
+        }
+        mp = AsyncMock()
+        mp.list_subscriptions = AsyncMock(return_value=[sub_obj])
+        mp.get_active_downloads = AsyncMock(return_value=[])
+        mp.get_transfer_queue = AsyncMock(return_value=[])
+        mp.delete_subscription = AsyncMock(return_value={})
+
+        fake_settings = type(
+            "Settings",
+            (),
+            {
+                "source_root": "/nas",
+                "archive_root": "/nas.finish",
+                "library_root": "/nas.finish",
+                "enable_multi_dir_governance": False,
+            },
+        )()
+
+        with patch("app.services.subscription_service.get_settings", return_value=fake_settings):
+            async with async_session() as db:
+                await save_cd2_snapshot(
+                    db,
+                    {
+                        "version": 1,
+                        "tv_scanned_ok": True,
+                        "tv_by_key": {
+                            "600123:1": {
+                                "season": 1,
+                                "source_count": 10,
+                                "archive_count": 0,
+                                "total_count": 10,
+                                "merged_episodes": list(range(1, 11)),
+                                "paths": [s1_dir],
+                            }
+                        },
+                    },
+                )
+                plan = await preview(
+                    db,
+                    mp,
+                    disk,
+                    6001,
+                    True,
+                    skip_live_resource_check=True,
+                    auto_degrade_no_source=True,
+                )
+                self.assertEqual(len(plan["files"]), 30)
+                prog_pending = get_single_operation_progress(plan["operation_id"])
+                self.assertIsNotNone(prog_pending)
+                self.assertEqual(prog_pending["status"], "pending")
+                self.assertEqual(prog_pending["total_files"], 30)
+
+                out = await execute(db, mp, disk, plan["operation_id"])
+                self.assertTrue(out["ok"], out)
+                self.assertTrue(out["season_dir_deleted"])
+                self.assertTrue(out["show_dir_deleted"])
+                disk.get_file_info.assert_not_awaited()
+
+                prog_done = get_single_operation_progress(plan["operation_id"])
+                self.assertIsNotNone(prog_done)
+                self.assertEqual(prog_done["status"], "completed")
+                self.assertEqual(prog_done["progress_pct"], 100)
+                self.assertEqual(prog_done["deleted_files"], 30)
+
+        # 验证批量删源共享快照与子进度回调
+        fs_tree[cat_dir] = [{"name": "测试长剧 (2025) [tmdbid=600123]", "path": show_dir, "isDirectory": True}]
+        fs_tree[show_dir] = [{"name": "Season 1", "path": s1_dir, "isDirectory": True}]
+        fs_tree[s1_dir] = list(season_files[:12])
+        shared_snap = {
+            "version": 1,
+            "tv_scanned_ok": True,
+            "tv_by_key": {"600123:1": {"season": 1, "source_count": 4, "archive_count": 0, "total_count": 4, "paths": [s1_dir]}},
+        }
+        step_events: list[tuple[int, int, str]] = []
+        with patch("app.services.subscription_service.get_settings", return_value=fake_settings):
+            async with async_session() as db:
+                c_res = await cleanup_subscription_source_season(
+                    db,
+                    disk,
+                    sub_obj,
+                    cd2_snapshot=shared_snap,
+                    persist_cd2_snapshot=False,
+                    progress_cb=lambda d, t, st: step_events.append((d, t, st)),
+                )
+                self.assertEqual(c_res["status"], "cleaned")
+                self.assertEqual(c_res["deleted_files"], 12)
+                self.assertTrue(c_res["snapshot_mutated"])
+                self.assertEqual(shared_snap["tv_by_key"]["600123:1"]["paths"], [])
+                self.assertTrue(any(st == "deleting_files" for _, _, st in step_events))
+                self.assertTrue(any(st == "finishing_dirs" for _, _, st in step_events))
+
+    async def test_03_gap_fill_push_rescues_false_failure_and_matches_btih_and_aliases(self) -> None:
+        """补缺推送：识别双语标题/磁力 btih 已入队任务，且在 MP 误报『任务添加失败』但队列新增同词干 Hash 时自动订正为接收成功。"""
+        # 1. 验证磁力 Base32 btih 与双语无 media 标签任务在队列对账中精准命中
+        active_q = [
+            {
+                "title": "[LoliHouse] Tempal - Item no Chikara - 10 [WebRip 1080p HEVC-10bit AAC ASSx2].mkv",
+                "state": "downloading",
+                "hash": "1111111111111111111111111111111111111111",
+                "media": None,
+                "season": None,
+                "episodes": None,
+            },
+            {
+                "title": "d8e340eeebe5c76e059d5b75e85ac9647f9b6cd4",
+                "state": "downloading",
+                "hash": "d8e340eeebe5c76e059d5b75e85ac9647f9b6cd4",
+                "media": None,
+                "season": None,
+                "episodes": None,
+            },
+        ]
+        pl_alias = {
+            "torrent_info": {
+                "title": "[LoliHouse] 装备我最强 / 装备仔 / Tempal: Item no Chikara / Overgeared - 10 [WebRip 1080p HEVC-10bit AAC][简繁内封字幕]",
+                "enclosure": "https://nyaa.si/download/2191920.torrent",
+                "site_name": "Nyaa",
+            },
+            "covered_episodes": [10],
+        }
+        pl_magnet = {
+            "torrent_info": {
+                "title": "[ANi] Tensei Goblin dakedo Shitsumon Aru / 轉生哥布林有問題嗎？ - 10 [1080P][Baha][WEB-DL][AAC AVC][CHT][MP4]",
+                "enclosure": "magnet:?xt=urn:btih:3DRUB3XL4XDW4BM5LN26QWWJMR7ZW3GU&dn=test",
+                "site_name": "动漫花园",
+            },
+            "covered_episodes": [10],
+        }
+        self.assertTrue(
+            sgs._is_payload_in_mp_queue_or_history(
+                pl_alias,
+                active_q,
+                item_is_movie=False,
+                item_tid="324502",
+                item_name="装备我最强",
+                item_season=1,
+                covered_eps=[10],
+            )
+        )
+        self.assertTrue(
+            sgs._is_payload_in_mp_queue_or_history(
+                pl_magnet,
+                active_q,
+                item_is_movie=False,
+                item_tid="316694",
+                item_name="转生哥布林有问题吗？",
+                item_season=1,
+                covered_eps=[10],
+            )
+        )
+
+        # 2. 验证 MP 返回「任务添加失败」但下载器实际已新增同压制词干新 Hash 时，自动订正为 accepted 并清理该集冲突整理记录
+        live_queue: list[dict] = []
+
+        async def _get_active():
+            return list(live_queue)
+
+        async def _submit_dl(m_info: dict, t_info: dict):
+            # 模拟 qBittorrent 实际已入队（目录名剥离了 E03 且 media=None），但 MP 内部回执超时抛出任务添加失败
+            live_queue.append(
+                {
+                    "title": "Red.Light.Elegy.S01.1080p.DSNP.WEB-DL.AAC2.0.H.264-MWeb",
+                    "state": "downloading",
+                    "hash": "abcdef1234567890abcdef1234567890abcdef12",
+                    "media": None,
+                    "season": None,
+                    "episodes": None,
+                }
+            )
+            raise RuntimeError("任务添加失败")
+
+        mp = AsyncMock()
+        mp.get_active_downloads = AsyncMock(side_effect=_get_active)
+        mp.get_download_history = AsyncMock(return_value=[])
+        mp.submit_download = AsyncMock(side_effect=_submit_dl)
+        mp.clear_transfer_history_for_episodes = AsyncMock(return_value={"cleared_count": 1})
+        mp.close = AsyncMock()
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        audit_id = "sa-v2620-test"
+        sgs._audit_jobs[audit_id] = {
+            "audit_id": audit_id,
+            "media_type": "tv",
+            "status": "completed",
+            "aborted": False,
+            "total": 1,
+            "processed": 1,
+            "created_at": now_str,
+            "items": [
+                {
+                    "id": 7831,
+                    "sub_id": 7831,
+                    "name": "工地恋歌",
+                    "year": "2026",
+                    "media_type": "tv",
+                    "season": 1,
+                    "tmdb_id": 332635,
+                    "total_episodes": 10,
+                    "missing_episodes": [3],
+                    "covered_episodes": [3],
+                    "audit_status": "downloadable",
+                    "checked_at": now_str,
+                    "selected_torrents": [
+                        {
+                            "title": "Red Light Elegy S01E03 1080p DSNP WEB-DL AAC2.0 H.264-MWeb",
+                            "site_name": "馒头",
+                            "covered_episodes": [3],
+                        }
+                    ],
+                    "_selected_payloads": [
+                        {
+                            "media_info": {"tmdb_id": 332635, "title": "工地恋歌", "type": "电视剧"},
+                            "torrent_info": {
+                                "title": "Red Light Elegy S01E03 1080p DSNP WEB-DL AAC2.0 H.264-MWeb",
+                                "enclosure": "https://pt/red_e03.torrent",
+                                "site_name": "馒头",
+                            },
+                            "covered_episodes": [3],
+                            "is_season_pack": False,
+                        }
+                    ],
+                }
+            ],
+        }
+
+        try:
+            async with async_session() as db:
+                with (
+                    patch.object(sgs, "MoviePilotClient", return_value=mp),
+                    patch.object(sgs, "_audit_single_subscription_item", side_effect=AssertionError("已复核入队成功，严禁触发多余重搜")),
+                ):
+                    res = await sgs.execute_batch_subscription_gap_fill(db, audit_id=audit_id, sub_ids=[7831])
+
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["pushed_count"], 1)
+            self.assertEqual(res["failed_count"], 0)
+            self.assertEqual(res["cleared_transfer_count"], 1)
+            self.assertEqual(res["details"][0]["accepted_episodes"], [3])
+            self.assertTrue(res["details"][0]["torrent_receipts"][0].get("confirmed_after_reject"))
+        finally:
+            sgs._audit_jobs.pop(audit_id, None)
+
+    def test_04_frontend_secondary_filter_toolbar_and_single_op_dialog_contracts(self) -> None:
+        """前端契约：独立二级快速筛选栏（toolbar + aria-pressed）与原生单条退订进度弹窗（dialog + 实时进度轮询）。"""
+        html = (Path(__file__).resolve().parent.parent / "frontend" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="subSecondaryFilterBar" role="toolbar"', html)
+        self.assertIn('class="sub-quick-btn"', html)
+        self.assertIn('.sub-quick-btn[aria-pressed="true"]', html)
+        self.assertIn('id="subSingleOpDialog" aria-labelledby="subSingleOpDialogTitle"', html)
+        self.assertNotIn('id="subSingleOpDialog" role="dialog"', html)
+        self.assertIn("/subscription-operations/' + r.operation_id + '/progress", html)
+        self.assertIn("reconcileAuditQueueWithMp", html)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,11 @@
 # MediaFlow 版本管理
 
+## v2.6.22 订阅二级快速筛选独立分段栏、退订删源并发提速与实时进度弹窗、补缺推送假失败队列对账与免锁库（2026-12-08）
+
+- **重构独立二级「快速筛选」分段胶囊工具栏（`#subSecondaryFilterBar`）**　将 `🟡 部分已下·断更`、`🔵 活跃连载` 与电影 `🟠 往年老片死种` 中原本挤在彩色提示横幅说明文字下方的紧凑小按钮剥离，升格为提示横幅下方、订阅卡片列表正上方的独立二级工具栏：遵循无障碍 `role="toolbar"` 与 `[aria-pressed="true"]` 样式驱动规范（带 `focusgroup` 键盘漫游焦点回退、标准触控高度 `>=34px`、独立数字胶囊徽标及右侧 `当前展示 X / Y 部` + `重置筛选`），并在断更/老片分类中按需动态展示 `⏳ 已在下载队列` 与 `🔍 待核实/已过期` 分项，彩色提示横幅恢复清爽单行布局。
+- **单条与批量「取消订阅+删源」大幅提速并补齐四阶段实时进度弹窗**　消除单条退订预览（`preview()`）隐式触发全网 PT 实时搜种造成的 15~60 秒等待（UI 快速模式直接读取本地站点核验缓存并单次请求自动处理无源安全降级）；删源执行（`execute()` 与 `cleanup_subscription_source_season()`）去除已被 `list_files` 指纹核验覆盖的逐文件前后两次冗余 `get_file_info` 请求，改为「首文件单并发探针 + 8 并发批量删除 + 按批落盘」（完整保留断点续删与季末目录清空核验门禁），批量模式将 MP 队列校验与 CD2 快照反序列化提升至循环外一次性完成。新增单条操作实时进度接口 `GET /api/moviepilot/subscription-operations/{id}/progress` 与原生 `<dialog id="subSingleOpDialog">` 结构化确认及四阶段实时进度条弹窗，批量模式同步细化透出季内文件删除子进度。
+- **修复「一键批量补缺下载」回执假失败误报、补齐磁力/双语标题对账并根除 SQLite 长事务锁库**　定位下载器高负载时 MoviePilot 内部轮询超时误返回 `任务添加失败`（而种子实际已在下载器正常下载）或超时后延迟落盘导致的假失败根因：提交报可复核失败或超时后自动延迟复核 MP 实时活跃队列与下载历史（结合新增 InfoHash 压制词干比对），确认入队即自动订正为 `accepted` 并按集清理冲突整理记录；增强 `_is_payload_in_mp_queue_or_history` 支持磁力 `btih`（32 位 Base32 / 40 位 Hex）哈希比对、点号/空格归一化释放名与双语 `/` 别名无 `media` 标签任务识别，新增 `POST /api/moviepilot/subscriptions/reconcile-download-queue` 一键对账校准按钮；同剧多集连推增加 `0.45s` 微间隔，并将 `OperationLog` 延后至网络循环结束后短事务一次性写入，彻底消除循环内 `SELECT` 触发 `autoflush` 引起的 `database is locked`。新增 `tests/test_v2622_quick_filter_fast_cleanup_and_push_reconcile.py` 并纳入 `tests/run_all_tests.py`，全套前后端回归 100% 通过；升级《MediaFlow剧集订阅智能清理需求与交互方案》至 `v2.6.22`。
+
 ## v2.6.21 Emby 官方命名规范全覆盖、重名刮削副本原地清理与子目录扩展名安全隔离（2026-12-08）
 
 - **对照 Emby 官方 TV/Movie Naming 规范补齐标准刮削资产与官方子目录**　以 `app/core/auxiliary_inventory.py` 为单一事实源：标准公共刮削资产（`is_standard_scrape_asset`）补齐 Emby 官方 `art`、`cdart`、`season`（季目录海报 `season.jpg`）、`movie`、`box`、`boxrear`、`menu`、`square`、4K `clearlogo/logo/clearart` 变体、连字符/下划线多图编号（`fanart-1.jpg`、`backdrop-2.jpg`、`background-1.jpg`、`art-1.png`、`season01-fanart-1.jpg`）及 `theme` 全音频格式（补 `.opus/.wma`）；`EMBY_EXTRA_SUBDIR_NAMES` 补齐官方 `deleted scenes`（含连字符变体）；`SCRAPE_ARTWORK_SUBDIR_NAMES` 补齐官方 `theme-music`。
