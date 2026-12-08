@@ -1,10 +1,26 @@
 # MediaFlow「订阅清理」电影智能治理需求与交互方案
 
-现行版本 `v2.6.2` · 2026-12-02。此前实盘记录与环境版本见下文各期核查日期。
+现行版本 `v2.6.27` · 2026-12-08。此前实盘记录与环境版本见下文各期核查日期。
 
-本文对应「MoviePilot 运维 → 订阅清理（剧集 / 电影）→ 电影」。与《[剧集订阅智能清理需求与交互方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.23.md)》共用独立分轨三阶段采集引擎、CD2 实盘核验索引、诚实批量进度状态机、CD2 实盘路径一键复制与高性能页面交互框架，并独立定义电影专属的 CD2 入库核验、老片死种补缺、发行阶段保护与异常特征清理规则。本次变更见「v2.6.2 运维交互」与「v2.6.1 运维交互」，第 0 节记录此前已上线的基础行为；第 1 ~ 11 节保留 v2.5.40 原始实盘调研基线与长期自动治理远景作为参考。
+本文对应「MoviePilot 运维 → 订阅清理（剧集 / 电影）→ 电影」及同域的「MoviePilot 资源站搜索与下载」手动推送链路。与《[剧集订阅智能清理需求与交互方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.23.md)》共用独立分轨三阶段采集引擎、CD2 实盘核验索引、诚实批量进度状态机、CD2 实盘路径一键复制与高性能页面交互框架，并独立定义电影专属的 CD2 入库核验、老片死种补缺、发行阶段保护、异常特征清理及手动资源下载识别兜底规则。本次变更见「v2.6.27 运维交互」，历史演进见「v2.6.2 运维交互」与「v2.6.1 运维交互」，第 0 节记录此前已上线的基础行为；第 1 ~ 11 节保留 v2.5.40 原始实盘调研基线与长期自动治理远景作为参考。
 
 ---
+
+## v2.6.27 运维交互
+
+### 手动资源搜索与推送：媒体自动识别与 `/download/add` 兜底
+
+在「MoviePilot 运维 → MoviePilot 资源站搜索与下载」中，按**关键词**模式搜索调用的是 MoviePilot `GET /api/v1/search/title`，该接口不做媒体识别，返回条目的 `media_info` 恒为空。此前手动推送路由将空 `media_info` 兜底伪造为 `{"title": "<种子名>"}`（缺失 `type` 与媒体 ID）发往 `POST /api/v1/download/`，会直接触发 MoviePilot 服务端 `HTTP 500 Internal Server Error`（例如搜索电影 `Girls Like Girls 2026 2160p Peacock WEB-DL DDP 5.1 Atmos HDR10 H 265-CHDWEB` 推送失败）。
+
+现行手动推送（`POST /api/moviepilot/download`）严禁伪造残缺 `media_info`，改为三层提交闭环：
+
+| 输入载荷特征 | 处理策略 | 失败/完成回执 |
+| --- | --- | --- |
+| 已含完整 `media_info`（`has_recognized_media_info` 为真，含有效 `type`：`电影` / `电视剧` / `合集`；典型如电影/剧集 TMDB ID 搜索结果） | 直接调用 `POST /api/v1/download/`，零额外识别请求 | 按 MoviePilot 接收回执展示成功或拒收原因 |
+| 缺少 `type`，但带有明确的 `tmdb_id` / `douban_id` / `media_id` | 直接调用 MoviePilot 官方 `POST /api/v1/download/add` 并透传对应 ID，由 MP 按准确 ID 识别后下发 | 避免标题模糊识别偏片，杜绝 500 |
+| 无 `media_info` 或仅有未识别标题（典型如关键词搜索结果） | ① 先带种子 `title` 与副标题（`torrent_info.description` / `meta_info.subtitle`）调用 `GET /api/v1/media/recognize` 实时补齐完整 58 键 `media_info` 后提交 `POST /api/v1/download/`；② 若仍无法识别或识别请求异常，降级调用 `POST /api/v1/download/add` | 实时识别成功时在回执中附带自动识别结果（如 `自动识别：电影《互爱女孩 (2026)》`）；若 MP 明确返回「无法识别媒体信息」，提示用户改用「电影 TMDB ID」或「剧集 TMDB ID」模式搜索后推送 |
+
+同步优化资源搜索结果卡片：前端推送时透传 `subtitle` 字段，并为不含季集标记的电影候选（`category/type == 电影`）展示专属 `电影` 徽标，不再误标为 `散集/单集`。
 
 ## v2.6.2 运维交互
 
@@ -237,6 +253,8 @@ MP last_update 为空时不代填“无进展 60 天”。可用下载/整理历
 | `MoviePilotClient.search_resources` | 电影严格按 `media_type="movie"` 检索，绝不拼接 `S01`，不要求季集字段 |
 | `TMDBClient.get_movie_release_dates` | 读取电影多地区发行类型（首映/院线/数字/实体）辅助待映保护判定 |
 | `POST /api/moviepilot/subscriptions/batch-delete` | 单次拉取 MP 订阅映射消除 $N+1$ 瓶颈，逐项汇报进度并原地同步更新本地快照 |
+| `POST /api/moviepilot/download` | 手动资源站推送：严禁伪造残缺 `media_info`，按完整识别 → `recognize_media` 实时补齐 → `POST /api/v1/download/add` 三层闭环提交（v2.6.27） |
+| `MoviePilotClient.recognize_media` / `submit_download_without_media` | 封装 MP `GET /api/v1/media/recognize` 与 `POST /api/v1/download/add`，搭配 `has_recognized_media_info` 拦截缺 `type` 假载荷（v2.6.27） |
 
 ### 8.2 证据与批次
 
@@ -259,6 +277,7 @@ MP last_update 为空时不代填“无进展 60 天”。可用下载/整理历
 | F07 | 院线上映未发行数字版或未定档待映新片 | 归入 `🔵 待映预订保护`，锁定不提供批量取消订阅按钮（已通过） |
 | F08 | 进入电影订阅页签 vs 点击「查询最新订阅数据」 | 进入仅秒读快照；点击查询后三阶段进度条逐项推进，中途可停止保留已获数据（已通过） |
 | F09 | 批量取消 50 部电影订阅 | 消除 $N+1$ 重复拉取，弹窗内实时显示 `正在取消订阅 (X/50)` 进度条，完成后原地刷新列表，本地正片与做种零删除（已通过） |
+| F10 | 在「MoviePilot 资源站搜索与下载」按关键词搜索电影（如 `Girls Like Girls`）并点击推送下载（`media_info` 为空） | 不再伪造 `{"title": ...}` 触发 MP `HTTP 500`；自动调用 `recognize_media(title, subtitle)` 补齐完整 58 键 `media_info` 后成功提交并返回自动识别片名；若无法识别则降级 `/api/v1/download/add` 并在拒收时引导改用 TMDB ID 模式；电影结果卡片展示 `电影` 徽标（已通过） |
 
 ## 11. 核查范围与依据
 

@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.clients.moviepilot import MoviePilotClient
+from app.clients.moviepilot import MoviePilotClient, has_recognized_media_info
 from app.config import get_settings
 from app.core.subscription_cleaner import diagnose_subscription, evaluate_subscriptions
 from datetime import datetime, timezone
@@ -1586,6 +1586,7 @@ async def search_resources(body: _SearchRequest) -> list[dict]:
 class _DownloadRequest(BaseModel):
     title: str
     download_url: str
+    subtitle: str | None = None
     media_info: dict | None = None
     torrent_info: dict | None = None
     clean_transfer_history: bool = False
@@ -1596,14 +1597,68 @@ class _DownloadRequest(BaseModel):
 
 @router.post("/download", response_model=StatusResponse)
 async def download_resource(body: _DownloadRequest) -> StatusResponse:
-    """推送用户选中的资源，可在确认接收后按指定集号清理整理历史。"""
+    """推送用户选中的资源，可在确认接收后按指定集号清理整理历史。
+
+    注意：MoviePilot 关键词搜索 (/api/v1/search/title) 返回的 media_info 为空，
+    绝不能伪造仅有 title 而缺 type 的字典提交给 POST /api/v1/download/（会触发 MP 500）。
+    若 media_info 不完整，先按需调用 /api/v1/media/recognize 补齐完整媒体信息，
+    仍无法识别时回退至 MoviePilot 官方 POST /api/v1/download/add。
+    """
     _check_mp_configured()
     mp = MoviePilotClient()
     try:
-        media = body.media_info or {"title": body.title}
-        torrent = body.torrent_info or {"title": body.title, "enclosure": body.download_url}
+        raw_media = dict(body.media_info) if isinstance(body.media_info, dict) else {}
+        torrent = dict(body.torrent_info) if isinstance(body.torrent_info, dict) and body.torrent_info else {
+            "title": body.title,
+            "enclosure": body.download_url,
+        }
+        if body.download_url and not str(torrent.get("enclosure") or "").strip():
+            torrent["enclosure"] = body.download_url
+        if body.title and not str(torrent.get("title") or "").strip():
+            torrent["title"] = body.title
 
-        reply = await mp.submit_download(media, torrent)
+        media: dict[str, Any] = {}
+        auto_recognized_label = ""
+        if has_recognized_media_info(raw_media):
+            media = raw_media
+            reply = await mp.submit_download(media, torrent)
+        else:
+            raw_tid = raw_media.get("tmdb_id") or raw_media.get("tmdbid")
+            raw_did = raw_media.get("douban_id") or raw_media.get("doubanid")
+            raw_mid = raw_media.get("media_id")
+            raw_src = raw_media.get("source")
+            explicit_id_present = bool(
+                str(raw_tid or "").strip() or str(raw_did or "").strip() or str(raw_mid or "").strip()
+            )
+            if explicit_id_present:
+                media = raw_media
+                reply = await mp.submit_download_without_media(
+                    torrent,
+                    tmdb_id=int(raw_tid) if str(raw_tid or "").strip().isdigit() else None,
+                    douban_id=str(raw_did).strip() if str(raw_did or "").strip() else None,
+                    media_source=str(raw_src).strip() if str(raw_src or "").strip() else None,
+                    media_id=str(raw_mid).strip() if str(raw_mid or "").strip() else None,
+                )
+            else:
+                rec_title = str(torrent.get("title") or body.title or "").strip()
+                rec_subtitle = str(torrent.get("description") or body.subtitle or "").strip()
+                recognized: dict[str, Any] | None = None
+                try:
+                    recognized = await mp.recognize_media(rec_title, subtitle=rec_subtitle)
+                except Exception as rec_err:
+                    log.warning("手动推送前实时识别媒体信息失败，将降级 /api/v1/download/add: %s", rec_err)
+                if recognized and has_recognized_media_info(recognized):
+                    media = dict(recognized)
+                    m_type = str(media.get("type") or "").strip()
+                    m_title = str(media.get("title") or media.get("en_title") or "").strip()
+                    m_year = str(media.get("year") or "").strip()
+                    if m_title:
+                        yr_part = f" ({m_year})" if m_year else ""
+                        auto_recognized_label = f"{m_type}《{m_title}{yr_part}》" if m_type else f"《{m_title}{yr_part}》"
+                    reply = await mp.submit_download(media, torrent)
+                else:
+                    reply = await mp.submit_download_without_media(torrent)
+
         if not isinstance(reply, dict) or reply.get("success") is not True:
             detail = reply.get("message") if isinstance(reply, dict) else None
             return StatusResponse(ok=False, message=detail or "MoviePilot 未确认接收，请先检查下载队列")
@@ -1633,17 +1688,26 @@ async def download_resource(body: _DownloadRequest) -> StatusResponse:
                         title=clean_title,
                         season=target_season,
                         episodes=set(body.episodes),
+                        tmdb_id=media.get("tmdb_id") if isinstance(media, dict) else None,
                     )
                     cleared_count = c_res.get("cleared_count", 0)
                 except Exception as ce:
                     log.warning("下载已接收，清理转移历史失败（不阻断下载）: %s", ce)
 
         msg = "MoviePilot 已接收下载任务"
+        if auto_recognized_label:
+            msg += f"（自动识别：{auto_recognized_label}）"
         if cleared_count > 0:
             msg += f"（已清理所选集的 {cleared_count} 条旧整理记录）"
         return StatusResponse(ok=True, message=msg)
     except Exception as e:
-        return StatusResponse(ok=False, message=f"下载失败: {e}")
+        err_str = str(e)
+        if "无法识别媒体信息" in err_str:
+            return StatusResponse(
+                ok=False,
+                message=f"下载失败: {err_str}（该关键词搜索结果缺少影视元数据，建议改用「电影 TMDB ID」或「剧集 TMDB ID」模式搜索后再推送）",
+            )
+        return StatusResponse(ok=False, message=f"下载失败: {err_str}")
     finally:
         await mp.close()
 

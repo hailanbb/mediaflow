@@ -1,5 +1,10 @@
 # MediaFlow 版本管理
 
+## v2.6.27 MoviePilot 资源站关键词搜索自动媒体识别与 `/download/add` 兜底修复（2026-12-08）
+
+- **修复资源站关键词搜索手动推送下载触发 MoviePilot `HTTP 500 (/api/v1/download/)`**　定位在「MoviePilot 运维 → MoviePilot 资源站搜索与下载」使用关键词模式（`GET /api/v1/search/title`）检索结果点击「推送下载」必报 `HTTP 500 Internal Server Error` 的根因：MP 关键词搜索不做媒体识别，返回的 `media_info` 恒为 `None`，原 `app/api/moviepilot.py` 路由以 `media = body.media_info or {"title": body.title}` 捏造缺少 `type` 字段的残缺字典发往 `POST /api/v1/download/`，导致 MP 内部 `MediaInfo.from_dict()` 形成 `type=None` 并触发服务端异常。现于 `app/clients/moviepilot.py` 新增 `has_recognized_media_info()`、`recognize_media()`（`GET /api/v1/media/recognize`）与 `submit_download_without_media()`（`POST /api/v1/download/add`），将 `POST /api/moviepilot/download` 重构为三层闭环：① 已含完整 `media_info`（含有效 `type`）直接提交 `/api/v1/download/`；② 仅含明确 `tmdb_id / douban_id / media_id` 但缺 `type` 时走 `/api/v1/download/add` 透传 ID 由 MP 精准识别；③ 关键词搜索无 `media_info` 时先按种子标题与副标题实时调用 `recognize_media()` 补齐完整 58 键 `media_info` 后提交（成功提示附带自动识别出的片名与年份），若仍无法识别则降级走 `/api/v1/download/add`，被 MP 拒收时返回清晰提示并引导改用电影/剧集 TMDB ID 搜索，彻底杜绝伪造 `{"title": ...}` 触发 500。
+- **前端副标题透传、电影徽标识别与回归覆盖**　更新 `frontend/index.html` 在 `submitManualDownload` 中透传 `subtitle`（取 `torrent_info.description || meta_info.subtitle`），并为无季集特征的电影搜索结果渲染专属「电影」徽标而非「散集/单集」。扩充 `tests/test_moviepilot.py`（新增 `TestMoviePilotManualDownload` 5 组全分支单测）与 `tests/test_v261_moviepilot_ui.js`，全量 79 套离线回归套件 100% 通过；升级《MediaFlow电影订阅智能清理需求与交互方案》至 `v2.6.27`。
+
 ## v2.6.26 媒体整理修复「跳过与搁置记录」勾选批量删除、一键清空与历史 ID 防回灌沉淀（2026-12-08）
 
 - **新增跳过与搁置记录批量删除接口与防回灌沉淀（`POST /api/moviepilot/transfer-repair/delete-batch`）**　在 `app/services/transfer_repair_service.py` 新增 `delete_repair_items_batch`（支持传入 `item_ids` 按勾选删除，或 `scope: "skipped_and_protected" | "skipped_only" | "protected_only"` 按范围清理）：后端强制白名单限定仅删 `status in ('skipped', 'protected')` 条目（误传活跃或已解决 ID 自动忽略并汇报 `ignored`）；删除前将关联的全部 MP 历史 ID 沉淀写入基线 `scan_cursor.seen_history_ids` 并同步对齐 `last_scanned_history_id`，确保下次「立即检查」绝不把已清理的旧失败重新拉回（未来新产生的更大失败 ID 仍按 R33 正常识别），且严守绝不删除 MoviePilot 历史或任何本地/网盘媒体文件的安全底线。

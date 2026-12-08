@@ -19,6 +19,9 @@ from app.config import get_settings
 log = logging.getLogger("mediaflow.moviepilot")
 
 
+_VALID_MP_MEDIA_TYPES = frozenset({"电影", "电视剧", "合集"})
+
+
 def has_valid_media_info(media_info: Any) -> bool:
     """校验候选载荷的 media_info 是否至少包含 title / tmdb_id / media_id 之一（防发送 {} 触发 MP 500）。"""
     return isinstance(media_info, dict) and bool(
@@ -26,6 +29,14 @@ def has_valid_media_info(media_info: Any) -> bool:
         or str(media_info.get("tmdb_id") or "").strip()
         or str(media_info.get("media_id") or "").strip()
     )
+
+
+def has_recognized_media_info(media_info: Any) -> bool:
+    """校验 media_info 是否为 MoviePilot 已完整识别的媒体对象（含有效 type，防止残缺 {"title": ...} 触发 /api/v1/download/ 500）。"""
+    if not has_valid_media_info(media_info):
+        return False
+    mtype = str(media_info.get("type") or "").strip()
+    return mtype in _VALID_MP_MEDIA_TYPES
 
 
 def has_valid_torrent_info(torrent_info: Any) -> bool:
@@ -167,6 +178,23 @@ class MoviePilotClient:
 
     async def get_media_info(self, tmdb_id: int, type_name: str = "电视剧") -> dict:
         return await self._get(f"/api/v1/media/tmdb:{tmdb_id}", type_name=type_name)
+
+    async def recognize_media(self, title: str, subtitle: str = "") -> dict | None:
+        """调用 MoviePilot /api/v1/media/recognize 按种子标题与副标题实时识别完整 media_info。"""
+        clean_title = str(title or "").strip()
+        if not clean_title:
+            return None
+        params: dict[str, Any] = {"title": clean_title}
+        clean_sub = str(subtitle or "").strip()
+        if clean_sub:
+            params["subtitle"] = clean_sub
+        res = await self._get("/api/v1/media/recognize", **params)
+        if not isinstance(res, dict):
+            return None
+        media_info = res.get("media_info")
+        if isinstance(media_info, dict) and has_recognized_media_info(media_info):
+            return media_info
+        return None
 
     # ── 资源搜索 ──────────────────────────────────────────
     @staticmethod
@@ -744,6 +772,39 @@ class MoviePilotClient:
             raise ValueError("候选资源缺少有效的种子信息 (torrent_info 为空)")
         body = {"media_in": media_info, "torrent_in": torrent_info, "downloader": None, "save_path": None}
         res = await self._post("/api/v1/download/", json=body)
+        if isinstance(res, dict) and res.get("success") is False:
+            raise RuntimeError(res.get("message") or "MoviePilot 下载提交失败")
+        return res
+
+    async def submit_download_without_media(
+        self,
+        torrent_info: dict,
+        *,
+        tmdb_id: int | None = None,
+        douban_id: str | None = None,
+        media_source: str | None = None,
+        media_id: str | None = None,
+    ) -> dict:
+        """调用 MoviePilot 官方 POST /api/v1/download/add（添加下载·不含媒体信息），由 MP 服务端自动识别后再下发。"""
+        if not has_valid_torrent_info(torrent_info):
+            raise ValueError("候选资源缺少有效的种子信息 (torrent_info 为空)")
+        body: dict[str, Any] = {
+            "torrent_in": torrent_info,
+            "downloader": None,
+            "save_path": None,
+        }
+        if tmdb_id:
+            try:
+                body["tmdbid"] = int(tmdb_id)
+            except (TypeError, ValueError):
+                pass
+        if douban_id:
+            body["doubanid"] = str(douban_id).strip()
+        if media_source:
+            body["media_source"] = str(media_source).strip()
+        if media_id:
+            body["media_id"] = str(media_id).strip()
+        res = await self._post("/api/v1/download/add", json=body)
         if isinstance(res, dict) and res.get("success") is False:
             raise RuntimeError(res.get("message") or "MoviePilot 下载提交失败")
         return res

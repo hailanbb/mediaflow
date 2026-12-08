@@ -15112,12 +15112,15 @@
           const isHealthy = seeds >= 2;
           const resPix = meta.resource_pix || (title.match(/2160p|4k/i) ? '2160p' : (title.match(/1080p/i) ? '1080p' : 'HD'));
 
-          // 智能判断整季包还是散集
+          // 智能判断电影、整季包还是散集
           const eps = meta.episode_list || [];
           const isSeasonOnly = meta.season_episode && /^S\d{1,2}$/i.test(meta.season_episode);
           const isComplete = /Complete|全集|全\d+集|\bS\d{1,2}\b(?!\s*E\d+)/i.test(title) || isSeasonOnly;
-          const epTag = isComplete ? '整季包' : (eps.length > 0 ? `第 ${eps.slice(0, 3).join(', ')}${eps.length > 3 ? '...' : ''} 集` : (title.match(/E\d+/i) ? title.match(/E\d+/i)[0].toUpperCase() : '散集/单集'));
-          const epBadgeClass = isComplete ? 'bg-purple-50 dark:bg-purple-950/70 text-purple-600 dark:text-purple-400 border border-purple-200 dark:border-purple-800' : 'bg-blue-50 dark:bg-blue-950/70 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800';
+          const isMovie = !isComplete && eps.length === 0 && !/E\d+/i.test(title) && (t.category === '电影' || m.type === '电影' || meta.type === '电影');
+          const epTag = isMovie ? '电影' : (isComplete ? '整季包' : (eps.length > 0 ? `第 ${eps.slice(0, 3).join(', ')}${eps.length > 3 ? '...' : ''} 集` : (title.match(/E\d+/i) ? title.match(/E\d+/i)[0].toUpperCase() : '散集/单集')));
+          const epBadgeClass = isMovie
+            ? 'bg-emerald-50 dark:bg-emerald-950/70 text-emerald-600 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800'
+            : (isComplete ? 'bg-purple-50 dark:bg-purple-950/70 text-purple-600 dark:text-purple-400 border border-purple-200 dark:border-purple-800' : 'bg-blue-50 dark:bg-blue-950/70 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800');
 
           return `
             <div class="app-card rounded-xl p-3.5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs hover:border-slate-300 dark:hover:border-slate-700 transition">
@@ -15159,6 +15162,7 @@
 
       const t = item.torrent_info || {};
       const m = item.media_info || {};
+      const meta = item.meta_info || {};
       const title = t.title || item.title || '该资源';
 
       const btn = document.getElementById(`dl-btn-${idx}`);
@@ -15172,6 +15176,7 @@
           method: 'POST',
           body: JSON.stringify({
             title: title,
+            subtitle: t.description || meta.subtitle || '',
             download_url: t.enclosure || t.download_url || '',
             media_info: m,
             torrent_info: t,

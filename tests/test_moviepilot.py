@@ -10,10 +10,18 @@
 3. 媒体类型双轨过滤与统计 (media_type='tv' vs 'movie')。
 """
 
+import atexit
 import os
+import shutil
 import sys
+import tempfile
 import unittest
 from datetime import datetime, timedelta
+
+if not os.environ.get("MF_DATA_DIR"):
+    _tmp_data_dir = tempfile.mkdtemp(prefix="mf-test-mp-")
+    os.environ["MF_DATA_DIR"] = _tmp_data_dir
+    atexit.register(shutil.rmtree, _tmp_data_dir, True)
 
 sys.path.insert(0, os.path.abspath("."))
 sys.stdout.reconfigure(encoding='utf-8')
@@ -111,7 +119,12 @@ class TestMoviePilotCleaner(unittest.TestCase):
 
 
 from unittest.mock import AsyncMock, MagicMock, patch
-from app.clients.moviepilot import MoviePilotClient, parse_season_str, parse_episode_str
+from app.clients.moviepilot import (
+    MoviePilotClient,
+    has_recognized_media_info,
+    parse_episode_str,
+    parse_season_str,
+)
 
 
 class TestMoviePilotTransferHistory(unittest.TestCase):
@@ -208,6 +221,230 @@ class TestMoviePilotTransferHistory(unittest.TestCase):
             self.assertFalse(captured_params["deletedest"], "安全红线违背：deletedest 必须为 False！")
 
             await mp.close()
+
+        asyncio.run(run())
+
+
+class TestMoviePilotManualDownload(unittest.TestCase):
+    """MoviePilot 资源站搜索与手动推送下载回归测试（修复关键词搜索空 media_info 触发 MP 500）。"""
+
+    def test_01_has_recognized_media_info_guard(self):
+        self.assertFalse(has_recognized_media_info(None))
+        self.assertFalse(has_recognized_media_info({}))
+        self.assertFalse(has_recognized_media_info({"title": "Girls Like Girls 2026 2160p ..."}))
+        self.assertFalse(has_recognized_media_info({"title": "Girls Like Girls", "type": "未知"}))
+        self.assertFalse(has_recognized_media_info({"title": "Girls Like Girls", "tmdb_id": 1397485}))
+        self.assertTrue(has_recognized_media_info({"title": "互爱女孩", "type": "电影", "tmdb_id": 1397485}))
+        self.assertTrue(has_recognized_media_info({"title": "无职转生", "type": "电视剧", "tmdb_id": 94664}))
+
+    def test_02_client_recognize_and_download_without_media(self):
+        import asyncio
+
+        async def run():
+            mp = MoviePilotClient()
+            try:
+                mp._get = AsyncMock(return_value={
+                    "media_info": {"title": "互爱女孩", "type": "电影", "year": "2026", "tmdb_id": 1397485}
+                })
+                rec = await mp.recognize_media(
+                    "Girls Like Girls 2026 2160p Peacock WEB-DL DDP 5.1 Atmos HDR10 H 265-CHDWEB",
+                    subtitle="互爱女孩 /女孩喜欢女孩",
+                )
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["tmdb_id"], 1397485)
+                mp._get.assert_awaited_once_with(
+                    "/api/v1/media/recognize",
+                    title="Girls Like Girls 2026 2160p Peacock WEB-DL DDP 5.1 Atmos HDR10 H 265-CHDWEB",
+                    subtitle="互爱女孩 /女孩喜欢女孩",
+                )
+
+                mp._get = AsyncMock(return_value={"media_info": None})
+                self.assertIsNone(await mp.recognize_media("Unknown FLAC Album"))
+
+                mp._post = AsyncMock(return_value={"success": True, "data": {"download_id": "abc"}})
+                res = await mp.submit_download_without_media(
+                    {"title": "Girls Like Girls 2026", "enclosure": "https://pt.test/dl/1"},
+                    tmdb_id=1397485,
+                    media_source="themoviedb",
+                )
+                self.assertTrue(res["success"])
+                mp._post.assert_awaited_once_with(
+                    "/api/v1/download/add",
+                    json={
+                        "torrent_in": {"title": "Girls Like Girls 2026", "enclosure": "https://pt.test/dl/1"},
+                        "downloader": None,
+                        "save_path": None,
+                        "tmdbid": 1397485,
+                        "media_source": "themoviedb",
+                    },
+                )
+            finally:
+                await mp.close()
+
+        asyncio.run(run())
+
+    def test_03_download_route_keyword_search_auto_recognizes_instead_of_fake_title(self):
+        """复现场景：关键词搜索返回空 media_info，应自动 recognize 后带完整 media_info 提交，不再伪造 {"title": ...}。"""
+        import asyncio
+        from app.api.moviepilot import _DownloadRequest, download_resource
+
+        async def run():
+            recognized_media = {
+                "type": "电影",
+                "title": "互爱女孩",
+                "en_title": "Girls Like Girls",
+                "year": "2026",
+                "tmdb_id": 1397485,
+            }
+            torrent_in = {
+                "site": 4,
+                "site_name": "彩虹岛",
+                "title": "Girls Like Girls 2026 2160p Peacock WEB-DL DDP 5.1 Atmos HDR10 H 265-CHDWEB",
+                "description": "互爱女孩 /女孩喜欢女孩 | 类型:剧情/爱情/同性 | 4K HDR10 | 英字",
+                "enclosure": "https://pt.test/download?id=999",
+            }
+            fake_mp = AsyncMock()
+            fake_mp.recognize_media = AsyncMock(return_value=recognized_media)
+            fake_mp.submit_download = AsyncMock(return_value={"success": True, "data": {"download_id": "ok-1"}})
+            fake_mp.submit_download_without_media = AsyncMock()
+            fake_mp.close = AsyncMock()
+
+            with patch("app.api.moviepilot._check_mp_configured"), patch(
+                "app.api.moviepilot.MoviePilotClient", return_value=fake_mp
+            ):
+                resp = await download_resource(
+                    _DownloadRequest(
+                        title=torrent_in["title"],
+                        subtitle=torrent_in["description"],
+                        download_url=torrent_in["enclosure"],
+                        media_info={},
+                        torrent_info=torrent_in,
+                        clean_transfer_history=False,
+                    )
+                )
+
+            self.assertTrue(resp.ok)
+            self.assertIn("互爱女孩 (2026)", resp.message)
+            fake_mp.recognize_media.assert_awaited_once_with(
+                torrent_in["title"], subtitle=torrent_in["description"]
+            )
+            fake_mp.submit_download.assert_awaited_once_with(recognized_media, torrent_in)
+            fake_mp.submit_download_without_media.assert_not_awaited()
+
+        asyncio.run(run())
+
+    def test_04_download_route_falls_back_to_download_add_when_unrecognized(self):
+        """若 recognize_media 无法识别，应降级调用 /api/v1/download/add，并在 MP 拒收时返回清晰引导文案。"""
+        import asyncio
+        from app.api.moviepilot import _DownloadRequest, download_resource
+
+        async def run():
+            torrent_in = {
+                "title": "Girls Like Girls 2026 1080p BluRay",
+                "enclosure": "https://pt.test/download?id=1001",
+            }
+            fake_mp = AsyncMock()
+            fake_mp.recognize_media = AsyncMock(return_value=None)
+            fake_mp.submit_download = AsyncMock()
+            fake_mp.submit_download_without_media = AsyncMock(
+                return_value={"success": True, "data": {"download_id": "ok-add"}}
+            )
+            fake_mp.close = AsyncMock()
+
+            with patch("app.api.moviepilot._check_mp_configured"), patch(
+                "app.api.moviepilot.MoviePilotClient", return_value=fake_mp
+            ):
+                resp = await download_resource(
+                    _DownloadRequest(
+                        title=torrent_in["title"],
+                        download_url=torrent_in["enclosure"],
+                        media_info=None,
+                        torrent_info=torrent_in,
+                    )
+                )
+
+            self.assertTrue(resp.ok)
+            fake_mp.submit_download.assert_not_awaited()
+            fake_mp.submit_download_without_media.assert_awaited_once_with(torrent_in)
+
+            # 若 MP /download/add 也返回无法识别媒体信息，则提示改用 TMDB ID 搜索
+            fake_mp2 = AsyncMock()
+            fake_mp2.recognize_media = AsyncMock(return_value=None)
+            fake_mp2.submit_download_without_media = AsyncMock(side_effect=RuntimeError("无法识别媒体信息"))
+            fake_mp2.close = AsyncMock()
+            with patch("app.api.moviepilot._check_mp_configured"), patch(
+                "app.api.moviepilot.MoviePilotClient", return_value=fake_mp2
+            ):
+                resp2 = await download_resource(
+                    _DownloadRequest(
+                        title="Unknown FLAC Album",
+                        download_url="https://pt.test/download?id=1002",
+                        media_info={},
+                        torrent_info={"title": "Unknown FLAC Album", "enclosure": "https://pt.test/download?id=1002"},
+                    )
+                )
+            self.assertFalse(resp2.ok)
+            self.assertIn("无法识别媒体信息", resp2.message)
+            self.assertIn("TMDB ID", resp2.message)
+
+        asyncio.run(run())
+
+    def test_05_download_route_preserves_complete_media_and_explicit_id(self):
+        """自带完整 media_info 直接提交 /download/；仅带 tmdb_id 缺 type 时走 /download/add 精准透传 ID。"""
+        import asyncio
+        from app.api.moviepilot import _DownloadRequest, download_resource
+
+        async def run():
+            complete_media = {"type": "电影", "title": "互爱女孩", "tmdb_id": 1397485}
+            torrent_in = {"title": "Girls Like Girls 2026", "enclosure": "https://pt.test/dl/2"}
+            fake_mp = AsyncMock()
+            fake_mp.recognize_media = AsyncMock()
+            fake_mp.submit_download = AsyncMock(return_value={"success": True})
+            fake_mp.submit_download_without_media = AsyncMock()
+            fake_mp.close = AsyncMock()
+
+            with patch("app.api.moviepilot._check_mp_configured"), patch(
+                "app.api.moviepilot.MoviePilotClient", return_value=fake_mp
+            ):
+                resp = await download_resource(
+                    _DownloadRequest(
+                        title=torrent_in["title"],
+                        download_url=torrent_in["enclosure"],
+                        media_info=complete_media,
+                        torrent_info=torrent_in,
+                    )
+                )
+            self.assertTrue(resp.ok)
+            fake_mp.recognize_media.assert_not_awaited()
+            fake_mp.submit_download.assert_awaited_once_with(complete_media, torrent_in)
+
+            # 仅带 tmdb_id 缺 type
+            fake_mp_id = AsyncMock()
+            fake_mp_id.recognize_media = AsyncMock()
+            fake_mp_id.submit_download = AsyncMock()
+            fake_mp_id.submit_download_without_media = AsyncMock(return_value={"success": True})
+            fake_mp_id.close = AsyncMock()
+            with patch("app.api.moviepilot._check_mp_configured"), patch(
+                "app.api.moviepilot.MoviePilotClient", return_value=fake_mp_id
+            ):
+                resp_id = await download_resource(
+                    _DownloadRequest(
+                        title=torrent_in["title"],
+                        download_url=torrent_in["enclosure"],
+                        media_info={"tmdb_id": 1397485},
+                        torrent_info=torrent_in,
+                    )
+                )
+            self.assertTrue(resp_id.ok)
+            fake_mp_id.recognize_media.assert_not_awaited()
+            fake_mp_id.submit_download.assert_not_awaited()
+            fake_mp_id.submit_download_without_media.assert_awaited_once_with(
+                torrent_in,
+                tmdb_id=1397485,
+                douban_id=None,
+                media_source=None,
+                media_id=None,
+            )
 
         asyncio.run(run())
 

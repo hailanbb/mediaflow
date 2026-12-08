@@ -2,7 +2,7 @@
 
 严格遵循：
 - 《MediaFlow剧集订阅智能清理需求与交互方案-v2.6.23.md》
-- 《MediaFlow电影订阅智能清理需求与交互方案-v2.6.2.md》
+- 《MediaFlow电影订阅智能清理需求与交互方案-v2.6.27.md》
 """
 
 from __future__ import annotations

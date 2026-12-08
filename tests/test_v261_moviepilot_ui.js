@@ -55,9 +55,10 @@ for (const name of ['escapeHtml', 'formatSubscriptionSeason', 'openUnifiedGapFil
   getElementById('resourceSearchMode').value = 'movie';
   await ctx.executeResourceSearch();
   assert.deepEqual(requests[0][1], {keyword: '', tmdb_id: 123, media_type: 'movie'});
-  ctx.window._currentSearchResults = [{torrent_info: {title: '测试', enclosure: 'mock'}}];
+  ctx.window._currentSearchResults = [{torrent_info: {title: '测试', description: '副标题测试', enclosure: 'mock'}}];
   await ctx.submitManualDownload(0);
   assert.equal(requests[1][1].clean_transfer_history, false);
+  assert.equal(requests[1][1].subtitle, '副标题测试');
   assert.equal(getElementById('dl-btn-0').disabled, false);
   assert.match(getElementById('dl-btn-0').innerHTML, /重试/);
   let reloads = 0;
