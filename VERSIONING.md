@@ -1,5 +1,10 @@
 # MediaFlow 版本管理
 
+## v2.6.20 待复核清理未确认异名目录组清源按钮前端门禁与自动解锁（2026-12-08）
+
+- **统一「待复核清理」前置动作优先级与单卡清源门禁**　定位《被夺走的女儿：娜塔莉·霍洛威失踪案 (`[tmdbid=338684]`)》等同时具备 `already_archived` 与未确认「同 ID 异名目录组」卡片仍把「删除源端（本季）」显示为可点击紫色主按钮、点下后必然触发后端 `find_blocking_group_for_record` 拦截的体验缺陷。现修正前端分类解析顺序，使未确认目录组优先归为 `merge_directory`（`规范化归并`）并屏蔽该卡的无效批量勾选，与后端 `season_classifier.py` 保持一致。
+- **卡片双态渲染、无障碍说明关联与确认后自动解锁**　新增 `getCleanRedundantBlockInfo(item, task)` 同步结合卡片证据与实时 `task.directoryGroups` 判定待确认（`pending_confirm`）及异名有意共存（`coexist`）阻塞态：受阻时徽章切为 `归档已齐 · 待先确认目录`，内联渲染带锁说明条（`#clean-block-hint-<id>`），突出主按钮「规范化归并」（共存态展示「修改目录确认」），将「删除源端（本季）」/「继续清理剧集外层」置为 `aria-disabled="true"` 锁定态并通过 `aria-describedby` 关联说明；`cleanSourceRedundantSingle` 与 `handleSingleAction('clean_redundant')` 统一前置拦截并以非阻塞 Toast 引导，绝不弹出确认框或提交必然失败的清源流水线；目录组确认后按钮自动解锁恢复可点。同步扩充 `tests/test_frontend_logic.js` 契约回归并升级《MediaFlow待复核清理模块需求与交互方案》至 `v2.6.20`。
+
 ## v2.6.19 订阅删源历史孤儿多目录组免疫、CD2 实盘单目录自愈放行与过期站点资源一键重查（2026-12-07）
 
 - **订阅退订删源免疫已删任务孤儿 `DirectoryGroup` 并支持 CD2 实盘单目录自愈放行**　定位《密室大逃脱 大神版 (`[tmdbid=109096]`)》点击「取消订阅+删源」时误报 `存在未确认的同一作品有多个目录（TMDB 109096）` 的死锁根因：旧版删任务未级联清理遗留了历史孤儿 `DirectoryGroup` 记录，且网盘另一异名目录早已合并移除、当前仅存唯一目录。现升级 `subscription_service._find_live_blocking_group_for_cleanup`（覆盖单条预览、执行与批量删源全路径）：仅校验归属当前存活 `Task`（`DirectoryGroup.task_id.in_(select(Task.id))`）的目录组，并对命中的 `pending_confirm` 目录组向 CD2 实时复核父目录下同作品存活目录数——若其余重复/异名目录已不存在（实盘存活 `<= 1` 个目录），自动解除历史阻塞并安全放行退订删源；若实盘仍存在 `>= 2` 个冲突目录或 CD2 读取异常则严格保持 `409` 拦截。本地运行库中 181 条历史孤儿 `DirectoryGroup` 已先导出备份快照再清理收敛。

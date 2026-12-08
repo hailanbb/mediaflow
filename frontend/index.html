@@ -3606,12 +3606,13 @@
               else if (s.status === 'correction_incomplete') { actionType = 'inspect_info'; actionText = '继续修正'; }
               else { actionType = 'inspect_info'; actionText = '查看依据'; }
             } else if (catKey === 'review') {
-              if (reviewActionKind === 'clean_redundant_source' || s.status === 'already_archived') {
-                actionType = 'clean_redundant';
-                actionText = evidence?.source_root_followup || evidence?.source_season_cleanup?.verified ? '继续清理剧集外层' : '删除源端（本季）';
-              } else if (reviewActionKind === 'merge_directory' || Boolean(evidence && evidence.directory_group && evidence.directory_group.requires_confirm)) {
+              const dirGrpPending = Boolean(evidence && evidence.directory_group && (evidence.directory_group.requires_confirm || evidence.directory_group.status === 'pending_confirm'));
+              if (reviewActionKind === 'merge_directory' || dirGrpPending) {
                 actionType = 'merge_directory';
                 actionText = '规范化归并';
+              } else if (reviewActionKind === 'clean_redundant_source' || s.status === 'already_archived') {
+                actionType = 'clean_redundant';
+                actionText = evidence?.source_root_followup || evidence?.source_season_cleanup?.verified ? '继续清理剧集外层' : '删除源端（本季）';
               } else if ((dup && dup.length > 0) || Boolean(evidence && evidence.review_plan_preview && evidence.review_plan_preview.can_clean)) {
                 actionType = 'clean';
                 actionText = '清理冗余';
@@ -3631,7 +3632,7 @@
             if (checkOnly) { actionType = 'inspect_info'; actionText = '查看依据'; }
             if (catKey !== 'airing' && catKey !== 'review' && s.status === 'period_review') { actionType = 'verify_basis'; actionText = '人工确认'; }
             if (catKey !== 'airing' && s.status === 'period_ready') actionText = '保留全部版本归档';
-            if (catKey !== 'airing' && s.status === 'already_archived') { actionType = 'clean_redundant'; actionText = evidence?.source_root_followup || evidence?.source_season_cleanup?.verified ? '继续清理剧集外层' : '删除源端（本季）'; }
+            if (catKey !== 'airing' && s.status === 'already_archived' && actionType !== 'merge_directory') { actionType = 'clean_redundant'; actionText = evidence?.source_root_followup || evidence?.source_season_cleanup?.verified ? '继续清理剧集外层' : '删除源端（本季）'; }
             const posRecEps = recEps.filter(e => typeof e === 'number' ? e > 0 : Number(e) > 0);
             const hasE00 = recEps.includes(0) || recEps.includes('0');
             const posDup = (dup || []).filter(d => typeof d === 'number' ? d > 0 : Number(d) > 0);
@@ -3645,7 +3646,8 @@
               const seasonMultiHint = assocShellSeasons.length > 1
                 ? `关联 ${assocShellSeasons.map(n => 'S' + String(n).padStart(2, '0')).join('、')} · `
                 : '';
-              statusText = actionText === '继续清理剧集外层'
+              const isOuterFollowup = Boolean(actionText === '继续清理剧集外层' || evidence?.source_root_followup || evidence?.source_season_cleanup?.verified);
+              statusText = isOuterFollowup
                 ? `${seasonMultiHint}季已归档，外层待收尾`
                 : `${uniqueCount}/${total || '未知'}集 · 归档已齐`;
             }
@@ -4450,6 +4452,48 @@
         }
       });
       renderEpisodesList();
+    }
+
+    function getCleanRedundantBlockInfo(item, task = null) {
+      if (!item) return { blocked: false, groupId: '', reason: '', mode: '', title: '' };
+      const ev = item.evidence || (item.raw && item.raw.evidence) || {};
+      const evGrp = ev.directory_group || null;
+      const groups = (task && Array.isArray(task.directoryGroups)) ? task.directoryGroups : [];
+      let liveGrp = null;
+      if (evGrp && evGrp.id && groups.length > 0) {
+        liveGrp = groups.find(g => g && String(g.id) === String(evGrp.id)) || null;
+      }
+      if (!liveGrp && groups.length > 0) {
+        const showPath = String((item.raw && item.raw.show_path) || '').replace(/\/+$/, '');
+        if (showPath) {
+          liveGrp = groups.find(g => g && Array.isArray(g.entries) && g.entries.some(e => e && String(e.norm_path || '').replace(/\/+$/, '') === showPath)) || null;
+        }
+      }
+      const grp = liveGrp || evGrp;
+      if (!grp) return { blocked: false, groupId: '', reason: '', mode: '', title: '' };
+      const groupId = String(grp.id || (evGrp && evGrp.id) || '');
+      const status = String(grp.status || '');
+      const groupKind = String(grp.group_kind || (evGrp && evGrp.group_kind) || '');
+      const title = String(grp.title || (evGrp && evGrp.title) || '同 ID 异名目录');
+      const requiresConfirm = liveGrp
+        ? (status === 'pending_confirm')
+        : Boolean(grp.requires_confirm || status === 'pending_confirm');
+      if (requiresConfirm) {
+        const reason = grp.invalidated_reason
+          ? `存在未确认的${title}（${grp.invalidated_reason}），请先点击「规范化归并」确认归档目标后再清理源端`
+          : `存在未确认的${title}，请先点击「规范化归并」确认归档目标后再清理源端`;
+        return { blocked: true, groupId, reason, mode: 'pending_confirm', title };
+      }
+      if (status === 'coexist' && groupKind === 'alias_dir_confirm') {
+        return {
+          blocked: true,
+          groupId,
+          reason: `该${title}已标记「有意共存」，已禁止直接清理源端；如需统一清理请先点击「修改目录确认」`,
+          mode: 'coexist',
+          title,
+        };
+      }
+      return { blocked: false, groupId, reason: '', mode: '', title };
     }
 
     function getReviewSingleSeasonItems(task) {
@@ -5430,8 +5474,15 @@
           ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-semibold border border-rose-200 dark:border-rose-800">${escapeHtml(conflictBadgeLabel)}</span>`
           : '';
         const dirGrp = (ev && ev.directory_group) || null;
-        const dirGroupBadgeHtml = (dirGrp && dirGrp.requires_confirm)
-          ? `<button type="button" onclick="locateDirectoryGroupInReview('${escapeHtml(dirGrp.id || '')}')" class="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-semibold border border-amber-300 dark:border-amber-700 hover:bg-amber-200 dark:hover:bg-amber-900/50 transition flex items-center gap-1"><i class="fa-solid fa-folder-tree text-[9px]"></i><span>归档目标待确认 · 查看目录</span></button>`
+        const hasLiveCleanBlockCheck = typeof getCleanRedundantBlockInfo === 'function';
+        const cleanBlock = hasLiveCleanBlockCheck
+          ? getCleanRedundantBlockInfo(item, task)
+          : { blocked: false, groupId: '', reason: '', mode: '', title: '' };
+        const dirGrpEffectiveNeedsConfirm = (hasLiveCleanBlockCheck && task && Array.isArray(task.directoryGroups) && dirGrp && dirGrp.id)
+          ? cleanBlock.mode === 'pending_confirm'
+          : Boolean(dirGrp && (dirGrp.requires_confirm || dirGrp.status === 'pending_confirm'));
+        const dirGroupBadgeHtml = dirGrpEffectiveNeedsConfirm
+          ? `<button type="button" onclick="locateDirectoryGroupInReview('${escapeHtml(cleanBlock.groupId || dirGrp?.id || '')}')" class="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-semibold border border-amber-300 dark:border-amber-700 hover:bg-amber-200 dark:hover:bg-amber-900/50 transition flex items-center gap-1"><i class="fa-solid fa-folder-tree text-[9px]"></i><span>归档目标待确认 · 查看目录</span></button>`
           : (dirGrp && dirGrp.status === 'confirmed'
               ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">已确认目录组</span>`
               : '');
@@ -5486,7 +5537,7 @@
 
         const hasEvDetails = Boolean(ev && (ev.meta_status || ev.meta_error || (ev.release_evidence && ev.release_evidence.dominant_release_title) || (ev.mediaserver_check && (ev.mediaserver_check.checked || ev.mediaserver_check.error))));
         const showDetailBtn = (item.actionType !== 'inspect_gap_detail') && (isAiringCard || currentCategory === 'archive' || currentCategory === 'download' || currentCategory === 'anomaly' || Boolean(item.isAnomaly) || ['identity_review', 'unknown', 'review_needed', 'period_review', 'download_needed', 'period_missing'].includes(rawStatus) || Boolean(conf && conf.blocking) || Boolean(gapState && gapState.episodes && gapState.episodes.length > 0) || hasEvDetails || Boolean(mp && mp.target_tmdb_id));
-        const disableCheck = isAiringCard || (currentCategory !== 'anomaly' && ['inspect_info', 'inspect_gap_detail', 'clean_redundant'].includes(item.actionType)) || (currentCategory === 'download' && activeGapTab === 'pushed_pending');
+        const disableCheck = isAiringCard || (currentCategory !== 'anomaly' && ['inspect_info', 'inspect_gap_detail', 'clean_redundant', 'merge_directory'].includes(item.actionType)) || (currentCategory === 'download' && activeGapTab === 'pushed_pending');
 
         let archiveModeBadgeHtml = '';
         if (currentCategory === 'archive' && !isAiringCard) {
@@ -5504,12 +5555,16 @@
         ` : '';
 
         // 作品分类规则仍在详情中可查看与调整，卡片不显示分类标签。
+        const isOuterCleanup = Boolean(item.actionText === '继续清理剧集外层' || ev?.source_root_followup || ev?.source_season_cleanup?.verified);
+        const cleanRedundantBtnLabel = isOuterCleanup ? '继续清理剧集外层' : '删除源端（本季）';
         let reviewIssueBadgeHtml = '';
         if (currentCategory === 'review') {
-          if (item.actionText === '继续清理剧集外层') {
+          if (isOuterCleanup) {
             reviewIssueBadgeHtml = `<span class="text-[10px] px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 font-semibold border border-purple-200 dark:border-purple-800">季已归档 · 剧集外层残留待收尾</span>`;
           } else if (item.actionType === 'clean_redundant' || rawStatus === 'already_archived') {
-            reviewIssueBadgeHtml = `<span class="text-[10px] px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 font-semibold border border-purple-200 dark:border-purple-800">归档已齐 · 待清源端</span>`;
+            reviewIssueBadgeHtml = cleanBlock.blocked
+              ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-semibold border border-amber-300 dark:border-amber-800">归档已齐 · 待先确认目录</span>`
+              : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 font-semibold border border-purple-200 dark:border-purple-800">归档已齐 · 待清源端</span>`;
           } else if ((item.duplicates && item.duplicates.length > 0) || Boolean(ev?.review_plan_preview?.can_clean)) {
             reviewIssueBadgeHtml = `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 font-semibold border border-amber-300 dark:border-amber-800">同集多版本待择优</span>`;
           }
@@ -5556,6 +5611,12 @@
                 <div class="text-[11px] text-slate-600 dark:text-slate-400 flex items-center gap-2 flex-wrap">
                   <span class="text-${badgeColor}-600 dark:text-${badgeColor}-400 font-medium">👉 ${escapeHtml(cleanSeasonStatusNote(item.note) || '')}</span>
                 </div>
+                ${(currentCategory === 'review' && (item.actionType === 'clean_redundant' || rawStatus === 'already_archived') && cleanBlock.blocked) ? `
+                  <div id="clean-block-hint-${escapeHtml(item.id)}" class="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 rounded-md px-2 py-0.5 inline-flex items-center gap-1.5 flex-wrap font-medium">
+                    <i class="fa-solid fa-lock text-[10px]" aria-hidden="true"></i>
+                    <span>${escapeHtml(cleanBlock.reason)}</span>
+                  </div>
+                ` : ''}
                 ${gapSummaryLineHtml}
               </div>
             </div>
@@ -5575,30 +5636,40 @@
                 <button type="button" onclick="openManualConfirmModal('${item.id}')" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold" ${['running', 'paused', 'stopping'].includes(task.status) ? 'disabled' : ''}>手动复核</button>
                 ${(dirGrp && dirGrp.requires_confirm) ? `<button type="button" onclick="openDirectoryGroupDialog('${escapeHtml(dirGrp.id || '')}')" class="px-3 py-1.5 rounded-lg border text-xs">核对目录归并</button>` : ''}
               ` : currentCategory === 'review' ? `
-                ${(dirGrp && dirGrp.requires_confirm) ? `
-                  <button type="button" onclick="openDirectoryGroupDialog('${escapeHtml(dirGrp.id || '')}')" class="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shadow-sm transition flex items-center gap-1.5" title="规范化归并同 TMDB ID 剧集目录">
-                    <i class="fa-solid fa-folder-tree text-xs"></i>
+                ${(dirGrpEffectiveNeedsConfirm || cleanBlock.mode === 'pending_confirm') ? `
+                  <button type="button" onclick="openDirectoryGroupDialog('${escapeJsAttr(cleanBlock.groupId || dirGrp?.id || '')}')" class="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shadow-sm transition flex items-center gap-1.5" title="规范化归并同 TMDB ID 剧集目录">
+                    <i class="fa-solid fa-folder-tree text-xs" aria-hidden="true"></i>
                     <span>规范化归并</span>
                   </button>
-                ` : ''}
-                ${(item.actionType === 'clean_redundant' || rawStatus === 'already_archived') ? `
-                  ${item.actionText === '继续清理剧集外层' ? `
+                ` : (cleanBlock.mode === 'coexist' && cleanBlock.groupId ? `
+                  <button type="button" onclick="openDirectoryGroupDialog('${escapeJsAttr(cleanBlock.groupId)}')" class="px-3 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50/80 dark:bg-amber-950/30 text-amber-700 dark:text-amber-300 text-xs font-semibold hover:bg-amber-100 transition flex items-center gap-1.5" title="调整该同 ID 异名目录组的共存确认设置">
+                    <i class="fa-solid fa-folder-tree text-xs" aria-hidden="true"></i>
+                    <span>修改目录确认</span>
+                  </button>
+                ` : '')}
+                ${(item.actionType === 'clean_redundant' || rawStatus === 'already_archived') ? (cleanBlock.blocked ? `
+                  <button type="button" aria-disabled="true" aria-describedby="clean-block-hint-${escapeHtml(item.id)}" onclick="cleanSourceRedundantSingle('${escapeJsAttr(item.id)}')" class="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800/80 text-slate-400 dark:text-slate-500 border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-not-allowed transition flex items-center gap-1.5" title="${escapeHtml(cleanBlock.reason)}">
+                    <i class="fa-solid fa-lock text-xs" aria-hidden="true"></i>
+                    <span>${escapeHtml(cleanRedundantBtnLabel)}</span>
+                  </button>
+                ` : `
+                  ${isOuterCleanup ? `
                     <button type="button" onclick="openShowRootCleanupFromCard('${escapeJsAttr(item.id)}')" class="px-2.5 py-1.5 rounded-lg border border-purple-300 dark:border-purple-700 bg-white dark:bg-slate-800 text-purple-700 dark:text-purple-300 text-xs font-semibold hover:bg-purple-50 dark:hover:bg-purple-950/30 transition flex items-center gap-1 shadow-sm" title="生成实时剧根收尾预览（展示待迁公共资产、同名差异与由内到外步骤）">
                       <i class="fa-solid fa-eye text-[11px]"></i>
                       <span>预览收尾</span>
                     </button>
                   ` : ''}
-                  <button type="button" onclick="cleanSourceRedundantSingle('${item.id}')" class="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold shadow-sm transition flex items-center gap-1.5" title="归档已齐全：自动保留源端独有加更/加长版并清理已入库源端">
+                  <button type="button" onclick="cleanSourceRedundantSingle('${escapeJsAttr(item.id)}')" class="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-semibold shadow-sm transition flex items-center gap-1.5" title="归档已齐全：自动保留源端独有加更/加长版并清理已入库源端">
                     <i class="fa-solid fa-trash-can text-xs"></i>
-                    <span>${escapeHtml(item.actionText || '清理已归档源端')}</span>
+                    <span>${escapeHtml(cleanRedundantBtnLabel)}</span>
                   </button>
-                ` : ''}
-                ${(((item.duplicates && item.duplicates.length > 0) || Boolean(ev?.review_plan_preview?.can_clean)) && item.actionType !== 'clean_redundant') ? `
+                `) : ''}
+                ${(((item.duplicates && item.duplicates.length > 0) || Boolean(ev?.review_plan_preview?.can_clean)) && item.actionType !== 'clean_redundant' && rawStatus !== 'already_archived') ? `
                   <button onclick="openCleanPreview('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-amber-200 dark:border-amber-700 bg-white dark:bg-slate-800 text-amber-600 dark:text-amber-400 text-xs font-semibold hover:bg-amber-50 dark:hover:bg-amber-950/30 transition flex items-center gap-1.5 shadow-sm" title="查看保留版本与拟删除冗余文件">
                     <i class="fa-solid fa-file-magnifying-glass text-xs"></i>
                     <span>清理预览</span>
                   </button>
-                ` : (!(dirGrp && dirGrp.requires_confirm) && item.actionType !== 'clean_redundant' && rawStatus !== 'already_archived' ? `
+                ` : (!dirGrpEffectiveNeedsConfirm && item.actionType !== 'clean_redundant' && rawStatus !== 'already_archived' ? `
                   <button onclick="handleSingleAction('${item.actionType}', '${item.id}')" class="px-3 py-1.5 rounded-lg ${actionBtnClass} text-xs font-semibold shadow-sm transition flex items-center gap-1.5">
                     <i class="fa-solid ${actionIcon} text-xs"></i>
                     <span>${escapeHtml(item.actionText)}</span>
@@ -5865,14 +5936,29 @@
     }
 
     function cleanSourceRedundantSingle(recordId, name) {
+      const entry = findItemByRecordId(recordId);
+      const task = (Array.isArray(taskList) && currentTaskId)
+        ? taskList.find(t => String(t.id) === String(currentTaskId)) || null
+        : null;
+      const blockInfo = (typeof getCleanRedundantBlockInfo === 'function')
+        ? getCleanRedundantBlockInfo(entry, task)
+        : { blocked: false, reason: '' };
+      if (blockInfo.blocked) {
+        if (typeof showToast === 'function') {
+          showToast(blockInfo.reason, 'warning');
+        }
+        return false;
+      }
       currentActionRecordId = recordId;
       if (!name) {
-        const item = findItemByRecordId(recordId);
-        name = item ? `${item.show} - ${item.season}` : '';
+        name = entry ? `${entry.show} - ${entry.season}` : '';
       }
       openModal('cleanRedundantModal');
-      const entry = findItemByRecordId(recordId);
-      document.getElementById('cleanRedundantTitle').textContent = `${entry?.actionText || '删除源端（本季）'} ${name} · ${entry?.pathA || ""}`;
+      const ev = entry?.evidence || entry?.raw?.evidence || {};
+      const isOuter = Boolean(entry?.actionText === '继续清理剧集外层' || ev?.source_root_followup || ev?.source_season_cleanup?.verified);
+      const titlePrefix = isOuter ? '继续清理剧集外层' : '删除源端（本季）';
+      document.getElementById('cleanRedundantTitle').textContent = `${titlePrefix} ${name} · ${entry?.pathA || ""}`;
+      return true;
     }
 
     // ── 10.3 人工校准官方总集数 ──────────────────────────────
@@ -6294,8 +6380,7 @@
       } else if (type.startsWith('review') || type === 'clean') {
         openCleanPreview(recordId, `副本清理预览 · ${name}`);
       } else if (type === 'clean_redundant') {
-        openModal('cleanRedundantModal');
-        document.getElementById('cleanRedundantTitle').textContent = `清理已归档源端确认: ${name}`;
+        cleanSourceRedundantSingle(recordId, name);
       } else if (type === 'merge_directory') {
         const item = findItemByRecordId(recordId);
         const dgId = item?.raw?.evidence?.directory_group?.id || item?.evidence?.directory_group?.id || '';

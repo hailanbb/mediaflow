@@ -1573,11 +1573,14 @@ console.log("===================================================================
     vm.createContext(uxCtx);
     vm.runInContext([
       extractFn('cleanSeasonStatusNote'),
+      extractFn('getCleanRedundantBlockInfo'),
       extractFn('getReviewSingleSeasonItems'),
       extractFn('formatReviewCategoryCount'),
       extractFn('renderDirectoryGroupsPanel'),
       extractFn('getGapFillLists'),
       extractFn('renderEpisodesList'),
+      extractFn('findItemByRecordId'),
+      extractFn('cleanSourceRedundantSingle'),
       extractFn('openDirectoryGroupDialog'),
       extractFn('renderDirectoryGroupMergePreview'),
     ].join(';\n'), uxCtx);
@@ -1680,5 +1683,74 @@ console.log("===================================================================
     assert(integHtml.includes('重试此目录'), '初检保护卡片必须提供「重试此目录」按钮');
     assert(integHtml.includes('齐全可归档 1 季'), '初检保护卡片必须标明哪些分类统计数字沿用上次结果');
     console.log('✓ v2.6.2 初检不完整结果保护卡片与重试按钮契约测试通过');
+
+    // 7. 验证存在未确认同 ID 异名目录组时，already_archived 卡片突出「规范化归并」并锁定「删除源端（本季）」
+    const toasts = [];
+    const openedModals = [];
+    uxEls.cleanRedundantTitle = mkNode();
+    uxCtx.showToast = (msg, level) => toasts.push({ msg, level });
+    uxCtx.openModal = (id) => openedModals.push(id);
+    uxCtx.currentActionRecordId = null;
+    uxTask.directoryGroups.push({
+      id: 'grp-338684',
+      tmdb_id: '338684',
+      category_key: 'cat:电视剧/纪录片',
+      group_kind: 'alias_dir_confirm',
+      title: '同 ID 异名目录',
+      status: 'pending_confirm',
+      invalidated_reason: '',
+      entries: [
+        { side: 'source', norm_path: '/115/Library_incs/nas/电视剧/纪录片/被夺走的女儿 (2026) [tmdbid=338684]', seasons: [1] },
+        { side: 'archive', norm_path: '/115/Library_incs/nas.finish/电视剧/纪录片/Taken (2026) [tmdbid=338684]', seasons: [1] },
+      ],
+    });
+    uxTask.categories.review.push({
+      id: 'rec-338684',
+      show: '被夺走的女儿 (2026) [tmdbid=338684]',
+      season: 'S01',
+      statusText: '3/3集 · 归档已齐',
+      tmdbId: '338684',
+      pathA: '/115/Library_incs/nas/电视剧/纪录片/被夺走的女儿 (2026) [tmdbid=338684]/Season 1',
+      pathB: '/115/Library_incs/nas.finish/电视剧/纪录片/Taken (2026) [tmdbid=338684]/Season 1',
+      note: '归档库已完整入库',
+      actionType: 'merge_directory',
+      actionText: '规范化归并',
+      reviewActions: ['merge_directory', 'clean_redundant_source'],
+      duplicates: [],
+      evidence: {
+        directory_group: {
+          id: 'grp-338684',
+          tmdb_id: '338684',
+          group_kind: 'alias_dir_confirm',
+          title: '同 ID 异名目录',
+          status: 'pending_confirm',
+          requires_confirm: true,
+        },
+      },
+      raw: {
+        status: 'already_archived',
+        show_path: '/115/Library_incs/nas/电视剧/纪录片/被夺走的女儿 (2026) [tmdbid=338684]',
+        review_actions: ['merge_directory', 'clean_redundant_source'],
+      },
+    });
+    uxCtx.renderEpisodesList();
+    const blockedEpHtml = uxEls.episodeItemContainer.innerHTML;
+    assert(blockedEpHtml.includes('归档已齐 · 待先确认目录'), '未确认异名目录组的 already_archived 卡片应显示「归档已齐 · 待先确认目录」徽章');
+    assert(blockedEpHtml.includes('id="clean-block-hint-rec-338684"'), '卡片应渲染内联阻塞说明节点供 aria-describedby 关联');
+    assert(blockedEpHtml.includes('aria-disabled="true" aria-describedby="clean-block-hint-rec-338684"'), '受阻的「删除源端（本季）」按钮应使用 aria-disabled="true" 并关联说明文案');
+    assert(blockedEpHtml.includes("openDirectoryGroupDialog('grp-338684')"), '卡片应突出提供「规范化归并」主按钮');
+    const blockedResult = uxCtx.cleanSourceRedundantSingle('rec-338684');
+    assert(blockedResult === false, '目录组未确认时点击删除源端应被前端直接拦截返回 false');
+    assert(openedModals.length === 0, '被拦截时严禁弹出 cleanRedundantModal');
+    assert(toasts.length === 1 && toasts[0].msg.includes('规范化归并'), '被拦截时应通过非阻塞提示引导先完成规范化归并');
+
+    // 目录组确认后，卡片自动解锁「删除源端（本季）」并允许打开确认弹窗
+    uxTask.directoryGroups.find(g => g.id === 'grp-338684').status = 'confirmed';
+    uxCtx.renderEpisodesList();
+    const unblockedEpHtml = uxEls.episodeItemContainer.innerHTML;
+    assert(!unblockedEpHtml.includes('aria-disabled="true" aria-describedby="clean-block-hint-rec-338684"'), '目录组确认后「删除源端（本季）」按钮应自动解锁');
+    const okResult = uxCtx.cleanSourceRedundantSingle('rec-338684');
+    assert(okResult === true && openedModals.includes('cleanRedundantModal'), '目录组确认后应允许正常打开清源确认弹窗');
+    console.log('✓ 未确认同 ID 异名目录组清源按钮前端门禁与解锁契约测试通过');
   }
 })().catch(error => {console.error(error); process.exitCode = 1;});
