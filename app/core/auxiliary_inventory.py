@@ -6,6 +6,8 @@ import posixpath
 import re
 
 _AUX_EXTENSIONS = {".nfo", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif", ".tbn", ".svg", ".xml", ".txt"}
+_SCRAPE_AUDIO_EXTENSIONS = {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav", ".wma", ".opus"}
+KNOWN_PUBLIC_ASSET_EXTS = (_AUX_EXTENSIONS - {".txt"}) | _SCRAPE_AUDIO_EXTENSIONS
 
 _IGNORABLE_JUNK_NAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 
@@ -14,6 +16,9 @@ EMBY_EXTRA_SUBDIR_NAMES = frozenset({
     "extras",
     "specials",
     "behind the scenes",
+    "behind-the-scenes",
+    "deleted scenes",
+    "deleted-scenes",
     "interviews",
     "featurettes",
     "trailers",
@@ -29,29 +34,38 @@ _EMBY_EXTRA_ALLOWED_EXTS = frozenset({
     ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif", ".tbn", ".svg", ".xml", ".txt",
 })
 
-# 剧根纯刮削图片附属子目录（如演员头像、附加剧照/背景图目录；内部须经强读核验 100% 为刮削图片/NFO/临时垃圾，绝不含视频或字幕）
+# 剧根纯刮削附属子目录（如演员头像、附加剧照/背景图、Emby 官方主题曲目录；内部须经强读核验 100% 为允许资产/临时垃圾，绝不含视频或字幕）
 SCRAPE_ARTWORK_SUBDIR_NAMES = frozenset({
     ".actors",
     "actors",
     "extrafanart",
     "extrathumbs",
     "backdrops",
+    "theme-music",
 })
+_SCRAPE_AUDIO_SUBDIR_NAMES = frozenset({"theme-music"})
 
 _SCRAPE_IMAGE_EXT_PATTERN = r"(?:jpg|jpeg|png|webp|avif|bmp|gif|tbn|svg)"
-_SCRAPE_AUDIO_EXT_PATTERN = r"(?:mp3|flac|m4a|aac|ogg|wav)"
-_SCRAPE_ART_ROLE_PATTERN = (
-    r"(?:poster\d*|backdrop\d*|background\d*|fanart\d*|banner\d*|clearlogo\d*|logo\d*|clearart\d*|"
-    r"landscape\d*|thumb\d*|folder|cover\d*|default|show|disc\d*|discart\d*|characterart\d*|keyart\d*|theme\d*|"
-    r"(?:show)?4k(?:background|backdrop|poster|fanart|banner|landscape|thumb|cover)\d*|"
-    r"(?:poster|backdrop|background|fanart|banner|landscape|thumb|cover)[-_]4k)"
+_SCRAPE_AUDIO_EXT_PATTERN = r"(?:mp3|flac|m4a|aac|ogg|wav|wma|opus)"
+_SCRAPE_MULTI_INDEX_PATTERN = r"(?:[-_]?\d{1,3})?"
+_SCRAPE_SIMPLE_ROLE_WORDS = (
+    r"poster|backdrop|background|fanart|art|banner|clearlogo|logo|clearart|"
+    r"landscape|thumb|folder|cover|default|show|movie|season|disc|discart|cdart|"
+    r"characterart|keyart|box|boxrear|menu|square"
 )
+_SCRAPE_ART_ROLE_PATTERN = (
+    rf"(?:(?:{_SCRAPE_SIMPLE_ROLE_WORDS}){_SCRAPE_MULTI_INDEX_PATTERN}|"
+    rf"(?:show)?4k(?:background|backdrop|poster|fanart|banner|landscape|thumb|cover|clearlogo|logo|clearart){_SCRAPE_MULTI_INDEX_PATTERN}|"
+    rf"(?:poster|backdrop|background|fanart|banner|landscape|thumb|cover|clearlogo|logo|clearart)[-_]4k{_SCRAPE_MULTI_INDEX_PATTERN}|"
+    rf"theme{_SCRAPE_MULTI_INDEX_PATTERN})"
+)
+_SCRAPE_SEASON_PREFIX_ROLE_PATTERN = (
+    rf"season(?:\d+|-specials|-all)-(?:{_SCRAPE_SIMPLE_ROLE_WORDS}){_SCRAPE_MULTI_INDEX_PATTERN}"
+)
+_SCRAPE_META_STEM_PATTERN = r"(?:tvshow|series|season(?:\d+|-specials|-all)?|movie)"
 
 # 匹配 Emby/Jellyfin/MP/115 刮削原子写中断产生的临时文件（如 .tvshow.nfo.6TlXQz、poster.cpt54r、Emby Guid.NewGuid() 临时刮削 <uuid>.jpg/.nfo）及 AppleDouble (._*)
-_SCRAPE_STEM_PATTERN = (
-    rf"(?:tvshow|series|season(?:\d+|-specials|-all)?|movie|{_SCRAPE_ART_ROLE_PATTERN}|"
-    r"season(?:\d+|-specials|-all)-(?:poster|fanart|backdrop|background|banner|clearlogo|logo|clearart|landscape|thumb|cover|disc|discart|characterart|keyart)\d*)"
-)
+_SCRAPE_STEM_PATTERN = rf"(?:{_SCRAPE_META_STEM_PATTERN}|{_SCRAPE_ART_ROLE_PATTERN}|{_SCRAPE_SEASON_PREFIX_ROLE_PATTERN})"
 _UUID_SCRAPE_TEMP_STEM_PATTERN = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _PROTECTED_MEDIA_OR_SUB_EXTS = frozenset({
     ".mkv", ".mp4", ".avi", ".ts", ".m2ts", ".mov", ".wmv", ".flv", ".webm", ".iso", ".strm",
@@ -67,32 +81,56 @@ _SCRAPE_TEMP_FILE_RE = re.compile(
     rf")$"
 )
 
-# 标准剧根及季级公共刮削元数据文件（含 background / show4kbackground / 4k 海报背景 / 主题音乐等）
+# 匹配 115 / CloudDrive2 / Windows / macOS / Emby 重名冲突自动生成的标准刮削资产编号/副本文件
+# （如 fanart(1).jpg、fanart (1).jpg、fanart（1）.jpg、fanart-1(1).jpg、tvshow(1).nfo、poster - 副本.jpg、season01-poster(1).jpg）
+# 严格限定仅命中标准刮削词干 + 1~3 位副本序号/副本标记，绝不归类为标准资产迁入归档库，亦绝不放行视频/字幕/非刮削图片或 4 位年份
+_DUP_COPY_SUFFIX_PATTERN = r"(?:\s*[(\（]\d{1,3}[)\）]|\s*-\s*副本(?:\s*[(\（]\d{1,3}[)\）])?|\s+copy(?:\s+\d{1,3})?)"
+_DUPLICATE_SCRAPE_COPY_RE = re.compile(
+    rf"(?i)^(?:"
+    rf"{_SCRAPE_META_STEM_PATTERN}{_DUP_COPY_SUFFIX_PATTERN}\.(?:nfo|xml)|"
+    rf"{_SCRAPE_ART_ROLE_PATTERN}{_DUP_COPY_SUFFIX_PATTERN}\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
+    rf"{_SCRAPE_SEASON_PREFIX_ROLE_PATTERN}{_DUP_COPY_SUFFIX_PATTERN}\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
+    rf"(?!.*(?<![a-z0-9])s\d{{1,2}}e\d{{1,4}}).+-(?:{_SCRAPE_SIMPLE_ROLE_WORDS}){_SCRAPE_MULTI_INDEX_PATTERN}{_DUP_COPY_SUFFIX_PATTERN}\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
+    rf"theme{_SCRAPE_MULTI_INDEX_PATTERN}{_DUP_COPY_SUFFIX_PATTERN}\.{_SCRAPE_AUDIO_EXT_PATTERN}"
+    rf")$"
+)
+
+# 标准剧根及季级公共刮削元数据文件（完整对齐 Emby 官方 TV/Movie Naming：poster/folder/cover/default/show/season/movie、
+# backdrop/fanart/background/art 含连字符多图编号、clearlogo/logo/clearart/banner/landscape/thumb/disc/discart/cdart/box/menu/square、
+# seasonXX-*、4K 变体及 theme 主题音频）
 _STANDARD_SCRAPE_ASSET_RE = re.compile(
     rf"(?i)^(?:"
-    rf"(?:tvshow|series|season(?:\d+|-specials|-all)?|movie)\.(?:nfo|xml)|"
+    rf"{_SCRAPE_META_STEM_PATTERN}\.(?:nfo|xml)|"
     rf"{_SCRAPE_ART_ROLE_PATTERN}\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
-    rf"season(?:\d+|-specials|-all)-(?:poster|backdrop|background|fanart|banner|clearlogo|logo|clearart|landscape|thumb|cover|disc|discart|characterart|keyart)\d*\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
-    rf"(?!.*(?<![a-z0-9])s\d{{1,2}}e\d{{1,4}}).+-(?:poster|fanart|banner|logo|clearart|clearlogo|landscape|backdrop|background|thumb|cover|disc|discart|characterart|keyart)\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
-    rf"theme\d*\.{_SCRAPE_AUDIO_EXT_PATTERN}"
+    rf"{_SCRAPE_SEASON_PREFIX_ROLE_PATTERN}\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
+    rf"(?!.*(?<![a-z0-9])s\d{{1,2}}e\d{{1,4}}).+-(?:{_SCRAPE_SIMPLE_ROLE_WORDS}){_SCRAPE_MULTI_INDEX_PATTERN}\.{_SCRAPE_IMAGE_EXT_PATTERN}|"
+    rf"theme{_SCRAPE_MULTI_INDEX_PATTERN}\.{_SCRAPE_AUDIO_EXT_PATTERN}"
     rf")$"
 )
 
 
 def is_scrape_artwork_subdir(name: str | None) -> bool:
-    """判断子目录名是否为标准刮削图片附属子目录（如 .actors / extrafanart / backdrops）。"""
+    """判断子目录名是否为标准刮削附属子目录（如 .actors / extrafanart / backdrops / theme-music）。"""
     s = str(name or "").strip().casefold()
     return bool(s and s in SCRAPE_ARTWORK_SUBDIR_NAMES)
 
 
+def allowed_extensions_for_scrape_subdir(name: str | None) -> set[str]:
+    """按 Emby 官方子目录用途返回安全扩展名白名单：theme-music 额外允许主题音频，其余图片目录严格仅允许图片/NFO/XML/TXT（绝不含视频或字幕）。"""
+    s = str(name or "").strip().casefold()
+    if s in _SCRAPE_AUDIO_SUBDIR_NAMES:
+        return set(KNOWN_PUBLIC_ASSET_EXTS | {".txt"})
+    return set(_AUX_EXTENSIONS)
+
+
 def is_emby_extra_subdir(name: str | None) -> bool:
-    """判断子目录名是否为 Emby 官方支持的花絮/彩蛋子目录（如 extras / interviews / behind the scenes）。"""
+    """判断子目录名是否为 Emby 官方支持的花絮/彩蛋子目录（如 extras / deleted scenes / interviews / behind the scenes）。"""
     s = str(name or "").strip().casefold()
     return bool(s and s in EMBY_EXTRA_SUBDIR_NAMES)
 
 
 def is_ignorable_junk_or_scrape_temp(name: str | None) -> bool:
-    """判断是否为操作系统隐藏垃圾或刮削器原子写临时残留文件（如 .DS_Store / Thumbs.db / .tvshow.nfo.6TlXQz / poster.cpt54r）。"""
+    """判断是否为操作系统隐藏垃圾、刮削器原子写临时残留或重名冲突生成的标准刮削副本（如 .DS_Store / poster.cpt54r / <uuid>.jpg / fanart(1).jpg）。"""
     s = str(name or "").strip()
     if not s:
         return False
@@ -101,7 +139,7 @@ def is_ignorable_junk_or_scrape_temp(name: str | None) -> bool:
     ext = posixpath.splitext(s)[1].lower()
     if ext in _PROTECTED_MEDIA_OR_SUB_EXTS:
         return False
-    return bool(_SCRAPE_TEMP_FILE_RE.match(s))
+    return bool(_SCRAPE_TEMP_FILE_RE.match(s) or _DUPLICATE_SCRAPE_COPY_RE.match(s))
 
 
 def is_standard_scrape_asset(name: str | None) -> bool:

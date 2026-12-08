@@ -13,6 +13,7 @@ from typing import Any
 
 from app.core.auxiliary_inventory import (
     _AUX_EXTENSIONS,
+    allowed_extensions_for_scrape_subdir,
     is_ignorable_junk_or_scrape_temp,
     is_scrape_artwork_subdir,
     is_standard_scrape_asset,
@@ -99,10 +100,16 @@ async def verify_preserved_folder(client, receipt):
         raise ValueError("合并保留附件迁入后清单或大小不一致")
 
 
-async def clean_legacy_auxiliary_folder(client, source: str, inventory: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
-    """原地自底向上安全清理已核验纯刮削/临时垃圾的历史遗留「合并保留」目录（绝不迁入归档库）。"""
+async def clean_legacy_auxiliary_folder(
+    client,
+    source: str,
+    inventory: dict[str, dict[str, Any]] | None = None,
+    *,
+    extensions=None,
+) -> dict[str, Any]:
+    """原地自底向上安全清理已核验纯刮削/临时垃圾的历史遗留「合并保留」或归档已有的刮削附属目录（绝不迁入归档库）。"""
     norm_source = source.rstrip("/")
-    current = await read_auxiliary_tree(client, norm_source)
+    current = await read_auxiliary_tree(client, norm_source, extensions=extensions)
     if inventory is not None and tree_signature(current) != tree_signature(inventory):
         raise ValueError("合并保留附件清单已变化，请重新执行清源核验")
 
@@ -172,13 +179,20 @@ async def sync_missing_root_assets_and_clean_shell(
 
     # 首个写入前完成顶层全量预检与附属子目录内容核验，确保存在未预期子目录或未知附件时 0 写入停止
     verified_sub_inventories: dict[str, dict[str, dict[str, Any]]] = {}
+    verified_sub_exts: dict[str, set[str]] = {}
     for pre_it in source_items:
         if pre_it["isDirectory"]:
             dname = pre_it["name"]
             if dname != "合并保留" and not is_scrape_artwork_subdir(dname):
                 raise ValueError(f"源剧根仍有非预期子目录：{dname}")
+            sub_exts = (
+                allowed_extensions_for_scrape_subdir(dname)
+                if is_scrape_artwork_subdir(dname)
+                else set(_AUX_EXTENSIONS)
+            )
+            verified_sub_exts[pre_it["path"]] = sub_exts
             verified_sub_inventories[pre_it["path"]] = await read_auxiliary_tree(
-                client, pre_it["path"], extensions=extensions
+                client, pre_it["path"], extensions=sub_exts
             )
             continue
         pre_name = pre_it["name"]
@@ -202,7 +216,9 @@ async def sync_missing_root_assets_and_clean_shell(
         dname = it["name"]
         inv = verified_sub_inventories[it["path"]]
         if dname == "合并保留" or dname.casefold() in archive_dirs_cf or not inv:
-            hb_res = await clean_legacy_auxiliary_folder(client, it["path"], inv)
+            hb_res = await clean_legacy_auxiliary_folder(
+                client, it["path"], inv, extensions=verified_sub_exts.get(it["path"])
+            )
             cleaned_hebing_files += int(hb_res.get("file_count") or 0)
         else:
             mv_dir = await client.move_file(it["path"], norm_archive, skip_existing=True)

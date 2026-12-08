@@ -34,7 +34,11 @@ from app.models.directory_group import DirectoryGroup
 from app.models.operation import OperationLog
 from app.models.season import SeasonRecord
 from app.models.task import Task
-from app.core.auxiliary_inventory import is_ignorable_junk_or_scrape_temp, is_scrape_artwork_subdir
+from app.core.auxiliary_inventory import (
+    KNOWN_PUBLIC_ASSET_EXTS,
+    is_ignorable_junk_or_scrape_temp,
+    is_scrape_artwork_subdir,
+)
 from app.core.source_cleanup_assets import checked_listing
 from app.services.show_root_cleanup_service import is_active_download_temp_file
 from app.services.source_presence import source_entry
@@ -48,10 +52,7 @@ from app.services.subscription_cd2_index import (
 
 log = logging.getLogger("mediaflow.subscription_service")
 
-_SAFE_SHOW_ROOT_COMPANION_EXTS = {
-    ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".tbn", ".svg", ".gif", ".bmp",
-    ".xml", ".txt",
-}
+_SAFE_SHOW_ROOT_COMPANION_EXTS = KNOWN_PUBLIC_ASSET_EXTS | {".txt"}
 
 
 def _is_safe_show_root_companion(item: dict[str, Any]) -> bool:

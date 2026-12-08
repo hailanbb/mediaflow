@@ -22,6 +22,8 @@ from app.clients.clouddrive2 import CloudDrive2Client
 from app.config import get_settings
 from app.core import media_plans
 from app.core.auxiliary_inventory import (
+    KNOWN_PUBLIC_ASSET_EXTS,
+    allowed_extensions_for_scrape_subdir,
     is_disposable_legacy_aux_file,
     is_ignorable_junk_or_scrape_temp,
     is_scrape_artwork_subdir,
@@ -699,7 +701,9 @@ async def build_show_root_cleanup_preview(
                     )
                 elif is_scrape_artwork_subdir(sub_name):
                     try:
-                        await read_auxiliary_tree(cd2, sub_path)
+                        await read_auxiliary_tree(
+                            cd2, sub_path, extensions=allowed_extensions_for_scrape_subdir(sub_name)
+                        )
                     except Exception as art_err:
                         blocking_items.append(
                             {"path": sub_path, "reason": f"刮削附属目录核验未通过 ({sub_name}): {art_err}"}
@@ -1041,6 +1045,7 @@ async def execute_show_root_cleanup_plan(
                             cd2,
                             l_path,
                             arc_show_path,
+                            extensions=KNOWN_PUBLIC_ASSET_EXTS | {".txt"},
                         )
                         for ma in shell_res.get("migrated_assets") or []:
                             if ma not in migrated_all:

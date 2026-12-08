@@ -53,10 +53,7 @@ GLOBAL_PROTECTED_STEMS = {
     "4kbackground", "4kposter", "characterart", "keyart", "thumb", "theme"
 }
 
-KNOWN_PUBLIC_ASSET_EXTS = {
-    ".nfo", ".jpg", ".jpeg", ".png", ".webp", ".avif", ".bmp", ".gif", ".tbn", ".svg", ".xml",
-    ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".wav"
-}
+from app.core.auxiliary_inventory import KNOWN_PUBLIC_ASSET_EXTS
 
 
 class _ArchiveRequest(BaseModel):

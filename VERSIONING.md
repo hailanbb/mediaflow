@@ -1,5 +1,10 @@
 # MediaFlow 版本管理
 
+## v2.6.21 Emby 官方命名规范全覆盖、重名刮削副本原地清理与子目录扩展名安全隔离（2026-12-08）
+
+- **对照 Emby 官方 TV/Movie Naming 规范补齐标准刮削资产与官方子目录**　以 `app/core/auxiliary_inventory.py` 为单一事实源：标准公共刮削资产（`is_standard_scrape_asset`）补齐 Emby 官方 `art`、`cdart`、`season`（季目录海报 `season.jpg`）、`movie`、`box`、`boxrear`、`menu`、`square`、4K `clearlogo/logo/clearart` 变体、连字符/下划线多图编号（`fanart-1.jpg`、`backdrop-2.jpg`、`background-1.jpg`、`art-1.png`、`season01-fanart-1.jpg`）及 `theme` 全音频格式（补 `.opus/.wma`）；`EMBY_EXTRA_SUBDIR_NAMES` 补齐官方 `deleted scenes`（含连字符变体）；`SCRAPE_ARTWORK_SUBDIR_NAMES` 补齐官方 `theme-music`。
+- **新增 115/CD2/OS 重名冲突标准刮削副本原地清理与分目录扩展名隔离**　定位《进化 (2026) `[tmdbid=258899]`》外层因残留 `fanart(1).jpg` 被误拦为未知附件的根因，新增 `_DUPLICATE_SCRAPE_COPY_RE` 并纳入 `is_ignorable_junk_or_scrape_temp`：精准识别全部标准刮削词干的半角/全角编号副本与系统副本后缀（如 `fanart(1).jpg`、`fanart (1).jpg`、`fanart（1）.jpg`、`fanart-1(1).jpg`、`tvshow(1).nfo`、`poster - 副本.jpg`、`fanart copy 2.jpg`、`season01-poster(1).jpg`、`theme(1).mp3`），严格仅在源端原地销毁、绝不迁入归档库污染媒体库，同时严格拦截视频/字幕/STRM/压缩包、含 `SxxExx` 剧集图、普通未知附件、4 位年份（如 `fanart(2026).jpg`）与 `.ignore/.embyignore`。同步新增 `allowed_extensions_for_scrape_subdir` 实现 `theme-music/`（允许音频+刮削）与 `backdrops/`（严格纯图片/NFO，若含 `theme.mp4` 背景视频则零删除保护）的隔离校验，统一 `source_cleanup_assets`、`archive`、`show_root_cleanup_service` 与 `subscription_service` 扩展名透传口径。新增 `tests/test_v2621_emby_naming_and_duplicate_scrape_copies.py` 并注册至 `tests/run_all_tests.py`，10 套关联回归全部通过；升级《MediaFlow待复核清理模块需求与交互方案》至 `v2.6.21`。
+
 ## v2.6.20 待复核清理未确认异名目录组清源按钮前端门禁与自动解锁（2026-12-08）
 
 - **统一「待复核清理」前置动作优先级与单卡清源门禁**　定位《被夺走的女儿：娜塔莉·霍洛威失踪案 (`[tmdbid=338684]`)》等同时具备 `already_archived` 与未确认「同 ID 异名目录组」卡片仍把「删除源端（本季）」显示为可点击紫色主按钮、点下后必然触发后端 `find_blocking_group_for_record` 拦截的体验缺陷。现修正前端分类解析顺序，使未确认目录组优先归为 `merge_directory`（`规范化归并`）并屏蔽该卡的无效批量勾选，与后端 `season_classifier.py` 保持一致。

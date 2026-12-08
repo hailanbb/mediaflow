@@ -1,6 +1,16 @@
-# MediaFlow「待复核清理」模块需求与交互方案 v2.6.20
+# MediaFlow「待复核清理」模块需求与交互方案 v2.6.21
 
-> **当前基线**　MediaFlow v2.6.20，2026-12-08。新增未确认／有意共存同 ID 异名目录组卡片清源按钮前端门禁与确认后自动解锁（R46）。
+> **当前基线**　MediaFlow v2.6.21，2026-12-08。对照 Emby 官方 TV/Movie Naming 规范全量补齐标准刮削资产、重名刮削副本原地销毁与官方子目录扩展名安全隔离（R47）。
+
+## v2.6.21 · Emby 官方命名规范全覆盖、重名刮削副本原地清理与子目录隔离（2026-12-08）
+
+- **对齐 Emby 官方标准公共刮削资产与子目录**　以 `app/core/auxiliary_inventory.py` 为单一事实源：标准公共刮削资产补齐 Emby 官方 `art`、`cdart`、`season`（季目录海报 `season.jpg`）、`movie`、`box`、`boxrear`、`menu`、`square`、4K `clearlogo/logo/clearart`、连字符/下划线多图编号（`fanart-1.jpg`、`backdrop-2.jpg`、`background-1.jpg`、`art-1.png`、`season01-fanart-1.jpg`）与 `theme` 全音频格式（补 `.opus/.wma`）；官方花絮子目录补齐 `deleted scenes`（含连字符变体），刮削附属子目录补齐 `theme-music`。
+- **重名冲突标准刮削副本原地销毁（绝不污染归档库）**　新增 `_DUPLICATE_SCRAPE_COPY_RE` 纳入 `is_ignorable_junk_or_scrape_temp`：覆盖全部标准刮削词干的半角/全角 1–3 位编号副本及系统副本后缀（如 `fanart(1).jpg`、`fanart (1).jpg`、`fanart（1）.jpg`、`fanart-1(1).jpg`、`tvshow(1).nfo`、`poster - 副本.jpg`、`fanart copy 2.jpg`、`season01-poster(1).jpg`、`theme(1).mp3`），仅在源端原地销毁、绝不归类为标准资产迁入归档库；严格排除视频/字幕/STRM/压缩包、含 `SxxExx` 剧集图、普通未知图片/文档、4 位年份（`fanart(2026).jpg`）与 `.ignore/.embyignore`。
+- **分目录扩展名安全隔离**　新增 `allowed_extensions_for_scrape_subdir` 并贯穿 `source_cleanup_assets`、`archive`、`show_root_cleanup_service` 与 `subscription_service`：`theme-music/` 允许主题音频+刮削（零视频/字幕），`backdrops/` 等纯图片目录严格只放行图片/NFO/XML/TXT（内含 Emby 背景视频如 `backdrops/theme.mp4` 时零删除阻断保护）。
+
+| 验收 | 操作与预期 |
+|---|---|
+| R47 | 《进化 (2026) `[tmdbid=258899]`》等剧根残留 `fanart(1).jpg`、`tvshow(1).nfo` 及 Emby 标准 `fanart-1.jpg`、`cdart.png`、`theme-music/theme.mp3` 时，继续收尾或批量清源一次完成：重名副本原地销毁绝不迁入归档库，缺失标准资产与 `theme-music` 自动补齐，源剧根彻底移除；含 `backdrops/theme.mp4`、未知图片、4 位年份或 `.ignore` 时严格零删除留源。 |
 
 ## v2.6.20 · 未确认同 ID 异名目录组卡片清源按钮前端门禁与自动解锁（2026-12-08）
 
@@ -38,7 +48,7 @@
 各模块共用作品身份、期／集／段、内容类别、剪辑版本和技术副本的统一识别结果。**CD2 源目录数、作品季数、目录组数、物理记录数与文件数严格分开统计并实时透明对账，绝不混加。** 一次确认执行后自动完成双端核验、网盘目录合并刷新与五模块重算分流，无需重新跑整任务初检。
 
 - **总体架构依据**：[五模块处理流程重构与智能清理方案 v2.5.44](MediaFlow五模块处理流程重构与智能清理方案-v2.5.44.md)
-- **五模块关联方案**：[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.20.md) · [异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.12.md) · [缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.12.md) · [齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.16.md) · [连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.12.md)
+- **五模块关联方案**：[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.21.md) · [异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.12.md) · [缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.12.md) · [齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.16.md) · [连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.12.md)
 
 ---
 
@@ -314,6 +324,7 @@
   - 双模式批量预览／异步执行／外层收尾预览与执行接口：[app/api/archive.py](app/api/archive.py)
   - 前端源目录对账条、实盘目录账本 `<dialog>` 弹窗与卡片交互：[frontend/index.html](frontend/index.html)
 - **关键自动化回归套件**：
+  - [tests/test_v2621_emby_naming_and_duplicate_scrape_copies.py](tests/test_v2621_emby_naming_and_duplicate_scrape_copies.py)（Emby 官方全套标准刮削命名、重名刮削副本原地销毁、安全红线边界、`deleted scenes`/`theme-music` 子目录与 `backdrops/theme.mp4` 保护回归）
   - [tests/test_v2612_directory_ledger_and_root_cleanup.py](tests/test_v2612_directory_ledger_and_root_cleanup.py) · [tests/test_v2612_ledger_ui.js](tests/test_v2612_ledger_ui.js)（外层收尾独立预览、15 外壳收尾核减、跨季/无归档/Specials 保护、同 ID 嵌套由内到外清理、删任务令牌失效与实盘账本原生弹窗契约）
   - [tests/test_v265_segmented_clean_and_merge_nfo_drift.py](tests/test_v265_segmented_clean_and_merge_nfo_drift.py)（综艺成对分段与拆分版清源覆盖核验、同剧外层季联动结案、异名改名免源快照与目标目录刮削刷新豁免回归）
   - [tests/test_v262_batch1_inspection_and_sub_gap.py](tests/test_v262_batch1_inspection_and_sub_gap.py) · [tests/test_v262_batch3_large_task_tab_perf.py](tests/test_v262_batch3_large_task_tab_perf.py)（初检目录超时保留上次有效结果、单目录增量重试与跨目录归并按需明细一致性回归）
@@ -326,10 +337,11 @@
 
 ---
 
-## 附录：关键版本演进脉络（v2.5.29 ~ v2.6.20）
+## 附录：关键版本演进脉络（v2.5.29 ~ v2.6.21）
 
 | 版本 | 日期 | 本模块关键演进摘要 |
 | :---: | :---: | :--- |
+| **v2.6.21** | 2026-12-08 | **Emby 官方命名规范全覆盖与重名刮削副本原地清理**：标准资产补齐 `art/cdart/season/movie/box/menu/square`、连字符/下划线多图编号与全格式 `theme` 音频；新增 `fanart(1).jpg`/`tvshow(1).nfo`/`poster - 副本.jpg` 等重名刮削副本源端原地销毁不污染归档库；官方子目录补齐 `deleted scenes` 与 `theme-music` 并隔离 `backdrops/` 视频保护 |
 | **v2.6.20** | 2026-12-08 | **未确认同 ID 异名目录组清源按钮前端门禁与自动解锁**：修正 `already_archived` 与未确认目录组并存时的动作优先级，卡片突出「规范化归并」／「修改目录确认」并内联展示阻塞原因，清源按钮以 `aria-disabled="true"` 锁定并前置拦截点击，确认目录组后自动解锁恢复清源 |
 | **v2.6.12** | 2026-12-05 | **外层收尾独立预览、同剧单卡收敛、同 ID 祖孙嵌套治理与独立实盘目录账本**：按 `shell_root:{show_path}` 收敛同剧外层待收尾卡，新增 `show-root-cleanup` 预览／执行接口、同 ID 嵌套由内到外逐层清理、只读孤立目录组检查、`source_directory_ledgers` 实盘账本与 `directory_cleanup_audits` 跨任务审计留存 |
 | **v2.6.11** | 2026-12-04 | **衍生节目（萌娃当家 / Kids）独立保留保护与单季清理部分执行回执** |
