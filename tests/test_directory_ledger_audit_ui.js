@@ -10,12 +10,12 @@ for (const m of html.matchAll(/<script\b[^>]*>([^]*?)<\/script>/g)) {
   if (m[1].trim()) new vm.Script(m[1]);
 }
 
-// 2. 侧边栏独立分组（不再放在 MoviePilot 运维下）与动态徽标检查
-const govIdx = html.indexOf('网盘实盘治理');
+// 2. 侧边栏独立分组顺序：初检任务列表 -> MoviePilot 运维 -> 网盘实盘治理（不再嵌套在 MoviePilot 运维内部）
 const mpIdx = html.indexOf('MoviePilot 运维');
+const govIdx = html.indexOf('网盘实盘治理');
 const navLedgerIdx = html.indexOf('id="nav-directory-ledger"');
 assert(govIdx > 0 && mpIdx > 0 && navLedgerIdx > 0, 'sidebar sections must exist');
-assert(govIdx < navLedgerIdx && navLedgerIdx < mpIdx, '实盘目录与清理审计应位于独立「网盘实盘治理」分区而非 MoviePilot 运维下');
+assert(mpIdx < govIdx && govIdx < navLedgerIdx, '网盘实盘治理应位于 MoviePilot 运维下方且包含实盘目录与清理审计入口');
 assert.match(html, /id="nav-directory-ledger-badge"/);
 assert.match(html, /id="ledgerActionStatus"[^>]*role="status"[^>]*class="mf-sr-only"/);
 
@@ -47,6 +47,7 @@ const apiCalls = [];
 const mockLedgerPayload = {
   scope_root: '',
   source_root: '/115/Library_incs/nas',
+  checked_at: '2026-12-05T03:21:42',
   actionable_count: 2,
   pending_root_audit_count: 0,
   total_actionable_count: 2,
@@ -153,7 +154,32 @@ vm.runInContext(html.slice(startIdx, endIdx), ctx);
   assert(bodyHtml.includes('查看内容'), '行内应提供实时查看目录内容按钮');
   assert(bodyHtml.includes('预览清残壳'), '残壳/空目录行内应提供预览清残壳按钮');
   assert(bodyHtml.includes('直达 CD2'), '行内应提供直达 CD2 链接');
+  assert(bodyHtml.includes('上次盘点：'), '应明确展示账本来源与上次盘点时间');
   assert(bodyHtml.includes('清除已完成历史回执'), '审计回执区应提供清理已完成历史回执能力');
+
+  // 4. 验证对齐五大模块的 resolveCd2LedgerJumpTargets 智能降级与归档直达
+  const tAlive = ctx.resolveCd2LedgerJumpTargets({
+    path: '/115/Library_incs/nas/电视剧/纪录片/马修派瑞 (2026) [tmdbid=333533]',
+    scope_root: '/115/Library_incs/nas/电视剧/纪录片',
+    ledger_status: 'season_attachment_only',
+    archive_matched: true,
+    archive_show_path: '/115/Library_incs/nas.finish/电视剧/纪录片/马修派瑞 (2026) [tmdbid=333533]',
+  });
+  assert.equal(tAlive.srcPath, '/115/Library_incs/nas/电视剧/纪录片/马修派瑞 (2026) [tmdbid=333533]');
+  assert.equal(tAlive.srcLabel, '直达 CD2');
+  assert.equal(tAlive.arcPath, '/115/Library_incs/nas.finish/电视剧/纪录片/马修派瑞 (2026) [tmdbid=333533]');
+  assert.equal(tAlive.arcLabel, '直达归档目录');
+
+  const tGone = ctx.resolveCd2LedgerJumpTargets(
+    {
+      path: '/115/Library_incs/nas/动漫/日韩动漫/笨拙至极的前辈 (2025) [tmdbid=284433]',
+      scope_root: '/115/Library_incs/nas/动漫/日韩动漫',
+      ledger_status: 'season_attachment_only',
+    },
+    { error: 'find by path: not found' }
+  );
+  assert.equal(tGone.srcPath, '/115/Library_incs/nas/动漫/日韩动漫');
+  assert.equal(tGone.srcLabel, '打开源分类目录');
 
   console.log('PASS: directory ledger audit upgrade UI verified');
 })().catch((err) => {

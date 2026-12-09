@@ -1,5 +1,10 @@
 # MediaFlow 版本管理
 
+## v2.6.30 顶部栏豆瓣后 PT 站点自动签到连续 3 日红绿灯看板与实盘账本 CD2 直达降级优化（2026-12-09）
+
+- **顶部状态栏「豆瓣」后新增 PT 站点自动签到连续 3 日健康红绿灯与 7 日双轨看板**　新增 `app/services/pt_signin_service.py`，并在 `MoviePilotClient` 补齐 `get_plugin_config` / `get_plugin_page`，联动 `GET /api/system/health`（支持 `scope=pt_signin` 专项极速重探与 60 秒缓存）：自动采集 MoviePilot「站点自动签到」插件（`AutoSignIn`）的「签到状态」与「登录状态」矩阵及脱敏站点目录，自动过滤剔除公开 BT 站点（`public=True`，如 `Nyaa`、`动漫花园`），仅纳管私有 PT 站点；严格按最近连续 3 日所有启用轨道均成功判定为**绿灯**（`lamp="green"`），任一日失败（如 Token 登录态失效）、签到未确认（`warning`）或未满 3 日记录均判定为**红灯**（`lamp="red"`），并在凌晨定时签到尚未触发（首列全站 `none`）时自动顺延取最近已执行连续 3 日窗口防误报全红。前端在顶部栏「豆瓣」右侧以单行微胶囊条展示「签到 G/T」汇总标签与各 PT 站点红绿灯（红灯异常置顶 + 玫红微光胶囊 + `!` 非纯色警示符，适配暗色、减弱动效与高对比度模式），点击任意站点即打开原生 `<dialog id="ptSigninDetailDialog">` 7 日签/登双轨看板（聚焦所点站点、提供脱敏站点直达与一键同步）。
+- **实盘账本对齐五大模块「直达 CD2」智能降级、快照时间提醒与侧边栏位置对调**　将左侧边栏分区顺序对调为「初检任务列表 → MoviePilot 运维 → 网盘实盘治理」；实盘账本弹窗顶部新增账本来源与上次盘点时间提示条（快照超过 24 小时自动高亮提醒刷新），打开弹窗时兜底补拉 `/api/system/config/roots`；新增 `resolveCd2LedgerJumpTargets` 对齐五大模块跳转规则——正常目录直达源目录，已删除/读取失败或实时「查看内容」确认不存在（`not found`）时自动降级为「打开源分类目录」，已匹配归档目录时同步追加「直达归档目录」。新增 `tests/test_pt_signin_health.py` 与 `tests/test_pt_signin_ui.js` 并纳入 `tests/run_all_tests.py`，全套前后端回归通过；升级《MediaFlow齐全可归档模块需求与交互方案》至 `v2.6.30`。
+
 ## v2.6.29 网盘实盘目录与清理审计实用化升级：全局聚合、空壳安全清理、目录透视与独立侧边栏治理（2026-12-09）
 
 - **修复侧边栏打开实盘账本永远显示 0 条的核心缺陷并防误扫总根**　定位全局入口自动填入总根 `/115/Library_incs/nas` 后与 `SourceDirectoryLedger.scope_root` 子分类记录做严格等值匹配导致查出 0 条的根因：升级 `query_directory_ledger_and_audits` 支持精确路径与子路径前缀聚合，返回已登记分类清单 `available_scopes` 及 `actionable_count`；`POST /api/tasks/audit/directory-ledger/refresh` 新增 `refresh_all_known`，聚合视图刷新自动逐个强读已登记子分类（`refresh_all_known_directory_ledgers`），避免直接递归总根导致超时或仅出现分类容器。

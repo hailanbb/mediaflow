@@ -378,7 +378,8 @@
     }
     #directoryLedgerDialog[open],
     #overflowSpecialDialog[open],
-    #subSingleOpDialog[open] {
+    #subSingleOpDialog[open],
+    #ptSigninDetailDialog[open] {
       display: flex;
       flex-direction: column;
     }
@@ -598,17 +599,225 @@
       .ledger-chip-btn { min-block-size: 2.25rem; padding: 0.35rem 0.75rem; }
       .ledger-chip-btn.is-compact { min-block-size: 2.125rem; }
     }
+
+    /* ── 顶部栏外部服务与 PT 站点连续 3 日签到红绿灯美化 ── */
+    .mf-top-status-bar {
+      min-width: 0;
+      max-width: 100%;
+      padding: 0.25rem 0.65rem;
+      gap: 0.5rem;
+      border: 1px solid rgba(226, 232, 240, 0.9);
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    }
+    .dark .mf-top-status-bar {
+      border-color: rgba(51, 65, 85, 0.75);
+      box-shadow: none;
+    }
+    .mf-core-services {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.5rem;
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
+    .mf-status-divider {
+      width: 1px;
+      height: 14px;
+      background: rgba(148, 163, 184, 0.45);
+      flex-shrink: 0;
+      margin: 0 0.125rem;
+    }
+    .dark .mf-status-divider {
+      background: rgba(100, 116, 139, 0.6);
+    }
+    .mf-pt-strip {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      min-width: 0;
+      overflow-x: auto;
+      scrollbar-width: none;
+      -ms-overflow-style: none;
+      padding: 1px 0;
+    }
+    .mf-pt-strip::-webkit-scrollbar {
+      display: none;
+    }
+    .pt-summary-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.125rem 0.45rem;
+      border-radius: 9999px;
+      font-size: 10.5px;
+      font-weight: 700;
+      line-height: 1.3;
+      white-space: nowrap;
+      flex-shrink: 0;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+    .pt-summary-tag--ok {
+      background: rgba(16, 185, 129, 0.12);
+      border-color: rgba(16, 185, 129, 0.32);
+      color: #047857;
+    }
+    .pt-summary-tag--ok:hover { background: rgba(16, 185, 129, 0.2); }
+    .dark .pt-summary-tag--ok {
+      background: rgba(6, 95, 70, 0.42);
+      border-color: rgba(16, 185, 129, 0.42);
+      color: #6ee7b7;
+    }
+    .pt-summary-tag--warn {
+      background: rgba(244, 63, 94, 0.13);
+      border-color: rgba(244, 63, 94, 0.38);
+      color: #be123c;
+    }
+    .pt-summary-tag--warn:hover { background: rgba(244, 63, 94, 0.22); }
+    .dark .pt-summary-tag--warn {
+      background: rgba(136, 19, 55, 0.5);
+      border-color: rgba(244, 63, 94, 0.52);
+      color: #fda4af;
+    }
+    .pt-lamp-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.125rem 0.425rem;
+      border-radius: 9999px;
+      font-size: 11px;
+      line-height: 1.3;
+      white-space: nowrap;
+      flex-shrink: 0;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: background-color 0.15s ease, border-color 0.15s ease;
+    }
+    .pt-lamp-pill--green {
+      background: rgba(255, 255, 255, 0.78);
+      border-color: rgba(16, 185, 129, 0.28);
+      color: #065f46;
+      font-weight: 500;
+    }
+    .pt-lamp-pill--green:hover {
+      background: rgba(209, 250, 229, 0.85);
+      border-color: rgba(16, 185, 129, 0.55);
+    }
+    .dark .pt-lamp-pill--green {
+      background: rgba(6, 78, 59, 0.28);
+      border-color: rgba(16, 185, 129, 0.34);
+      color: #a7f3d0;
+    }
+    .dark .pt-lamp-pill--green:hover {
+      background: rgba(6, 78, 59, 0.52);
+      border-color: rgba(52, 211, 153, 0.55);
+    }
+    .pt-lamp-pill--red {
+      background: rgba(255, 228, 230, 0.92);
+      border-color: rgba(244, 63, 94, 0.52);
+      color: #be123c;
+      font-weight: 700;
+    }
+    .pt-lamp-pill--red:hover {
+      background: rgba(254, 205, 211, 0.98);
+      border-color: rgba(225, 29, 72, 0.72);
+    }
+    .dark .pt-lamp-pill--red {
+      background: rgba(136, 19, 55, 0.5);
+      border-color: rgba(244, 63, 94, 0.62);
+      color: #fecdd3;
+    }
+    .dark .pt-lamp-pill--red:hover {
+      background: rgba(159, 18, 57, 0.68);
+    }
+    .pt-lamp-dot {
+      width: 6.5px;
+      height: 6.5px;
+      border-radius: 9999px;
+      flex-shrink: 0;
+    }
+    .pt-lamp-dot--green {
+      background-color: #10b981;
+      box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.2);
+    }
+    .pt-lamp-dot--red {
+      background-color: #ef4444;
+      box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.28);
+      animation: ptRedPulse 2.2s ease-in-out infinite;
+    }
+    .pt-lamp-bang {
+      font-size: 10px;
+      font-weight: 800;
+      line-height: 1;
+      opacity: 0.9;
+    }
+    @keyframes ptRedPulse {
+      0%, 100% { box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.24); }
+      50% { box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.42); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .pt-lamp-dot--red { animation: none; }
+    }
+    @media (forced-colors: active) {
+      .pt-lamp-pill { border: 1px solid ButtonText; }
+      .pt-lamp-pill--red { border: 2px solid Mark; }
+      .pt-lamp-dot { forced-color-adjust: none; }
+    }
+
+    .pt-matrix-cell {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+      padding: 4px 5px;
+      border-radius: 0.5rem;
+      min-width: 42px;
+      border: 1px solid transparent;
+    }
+    .pt-matrix-cell.is-window {
+      background: rgba(99, 102, 241, 0.06);
+      border-color: rgba(99, 102, 241, 0.22);
+    }
+    .dark .pt-matrix-cell.is-window {
+      background: rgba(99, 102, 241, 0.12);
+      border-color: rgba(129, 140, 248, 0.28);
+    }
+    .pt-track-chip {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 2px;
+      padding: 1px 4px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1.25;
+      width: 100%;
+    }
+    .pt-track-chip--success { background: rgba(16, 185, 129, 0.16); color: #047857; }
+    .dark .pt-track-chip--success { background: rgba(6, 95, 70, 0.55); color: #6ee7b7; }
+    .pt-track-chip--warning { background: rgba(245, 158, 11, 0.2); color: #b45309; }
+    .dark .pt-track-chip--warning { background: rgba(120, 53, 15, 0.55); color: #fcd34d; }
+    .pt-track-chip--error { background: rgba(244, 63, 94, 0.18); color: #be123c; }
+    .dark .pt-track-chip--error { background: rgba(136, 19, 55, 0.6); color: #fda4af; }
+    .pt-track-chip--none { background: rgba(148, 163, 184, 0.18); color: #64748b; }
+    .dark .pt-track-chip--none { background: rgba(51, 65, 85, 0.55); color: #94a3b8; }
+    .pt-site-focus-ring {
+      outline: 2px solid #6366f1;
+      outline-offset: 1px;
+    }
   </style>
 </head>
 <body class="bg-slate-50 text-slate-800 dark:bg-[#0b0f19] dark:text-slate-100 min-h-screen flex flex-col antialiased selection:bg-indigo-500 selection:text-white">
 
   <!-- ================= 顶部全局导航栏 ================= -->
   <header class="sticky top-0 z-40 w-full bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 transition-colors">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
 
       <!-- 系统Logo与优化后的系统名称 -->
-      <div class="flex items-center space-x-6">
-        <div class="flex items-center space-x-3 cursor-pointer" onclick="showTaskDetailView()">
+      <div class="flex items-center gap-4 min-w-0 flex-1">
+        <div class="flex items-center space-x-3 cursor-pointer shrink-0" onclick="showTaskDetailView()">
           <div class="w-9 h-9 rounded-xl bg-gradient-to-tr from-indigo-600 to-indigo-400 flex items-center justify-center shadow-md shadow-indigo-500/20 text-white">
             <i class="fa-solid fa-layer-group text-base"></i>
           </div>
@@ -622,8 +831,8 @@
           </div>
         </div>
 
-        <!-- 外部连接状态指示 -->
-        <div id="topStatusBar" class="hidden lg:flex items-center space-x-3 px-3 py-1 rounded-full bg-slate-100 dark:bg-slate-800/60 text-[11px] text-slate-600 dark:text-slate-300">
+        <!-- 外部连接状态指示与 PT 站点自动签到红绿灯 -->
+        <div id="topStatusBar" class="mf-top-status-bar hidden lg:flex items-center rounded-full bg-slate-100/90 dark:bg-slate-800/70 text-[11px] text-slate-600 dark:text-slate-300">
           <div class="flex items-center space-x-1.5" title="CloudDrive2 挂载点正常">
             <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
             <span>CD2 云盘</span>
@@ -647,7 +856,7 @@
       </div>
 
       <!-- 右侧控制：移动端抽屉开关 + 发起初检 + 主题切换 -->
-      <div class="flex items-center space-x-2 sm:space-x-3">
+      <div class="flex items-center space-x-2 sm:space-x-3 shrink-0">
         <!-- 移动端汉堡包侧边栏呼出按钮 -->
         <button onclick="toggleSidebarDrawer()" class="md:hidden flex items-center justify-center w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 transition shadow-sm relative active:scale-95" title="切换任务与运维菜单">
           <i class="fa-solid fa-bars text-sm"></i>
@@ -716,27 +925,6 @@
         </div>
       </div>
 
-      <!-- 1.5 网盘实盘治理模块 (CloudDrive2 源库实盘目录核查、残壳清理与独立审计账本，删任务不丢失) -->
-      <div class="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
-        <h2 class="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center justify-between">
-          <span class="flex items-center gap-1.5">
-            <i class="fa-solid fa-hard-drive text-emerald-500" aria-hidden="true"></i>
-            网盘实盘治理
-          </span>
-          <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800">CD2 实盘</span>
-        </h2>
-
-        <div class="space-y-1 text-xs font-medium">
-          <button type="button" onclick="openDirectoryLedgerDialog(true)" id="nav-directory-ledger" class="w-full flex items-center justify-between px-3 py-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left group">
-            <span class="flex items-center gap-2">
-              <i class="fa-solid fa-folder-open text-slate-400 group-hover:text-emerald-500 text-xs" aria-hidden="true"></i>
-              <span>实盘目录与清理审计</span>
-            </span>
-            <span id="nav-directory-ledger-badge" class="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 font-mono">读取中</span>
-          </button>
-        </div>
-      </div>
-
       <!-- 2. MoviePilot 运维模块 (按需求追加：订阅清理、媒体整理修复、资源下载) -->
       <div class="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
         <h2 class="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center justify-between">
@@ -773,6 +961,27 @@
               <span>资源下载</span>
             </span>
             <span class="text-[10px] text-slate-400 font-normal">做种≥2 优选</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 3. 网盘实盘治理模块 (CloudDrive2 源库实盘目录核查、残壳清理与独立审计账本，删任务不丢失) -->
+      <div class="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+        <h2 class="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center justify-between">
+          <span class="flex items-center gap-1.5">
+            <i class="fa-solid fa-hard-drive text-emerald-500" aria-hidden="true"></i>
+            网盘实盘治理
+          </span>
+          <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800">CD2 实盘</span>
+        </h2>
+
+        <div class="space-y-1 text-xs font-medium">
+          <button type="button" onclick="openDirectoryLedgerDialog(true)" id="nav-directory-ledger" class="w-full flex items-center justify-between px-3 py-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left group">
+            <span class="flex items-center gap-2">
+              <i class="fa-solid fa-folder-open text-slate-400 group-hover:text-emerald-500 text-xs" aria-hidden="true"></i>
+              <span>实盘目录与清理审计</span>
+            </span>
+            <span id="nav-directory-ledger-badge" class="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 font-mono">读取中</span>
           </button>
         </div>
       </div>
@@ -2837,21 +3046,28 @@
         }
         if (typeof window !== 'undefined') {
           window._lastDoubanStatus = data.douban_status || null;
+          if (data.pt_signin_status) {
+            window._lastPtSigninStatus = data.pt_signin_status;
+          }
         }
         const container = document.getElementById('topStatusBar') || document.querySelector('[title*="CloudDrive2"]')?.parentElement?.parentElement;
         if (!container) return;
         const safeEsc = (typeof escapeHtml === 'function')
           ? escapeHtml
           : (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        const safeJs = (typeof escapeJsAttr === 'function')
+          ? escapeJsAttr
+          : (s) => String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
         const services = data.services || {};
         const doubanDetail = data.douban_status || {};
+        const ptSignin = data.pt_signin_status || null;
         const items = [
           { key: 'cd2', label: 'CD2 云盘' },
           { key: 'moviepilot', label: 'MP' },
           { key: 'tmdb', label: 'TMDB' },
           { key: 'douban', label: '豆瓣' },
         ];
-        container.innerHTML = items.map(s => {
+        const coreHtml = items.map(s => {
           const val = services[s.key] || 'unknown';
           if (s.key === 'douban') {
             const isOnline = val.startsWith('online');
@@ -2893,6 +3109,31 @@
               <span>${s.label}${shortLabel ? ' ' + shortLabel : ''}</span>
             </div>`;
         }).join('<span class="text-slate-300 dark:text-slate-700">•</span>');
+
+        const ptSites = (ptSignin && Array.isArray(ptSignin.sites)) ? ptSignin.sites : [];
+        if (ptSites.length > 0) {
+          const greenCnt = Number(ptSignin.green_count || 0);
+          const redCnt = Number(ptSignin.red_count || 0);
+          const totalCnt = Number(ptSignin.total_pt_sites || ptSites.length);
+          const winDesc = Array.isArray(ptSignin.window_dates) && ptSignin.window_dates.length
+            ? `（核验窗口：${ptSignin.window_dates.join('、')}）`
+            : '';
+          const sumCls = redCnt > 0 ? 'pt-summary-tag pt-summary-tag--warn' : 'pt-summary-tag pt-summary-tag--ok';
+          const sumTip = `PT 站点自动签到连续 3 日核验${winDesc}：绿灯 ${greenCnt} 个 / 红灯 ${redCnt} 个（点击查看 7 日登录签到矩阵详情）`;
+          const summaryBtn = `<button type="button" onclick="openPtSigninDetailModal('')" class="${sumCls}" title="${safeEsc(sumTip)}"><i class="fa-solid fa-calendar-check text-[9.5px]" aria-hidden="true"></i><span>签到 ${greenCnt}/${totalCnt}</span></button>`;
+          const siteBtns = ptSites.map(st => {
+            const isGreen = st.lamp === 'green';
+            const pillCls = isGreen ? 'pt-lamp-pill pt-lamp-pill--green' : 'pt-lamp-pill pt-lamp-pill--red';
+            const dotCls = isGreen ? 'pt-lamp-dot pt-lamp-dot--green' : 'pt-lamp-dot pt-lamp-dot--red';
+            const stateWord = isGreen ? '绿灯 · 连续3日正常' : '红灯 · 需处理';
+            const tip = `${st.name} [${stateWord}]：${st.reason || ''}（点击查看详情）`;
+            const bang = isGreen ? '' : '<span class="pt-lamp-bang" aria-hidden="true">!</span>';
+            return `<button type="button" onclick="openPtSigninDetailModal('${safeJs(st.name)}')" class="${pillCls}" aria-label="${safeEsc(st.name)}：${safeEsc(stateWord)}" title="${safeEsc(tip)}"><span class="${dotCls}" aria-hidden="true"></span><span>${safeEsc(st.name)}</span>${bang}</button>`;
+          }).join('');
+          container.innerHTML = `<div class="mf-core-services">${coreHtml}</div><span class="mf-status-divider" aria-hidden="true"></span><div class="mf-pt-strip" role="group" aria-label="PT 站点连续 3 日登录签到状态">${summaryBtn}${siteBtns}</div>`;
+        } else {
+          container.innerHTML = coreHtml;
+        }
       } catch (e) {
         console.warn('Health check failed:', e);
       }
@@ -15760,6 +16001,12 @@
       if (scopeInput) scopeInput.value = _ledgerState.scopeRoot || '';
 
       if (!dialog.open) dialog.showModal();
+      if (!configRoots || !configRoots.cd2_url) {
+        try {
+          const roots = await api('/api/system/config/roots');
+          if (roots && typeof roots === 'object') configRoots = roots;
+        } catch (_) {}
+      }
       await reloadDirectoryLedgerData();
     }
 
@@ -16145,6 +16392,59 @@
       }
     }
 
+    function _formatLedgerCheckedTime(isoStr) {
+      if (!isoStr) return { text: '未盘点', staleDays: 0, isStale: false };
+      const raw = String(isoStr).trim();
+      const withTz = /([zZ]|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw}Z`;
+      const dt = new Date(withTz);
+      if (Number.isNaN(dt.getTime())) return { text: raw.replace('T', ' ').slice(0, 16), staleDays: 0, isStale: false };
+      const diffMs = Math.max(0, Date.now() - dt.getTime());
+      const staleDays = Math.floor(diffMs / 86400000);
+      const staleHours = Math.floor(diffMs / 3600000);
+      const pad = (n) => String(n).padStart(2, '0');
+      const localText = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+      const rel = staleDays >= 1 ? `${staleDays}天前` : (staleHours >= 1 ? `${staleHours}小时前` : '刚刚');
+      return { text: `${localText}（${rel}）`, staleDays, isStale: diffMs >= 86400000 };
+    }
+
+    function resolveCd2LedgerJumpTargets(item, inspectState = null) {
+      const norm = (p) => {
+        if (typeof normalizeCd2DirPath === 'function') return normalizeCd2DirPath(p);
+        const s = String(p || '').trim();
+        if (!s || !s.startsWith('/')) return '';
+        const c = s.replace(/\/{2,}/g, '/');
+        return c.length > 1 ? c.replace(/\/+$/, '') : '/';
+      };
+      const parentOf = (p) => {
+        if (typeof getCd2ParentDir === 'function') return getCd2ParentDir(p, 1);
+        const cur = norm(p);
+        const idx = cur.lastIndexOf('/');
+        return idx > 0 ? cur.slice(0, idx) : '/';
+      };
+
+      const dirPath = norm(item && item.path);
+      const scopePath = norm((item && item.scope_root) || parentOf(dirPath));
+      const status = String((item && item.ledger_status) || '');
+      const errText = String((inspectState && inspectState.error) || (item && item.error) || '');
+      const inspectNotFound = Boolean(inspectState && inspectState.error && /not found|不存在|404|无法找到/i.test(errText));
+      const sourceGone = status === 'deleted_verified' || status === 'read_failed' || inspectNotFound;
+
+      let srcPath = dirPath;
+      let srcLabel = '直达 CD2';
+      let srcHint = srcPath ? `在 CloudDrive2 网页端直接打开源目录：${srcPath}` : '';
+      if (sourceGone && scopePath) {
+        srcPath = scopePath;
+        srcLabel = '打开源分类目录';
+        srcHint = `该目录可能已移走、清理或读取失败，已按五大模块规则降级打开上级源分类目录：${srcPath}`;
+      }
+
+      const inspectArc = inspectState && inspectState.data && inspectState.data.archive_peer;
+      const arcPath = norm((inspectArc && inspectArc.matched && inspectArc.path) || (item && item.archive_matched && item.archive_show_path) || '');
+      const arcLabel = arcPath ? '直达归档目录' : '';
+      const arcHint = arcPath ? `在 CloudDrive2 网页端直接打开已匹配的归档目录：${arcPath}` : '';
+      return { srcPath, srcLabel, srcHint, arcPath, arcLabel, arcHint, sourceGone };
+    }
+
     function _renderInspectDetailPanel(dirPath) {
       const st = _ledgerState.inspectedByPath[dirPath];
       if (!st) return '';
@@ -16152,7 +16452,8 @@
         return '<div class="mt-2 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-500"><i class="fa-solid fa-spinner fa-spin mr-1"></i>正在实时读取 CD2 目录内容...</div>';
       }
       if (st.error) {
-        return `<div class="mt-2 p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] text-rose-600 dark:text-rose-300 flex items-center justify-between gap-2"><span>读取目录失败：${escapeHtml(st.error)}</span><button type="button" onclick="closeLedgerDirectoryInspect('${escapeJsAttr(dirPath)}')" class="underline cursor-pointer">收起</button></div>`;
+        const isNotFound = /not found|不存在|404|无法找到/i.test(String(st.error));
+        return `<div class="mt-2 p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] text-rose-600 dark:text-rose-300 flex items-center justify-between gap-2"><span>${isNotFound ? '该目录在 CD2 实盘中已不存在（旧快照），已自动降级为「打开源分类目录」，建议点击右上角「实时强读 CD2 盘点」刷新账本。' : `读取目录失败：${escapeHtml(st.error)}`}</span><button type="button" onclick="closeLedgerDirectoryInspect('${escapeJsAttr(dirPath)}')" class="underline shrink-0 cursor-pointer">收起</button></div>`;
       }
       const d = st.data || {};
       const sum = d.summary || {};
@@ -16277,8 +16578,9 @@
             const scopeTag = (!curScope && it.scope_root)
               ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-[10px] font-mono">${escapeHtml(it.scope_root.replace(d.source_root || '', '').replace(/^\/+/, '') || it.scope_root)}</span>`
               : '';
+            const jump = resolveCd2LedgerJumpTargets(it, _ledgerState.inspectedByPath[it.path]);
             const cd2Btn = (typeof renderCd2DirJumpBtn === 'function')
-              ? renderCd2DirJumpBtn(it.path, '直达 CD2')
+              ? `${renderCd2DirJumpBtn(jump.srcPath, jump.srcLabel, jump.srcHint)}${jump.arcPath ? renderCd2DirJumpBtn(jump.arcPath, jump.arcLabel, jump.arcHint) : ''}`
               : '';
             const inspectBtn = `<button type="button" onclick="inspectLedgerDirectory('${escapeJsAttr(it.path)}')" class="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-[11px] font-medium cursor-pointer">查看内容</button>`;
             const singleCleanBtn = isEmptyCleanable
@@ -16348,8 +16650,17 @@
             </div>`;
           }).join('');
 
+      const checkedInfo = _formatLedgerCheckedTime(d.checked_at);
+      const snapshotMetaHtml = `
+        <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 rounded-lg text-[11px] border ${checkedInfo.isStale ? 'bg-amber-50/80 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-300' : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200/80 dark:border-slate-800 text-slate-500 dark:text-slate-400'}">
+          <span>账本来源：初检任务同步 / 手动实时盘点独立快照 · 上次盘点：<b class="font-mono">${escapeHtml(checkedInfo.text)}</b></span>
+          ${checkedInfo.isStale ? '<span class="font-semibold">快照已超过 24 小时，部分目录可能已在网盘清理，建议点右上角「实时强读 CD2 盘点」更新</span>' : '<span>点击「实时强读 CD2 盘点」可即时同步网盘最新状态</span>'}
+        </div>
+      `;
+
       bodyEl.innerHTML = `
         ${scopeChipsHtml}
+        ${snapshotMetaHtml}
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
           <div class="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700"><div class="text-slate-400 text-[11px]">顶层物理目录</div><div class="text-base font-bold text-slate-900 dark:text-white">${c.top_level_dir_count || 0}</div></div>
           <div class="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700"><div class="text-slate-400 text-[11px]">物理季目录数</div><div class="text-base font-bold text-slate-900 dark:text-white">${c.physical_season_dir_count || 0}</div></div>
@@ -16468,6 +16779,166 @@
         if (execBtn) execBtn.disabled = false;
       }
     }
+
+    // ── v2.6.30 PT 站点自动签到连续 3 日健康看板控制器 ──
+    let _ptSigninFocusSite = '';
+
+    function _ensurePtSigninDialogDismissFallback() {
+      const dlg = document.getElementById('ptSigninDetailDialog');
+      if (!dlg || dlg._mwgBound) return;
+      dlg._mwgBound = true;
+      dlg.addEventListener('close', () => { dlg.returnValue = ''; _ptSigninFocusSite = ''; });
+      if (!('closedBy' in HTMLDialogElement.prototype)) {
+        const outside = (e, d) => {
+          const r = d.getBoundingClientRect();
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        };
+        let pressedOut = false;
+        dlg.addEventListener('pointerdown', (e) => { pressedOut = outside(e, dlg); });
+        dlg.addEventListener('pointerup', (e) => {
+          if (pressedOut && outside(e, dlg)) dlg.close();
+          pressedOut = false;
+        });
+      }
+    }
+
+    function _renderPtTrackChip(label, state, detail) {
+      if (!state) return '';
+      const stMap = {
+        success: ['pt-track-chip--success', '✓'],
+        warning: ['pt-track-chip--warning', '!'],
+        error: ['pt-track-chip--error', '✕'],
+        none: ['pt-track-chip--none', '–'],
+      };
+      const [cls, sym] = stMap[state] || stMap.none;
+      return `<span class="pt-track-chip ${cls}" title="${escapeHtml(detail || label)}">${escapeHtml(label)}${sym}</span>`;
+    }
+
+    function renderPtSigninDetailModal(focusSiteName = '') {
+      const bodyEl = document.getElementById('ptSigninDetailBody');
+      const subEl = document.getElementById('ptSigninDetailSubtitle');
+      if (!bodyEl) return;
+      const d = (typeof window !== 'undefined' && window._lastPtSigninStatus) || null;
+      if (!d || !Array.isArray(d.sites) || d.sites.length === 0) {
+        const errMsg = (d && d.error) ? d.error : '暂未读取到 MoviePilot「站点自动签到」插件中的私有 PT 站点数据';
+        bodyEl.innerHTML = `<div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 text-center">${escapeHtml(errMsg)}</div>`;
+        return;
+      }
+
+      const winDates = Array.isArray(d.window_dates) ? d.window_dates : [];
+      const filteredPub = Number(d.filtered_public_count || 0);
+      if (subEl) {
+        const winText = winDates.length ? `连续 3 日核验窗口：${winDates.join(' → ')}${d.today_pending ? '（今日定时签到待执行）' : ''}` : '连续 3 日登录与签到双轨核验';
+        const pubText = filteredPub > 0 ? ` · 已自动过滤 ${filteredPub} 个公开 BT 站` : ' · 仅纳管私有 PT 站点';
+        subEl.textContent = `${winText}${pubText}`;
+      }
+
+      const greenCnt = Number(d.green_count || 0);
+      const redCnt = Number(d.red_count || 0);
+      const totalCnt = Number(d.total_pt_sites || d.sites.length);
+
+      const summaryHtml = `
+        <div class="grid grid-cols-3 gap-2.5 text-xs">
+          <div class="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+            <div class="text-slate-500 dark:text-slate-400 text-[11px]">纳管 PT 站点</div>
+            <div class="text-lg font-bold text-slate-900 dark:text-white mt-0.5">${totalCnt} <span class="text-[11px] font-normal text-slate-400">站</span></div>
+          </div>
+          <div class="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800/70">
+            <div class="text-emerald-700 dark:text-emerald-300 text-[11px] font-medium">绿灯 · 连续 3 日正常</div>
+            <div class="text-lg font-bold text-emerald-700 dark:text-emerald-300 mt-0.5">${greenCnt} <span class="text-[11px] font-normal">站</span></div>
+          </div>
+          <div class="p-3 rounded-xl ${redCnt > 0 ? 'bg-rose-50/90 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800' : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700'} border">
+            <div class="${redCnt > 0 ? 'text-rose-700 dark:text-rose-300 font-medium' : 'text-slate-500 dark:text-slate-400'} text-[11px]">红灯 · 未满 3 日或异常</div>
+            <div class="text-lg font-bold ${redCnt > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-slate-700 dark:text-slate-300'} mt-0.5">${redCnt} <span class="text-[11px] font-normal">站</span></div>
+          </div>
+        </div>
+      `;
+
+      const rowsHtml = d.sites.map(st => {
+        const isGreen = st.lamp === 'green';
+        const isFocused = focusSiteName && st.name === focusSiteName;
+        const cardBorder = isGreen
+          ? 'border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/60'
+          : 'border-rose-300 dark:border-rose-800/90 bg-rose-50/45 dark:bg-rose-950/25';
+        const focusCls = isFocused ? 'pt-site-focus-ring' : '';
+        const lampBadge = isGreen
+          ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"><span class="pt-lamp-dot pt-lamp-dot--green" aria-hidden="true"></span><span>绿灯 · 连续${st.streak_days || 3}日正常</span></span>`
+          : `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 dark:bg-rose-950/80 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800"><span class="pt-lamp-dot pt-lamp-dot--red" aria-hidden="true"></span><span>红灯 · 需关注</span></span>`;
+        const linkHtml = st.web_url
+          ? `<a href="${escapeHtml(st.web_url)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[11px] text-slate-600 dark:text-slate-300 no-underline" title="在新标签页打开 ${escapeHtml(st.name)} 站点首页"><span>访问站点</span><i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-75" aria-hidden="true"></i></a>`
+          : '';
+        const days = Array.isArray(st.days) ? st.days.slice(0, 7) : [];
+        const matrixHtml = days.map(dy => {
+          const winCls = dy.in_window ? 'is-window' : '';
+          const signChip = st.has_sign ? _renderPtTrackChip('签', dy.sign_state, dy.sign_detail) : '';
+          const loginChip = st.has_login ? _renderPtTrackChip('登', dy.login_state, dy.login_detail) : '';
+          return `<div class="pt-matrix-cell ${winCls}" title="${escapeHtml(dy.in_window ? '纳入连续 3 日核验窗口' : '历史参考')}"><span class="text-[10px] font-mono ${dy.in_window ? 'font-bold text-indigo-700 dark:text-indigo-300' : 'text-slate-400'}">${escapeHtml(dy.date)}</span>${signChip}${loginChip}</div>`;
+        }).join('');
+
+        return `
+          <div class="p-3 rounded-xl border ${cardBorder} ${focusCls} flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div class="min-w-0 space-y-1">
+              <div class="flex items-center gap-2 flex-wrap">
+                <span class="font-bold text-sm text-slate-900 dark:text-white">${escapeHtml(st.name)}</span>
+                ${lampBadge}
+                ${st.domain ? `<span class="text-[11px] font-mono text-slate-400">${escapeHtml(st.domain)}</span>` : ''}
+                ${linkHtml}
+              </div>
+              <div class="text-xs ${isGreen ? 'text-slate-500 dark:text-slate-400' : 'text-rose-700 dark:text-rose-300 font-medium'} break-all">${escapeHtml(st.reason || '')}</div>
+            </div>
+            <div class="flex items-center gap-1 overflow-x-auto shrink-0 pb-0.5">${matrixHtml}</div>
+          </div>
+        `;
+      }).join('');
+
+      bodyEl.innerHTML = `
+        ${summaryHtml}
+        <div class="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between flex-wrap gap-2 px-0.5">
+          <span>判定规则：蓝框标注的<b>连续 3 日窗口</b>内，启用的「签（签到）」与「登（模拟登录）」全部成功为<b>绿灯</b>；任一日失败、未确认或未满 3 日均为<b>红灯</b>。</span>
+        </div>
+        <div class="space-y-2">${rowsHtml}</div>
+      `;
+    }
+
+    async function openPtSigninDetailModal(focusSiteName = '') {
+      _ensurePtSigninDialogDismissFallback();
+      const dlg = document.getElementById('ptSigninDetailDialog');
+      if (!dlg) return;
+      _ptSigninFocusSite = String(focusSiteName || '');
+      if (!dlg.open) dlg.showModal();
+      if (!(typeof window !== 'undefined' && window._lastPtSigninStatus)) {
+        const bodyEl = document.getElementById('ptSigninDetailBody');
+        if (bodyEl) bodyEl.innerHTML = '<div class="py-8 text-center text-xs text-slate-400"><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>正在同步 MoviePilot 站点自动签到数据...</div>';
+        await refreshPtSigninStatus();
+        return;
+      }
+      renderPtSigninDetailModal(_ptSigninFocusSite);
+    }
+
+    async function refreshPtSigninStatus() {
+      const btn = document.getElementById('refreshPtSigninBtn');
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-xs" aria-hidden="true"></i><span>同步中...</span>';
+      }
+      try {
+        const res = await api('/api/system/health?force_refresh=true&scope=pt_signin');
+        if (typeof window !== 'undefined' && res && res.pt_signin_status) {
+          window._lastPtSigninStatus = res.pt_signin_status;
+        }
+        renderPtSigninDetailModal(_ptSigninFocusSite);
+        await checkHealth(false);
+        if (typeof showToast === 'function') showToast('已同步最新 PT 站点自动签到状态', 'success');
+      } catch (err) {
+        const msg = `刷新 PT 签到状态失败：${err.message || String(err)}`;
+        if (typeof showToast === 'function') showToast(msg, 'error', 5000);
+      } finally {
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = '<i class="fa-solid fa-rotate text-xs" aria-hidden="true"></i><span>立即同步</span>';
+        }
+      }
+    }
   </script>
 
   <dialog id="overflowSpecialDialog" closedby="any" aria-labelledby="overflowSpecialTitle" class="m-auto rounded-2xl max-w-2xl w-[94vw] max-h-[85vh] p-0 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
@@ -16505,6 +16976,27 @@
     </div>
     <p id="ledgerActionStatus" role="status" class="mf-sr-only"></p>
     <div id="directoryLedgerBody" class="p-5 space-y-4 overflow-y-auto flex-1"></div>
+  </dialog>
+
+  <dialog id="ptSigninDetailDialog" closedby="any" aria-labelledby="ptSigninDetailTitle" class="m-auto rounded-2xl max-w-3xl w-[94vw] max-h-[86vh] p-0 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+      <div class="min-w-0">
+        <div class="flex items-center gap-2">
+          <i class="fa-solid fa-calendar-check text-emerald-500" aria-hidden="true"></i>
+          <h2 id="ptSigninDetailTitle" class="text-sm sm:text-base font-bold">PT 站点自动签到 · 连续 3 日健康看板</h2>
+        </div>
+        <p id="ptSigninDetailSubtitle" class="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">数据源：MoviePilot「站点自动签到」插件 · 仅纳管私有 PT 站点</p>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <button type="button" id="refreshPtSigninBtn" onclick="refreshPtSigninStatus()" class="px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer">
+          <i class="fa-solid fa-rotate text-xs" aria-hidden="true"></i><span>立即同步</span>
+        </button>
+        <form method="dialog" class="inline">
+          <button type="submit" autofocus aria-label="关闭 PT 站点签到看板" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">关闭</button>
+        </form>
+      </div>
+    </div>
+    <div id="ptSigninDetailBody" class="p-5 space-y-3.5 overflow-y-auto flex-1"></div>
   </dialog>
 
   <div id="mfToastHost" aria-live="polite" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-md pointer-events-none"></div>

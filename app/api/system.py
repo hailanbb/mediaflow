@@ -14,7 +14,9 @@ _VERSION = VERSION
 # 连通性探测缓存 (状态, 过期时间戳)
 _HEALTH_CACHE: dict[str, tuple[str, float]] = {}
 _DOUBAN_DETAIL_CACHE: tuple[dict, float] | None = None
+_PT_SIGNIN_DETAIL_CACHE: tuple[dict, float] | None = None
 _CACHE_TTL = 30.0  # 30 秒缓存
+_PT_SIGNIN_TTL = 60.0  # PT 站点签到矩阵 60 秒缓存（force_refresh 可即时跳过）
 
 
 @router.get("/version")
@@ -31,28 +33,35 @@ async def app_version():
 @router.get("/health")
 async def health_check(
     force_refresh: bool = Query(default=False, description="强制跳过 30s 缓存重新探测"),
-    scope: str = Query(default="all", description="探测范围：all | douban"),
+    scope: str = Query(default="all", description="探测范围：all | douban | pt_signin"),
 ) -> dict:
-    """健康检查，含各外部服务连通性状态（支持并发探测与 scope=douban 极速专项重探）。"""
-    global _DOUBAN_DETAIL_CACHE
+    """健康检查，含各外部服务连通性状态与 PT 站点自动签到 3 日健康核验（支持 scope 专项极速重探）。"""
+    global _DOUBAN_DETAIL_CACHE, _PT_SIGNIN_DETAIL_CACHE
     settings = get_settings()
     services: dict[str, str] = {}
     now = time.time()
-    douban_only = str(scope or "all").strip().lower() == "douban"
+    norm_scope = str(scope or "all").strip().lower()
+    douban_only = norm_scope == "douban"
+    pt_signin_only = norm_scope == "pt_signin"
+    partial_only = douban_only or pt_signin_only
     if force_refresh:
         if douban_only:
             _HEALTH_CACHE.pop("douban", None)
             _DOUBAN_DETAIL_CACHE = None
+        elif pt_signin_only:
+            _HEALTH_CACHE.pop("pt_signin", None)
+            _PT_SIGNIN_DETAIL_CACHE = None
         else:
             _HEALTH_CACHE.clear()
             _DOUBAN_DETAIL_CACHE = None
+            _PT_SIGNIN_DETAIL_CACHE = None
 
     async def _check_cd2() -> str:
-        if douban_only and "cd2" in _HEALTH_CACHE:
+        if partial_only and "cd2" in _HEALTH_CACHE:
             return _HEALTH_CACHE["cd2"][0]
-        if not douban_only and "cd2" in _HEALTH_CACHE and _HEALTH_CACHE["cd2"][1] > now:
+        if not partial_only and "cd2" in _HEALTH_CACHE and _HEALTH_CACHE["cd2"][1] > now:
             return _HEALTH_CACHE["cd2"][0]
-        if douban_only:
+        if partial_only:
             return "online" if (settings.cd2_url and settings.cd2_token) else "not_configured"
         if settings.cd2_url and settings.cd2_token:
             try:
@@ -88,11 +97,11 @@ async def health_check(
         return "not_configured", False
 
     async def _check_tmdb(mp_online_hint: bool | None = None) -> str:
-        if douban_only and "tmdb" in _HEALTH_CACHE:
+        if partial_only and "tmdb" in _HEALTH_CACHE:
             return _HEALTH_CACHE["tmdb"][0]
-        if not douban_only and "tmdb" in _HEALTH_CACHE and _HEALTH_CACHE["tmdb"][1] > now:
+        if not partial_only and "tmdb" in _HEALTH_CACHE and _HEALTH_CACHE["tmdb"][1] > now:
             return _HEALTH_CACHE["tmdb"][0]
-        if douban_only:
+        if partial_only:
             return "online" if settings.tmdb_api_key else "not_configured"
         if settings.tmdb_api_key:
             try:
@@ -118,7 +127,7 @@ async def health_check(
             return status
         return "not_configured"
 
-    if douban_only:
+    if partial_only:
         services["cd2"] = await _check_cd2()
         mp_status, mp_online = await _check_mp()
         services["moviepilot"] = mp_status
@@ -136,31 +145,99 @@ async def health_check(
         services["moviepilot"] = mp_status
         services["tmdb"] = tmdb_st
 
-    # 4. 豆瓣通道连通性（MP 主通道 + 故障自动切备选 CF 反代/Cookie + 恢复自动回切）
+    # 4 & 5. 豆瓣通道连通性 + PT 站点自动签到连续 3 日健康核验（共用同一 MoviePilotClient 并发探测）
     douban_status: dict = {}
-    if not force_refresh and "douban" in _HEALTH_CACHE and _HEALTH_CACHE["douban"][1] > now and _DOUBAN_DETAIL_CACHE and _DOUBAN_DETAIL_CACHE[1] > now:
-        services["douban"] = _HEALTH_CACHE["douban"][0]
+    pt_signin_status: dict = {}
+
+    need_douban = not pt_signin_only and (
+        force_refresh
+        or "douban" not in _HEALTH_CACHE
+        or _HEALTH_CACHE["douban"][1] <= now
+        or not _DOUBAN_DETAIL_CACHE
+        or _DOUBAN_DETAIL_CACHE[1] <= now
+    )
+    need_pt_signin = not douban_only and (
+        force_refresh
+        or "pt_signin" not in _HEALTH_CACHE
+        or _HEALTH_CACHE["pt_signin"][1] <= now
+        or not _PT_SIGNIN_DETAIL_CACHE
+        or _PT_SIGNIN_DETAIL_CACHE[1] <= now
+    )
+
+    if not need_douban and _DOUBAN_DETAIL_CACHE:
+        services["douban"] = _HEALTH_CACHE.get("douban", ("online", 0.0))[0]
         douban_status = _DOUBAN_DETAIL_CACHE[0]
-    else:
+    elif pt_signin_only:
+        services["douban"] = _HEALTH_CACHE.get("douban", ("online", 0.0))[0]
+        douban_status = _DOUBAN_DETAIL_CACHE[0] if _DOUBAN_DETAIL_CACHE else {}
+
+    if not need_pt_signin and _PT_SIGNIN_DETAIL_CACHE:
+        services["pt_signin"] = _HEALTH_CACHE.get("pt_signin", ("unknown", 0.0))[0]
+        pt_signin_status = _PT_SIGNIN_DETAIL_CACHE[0]
+    elif douban_only:
+        if "pt_signin" in _HEALTH_CACHE:
+            services["pt_signin"] = _HEALTH_CACHE["pt_signin"][0]
+        pt_signin_status = _PT_SIGNIN_DETAIL_CACHE[0] if _PT_SIGNIN_DETAIL_CACHE else {}
+
+    if need_douban or need_pt_signin:
         from app.clients import douban_gateway
+        from app.services.pt_signin_service import check_pt_signin_health
+
         mp_client = None
         if mp_online and settings.mp_url and settings.mp_token:
             from app.clients.moviepilot import MoviePilotClient
             mp_client = MoviePilotClient()
         try:
-            douban_status = await douban_gateway.check_health(
-                mp_client,
-                mp_online=mp_online,
-                force=force_refresh,
-            )
+            tasks: dict[str, Any] = {}
+            if need_douban:
+                tasks["douban"] = douban_gateway.check_health(
+                    mp_client,
+                    mp_online=mp_online,
+                    force=force_refresh,
+                )
+            if need_pt_signin:
+                tasks["pt_signin"] = check_pt_signin_health(
+                    mp_client,
+                    mp_online=mp_online,
+                    required_days=3,
+                )
+            keys = list(tasks.keys())
+            results = await asyncio.gather(*(tasks[k] for k in keys))
+            res_map = dict(zip(keys, results))
+
+            if "douban" in res_map:
+                douban_status = res_map["douban"]
+                services["douban"] = str(douban_status.get("status") or "error")
+                _HEALTH_CACHE["douban"] = (services["douban"], now + _CACHE_TTL)
+                _DOUBAN_DETAIL_CACHE = (douban_status, now + _CACHE_TTL)
+
+            if "pt_signin" in res_map:
+                pt_signin_status = res_map["pt_signin"]
+                pt_st = str(pt_signin_status.get("status") or "error")
+                g_cnt = int(pt_signin_status.get("green_count") or 0)
+                t_cnt = int(pt_signin_status.get("total_pt_sites") or 0)
+                if pt_st == "all_green":
+                    pt_svc_val = f"online ({g_cnt}/{t_cnt})"
+                elif pt_st == "has_red":
+                    pt_svc_val = f"warning ({g_cnt}/{t_cnt})"
+                elif pt_st in ("not_installed", "plugin_disabled", "empty", "mp_offline"):
+                    pt_svc_val = pt_st
+                else:
+                    pt_svc_val = "error"
+                services["pt_signin"] = pt_svc_val
+                _HEALTH_CACHE["pt_signin"] = (pt_svc_val, now + _PT_SIGNIN_TTL)
+                _PT_SIGNIN_DETAIL_CACHE = (pt_signin_status, now + _PT_SIGNIN_TTL)
         finally:
             if mp_client is not None:
                 await mp_client.close()
-        services["douban"] = str(douban_status.get("status") or "error")
-        _HEALTH_CACHE["douban"] = (services["douban"], now + _CACHE_TTL)
-        _DOUBAN_DETAIL_CACHE = (douban_status, now + _CACHE_TTL)
 
-    return {"ok": True, "version": _VERSION, "services": services, "douban_status": douban_status}
+    return {
+        "ok": True,
+        "version": _VERSION,
+        "services": services,
+        "douban_status": douban_status,
+        "pt_signin_status": pt_signin_status,
+    }
 
 
 @router.get("/douban/config")

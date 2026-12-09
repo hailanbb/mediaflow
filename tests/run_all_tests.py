@@ -20,6 +20,8 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.30 PT 站点自动签到连续3日健康过滤、红绿灯判定与凌晨窗口顺延验收", "cmd": [sys.executable, "tests/test_pt_signin_health.py"], "type": "python"},
+    {"name": "v2.6.30 顶部栏豆瓣后 PT 站点红绿灯胶囊与7日双轨看板前端契约验收", "cmd": ["node", "tests/test_pt_signin_ui.js"], "type": "node"},
     {"name": "v2.6.29 实盘目录与清理审计全局聚合、目录透视、零视频空壳清理与历史回执清理验收", "cmd": [sys.executable, "tests/test_directory_ledger_audit_upgrade.py"], "type": "python"},
     {"name": "v2.6.29 实盘目录与清理审计侧边栏分区、动态徽标与交互前端契约验收", "cmd": ["node", "tests/test_directory_ledger_audit_ui.js"], "type": "node"},
     {"name": "v2.6.28 媒体整理修复已解决自动补刮削、近3/7/30天筛选与批量清除防回灌验收", "cmd": [sys.executable, "tests/test_transfer_repair_resolved_auto_scrape_and_cleanup.py"], "type": "python"},

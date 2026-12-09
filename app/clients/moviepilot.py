@@ -1040,7 +1040,18 @@ class MoviePilotClient:
 
         return {"checked": False, "exists": False, "error": "未取得有效电影入库检验数据"}
 
-    # ── 系统 ──────────────────────────────────────────────
+    # ── 插件与系统 ────────────────────────────────────────
+    async def get_plugin_config(self, plugin_id: str) -> dict[str, Any]:
+        """读取 MoviePilot 指定插件配置（如 AutoSignIn）。"""
+        res = await self._get(f"/api/v1/plugin/{plugin_id}")
+        if isinstance(res, dict):
+            return res.get("data") if "data" in res and isinstance(res.get("data"), dict) else res
+        return {}
+
+    async def get_plugin_page(self, plugin_id: str) -> Any:
+        """读取 MoviePilot 指定插件页面 Vuetify 渲染树（如 AutoSignIn 状态矩阵）。"""
+        return await self._get(f"/api/v1/plugin/page/{plugin_id}")
+
     async def get_system_info(self) -> dict:
         try:
             res = await self._get("/api/v1/system/env")
