@@ -14,16 +14,61 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.clouddrive2 import CloudDrive2Client
 from app.config import get_settings
+from app.core import media_plans
+from app.core.auxiliary_inventory import (
+    is_disposable_legacy_aux_file,
+    is_ignorable_junk_or_scrape_temp,
+    is_standard_scrape_asset,
+)
 from app.core.directory_governance import extract_dir_tmdb_id, normalize_dir_path
-from app.core.episode_parser import is_video_file
-from app.models.directory_audit import DirectoryCleanupAudit, SourceDirectoryLedger
+from app.core.episode_parser import is_subtitle_file, is_video_file
+from app.core.source_cleanup_assets import checked_listing
+from app.models.directory_audit import (
+    DirectoryCleanupAudit,
+    SourceDirectoryLedger,
+    record_directory_cleanup_audit,
+)
 from app.models.directory_group import DirectoryGroup
+from app.models.operation import OperationLog
 from app.models.task import Task
+
+_ACTIVE_DL_TEMP_SUFFIXES = (
+    ".!qb",
+    ".aria2",
+    ".part",
+    ".downloading",
+    ".crdownload",
+    ".td",
+    ".bc!",
+)
+_ACTIONABLE_LEDGER_STATUSES = {
+    "attachment_shell",
+    "nested_same_id",
+    "season_attachment_only",
+    "empty_dir",
+    "read_failed",
+}
+
+
+def _is_active_download_temp_file(name: str | None) -> bool:
+    s = str(name or "").strip().lower()
+    return bool(s) and any(s.endswith(suf) for suf in _ACTIVE_DL_TEMP_SUFFIXES)
+
+
+def _is_deletable_shell_file(name: str | None) -> bool:
+    s = str(name or "").strip()
+    if not s or is_video_file(s) or is_subtitle_file(s) or _is_active_download_temp_file(s):
+        return False
+    return bool(
+        is_standard_scrape_asset(s)
+        or is_disposable_legacy_aux_file(s)
+        or is_ignorable_junk_or_scrape_temp(s)
+    )
 
 
 def build_top_level_ledger_from_inspection(
@@ -358,10 +403,59 @@ async def query_directory_ledger_and_audits(
     include_deleted: bool = False,
 ) -> dict[str, Any]:
     """读取独立实盘目录账本与跨任务清理审计记录（即使扫描任务已删除仍可完整查阅）."""
+    settings = get_settings()
+    norm_configured_root = (
+        normalize_dir_path(settings.source_root) if settings.source_root else ""
+    )
     norm_scope = normalize_dir_path(scope_root) if scope_root else ""
+
+    # 聚合全部已登记分类范围（供前端提供快捷切换，避免误拿总根做精确等值查出 0 条）
+    all_scope_rows = list(
+        (
+            await db.scalars(
+                select(SourceDirectoryLedger).where(
+                    SourceDirectoryLedger.ledger_status != "deleted_verified"
+                )
+            )
+        ).all()
+    )
+    scope_agg: dict[str, dict[str, Any]] = {}
+    for sr in all_scope_rows:
+        sk = normalize_dir_path(sr.scope_root)
+        if not sk:
+            continue
+        entry = scope_agg.setdefault(
+            sk,
+            {
+                "scope_root": sk,
+                "label": (
+                    sk[len(norm_configured_root) :].lstrip("/")
+                    if norm_configured_root and sk.startswith(norm_configured_root + "/")
+                    else sk
+                ),
+                "total_dirs": 0,
+                "actionable_count": 0,
+                "checked_at": None,
+            },
+        )
+        entry["total_dirs"] += 1
+        if sr.ledger_status in _ACTIONABLE_LEDGER_STATUSES:
+            entry["actionable_count"] += 1
+        sr_ts = sr.checked_at.isoformat() if sr.checked_at else None
+        if sr_ts and (entry["checked_at"] is None or sr_ts > entry["checked_at"]):
+            entry["checked_at"] = sr_ts
+    available_scopes = sorted(
+        scope_agg.values(),
+        key=lambda x: (-int(x["actionable_count"]), str(x["scope_root"])),
+    )
+
     stmt = select(SourceDirectoryLedger)
     if norm_scope:
-        stmt = stmt.where(SourceDirectoryLedger.scope_root == norm_scope)
+        # 兼容总根聚合查询（如 /115/Library_incs/nas 匹配其下所有子分类账本）与精确子分类查询
+        stmt = stmt.where(
+            (SourceDirectoryLedger.scope_root == norm_scope)
+            | (SourceDirectoryLedger.scope_root.like(f"{norm_scope}/%"))
+        )
     if not include_deleted:
         stmt = stmt.where(SourceDirectoryLedger.ledger_status != "deleted_verified")
     stmt = stmt.order_by(SourceDirectoryLedger.dir_name)
@@ -371,6 +465,7 @@ async def query_directory_ledger_and_audits(
     if norm_scope:
         audit_stmt = audit_stmt.where(
             (DirectoryCleanupAudit.source_scope_root == norm_scope)
+            | (DirectoryCleanupAudit.source_scope_root.like(f"{norm_scope}/%"))
             | (DirectoryCleanupAudit.source_show_path.like(f"{norm_scope}/%"))
         )
     audit_stmt = audit_stmt.order_by(DirectoryCleanupAudit.updated_at.desc()).limit(200)
@@ -431,6 +526,7 @@ async def query_directory_ledger_and_audits(
             {
                 "path": r.dir_path,
                 "name": r.dir_name,
+                "scope_root": r.scope_root,
                 "cd2_id": r.cd2_id,
                 "tmdb_id": r.tmdb_id or "",
                 "ledger_status": r.ledger_status,
@@ -470,11 +566,22 @@ async def query_directory_ledger_and_audits(
             }
         )
 
+    actionable_count = (
+        counts["attachment_shell_count"]
+        + counts["nested_same_id_count"]
+        + counts["season_attachment_only_count"]
+        + counts["empty_dir_count"]
+        + counts["read_failed_count"]
+    )
     return {
         "scope_root": norm_scope,
+        "source_root": norm_configured_root,
         "checked_at": latest_checked,
         "counts": counts,
+        "actionable_count": actionable_count,
         "pending_root_audit_count": pending_root_audit_count,
+        "total_actionable_count": actionable_count + pending_root_audit_count,
+        "available_scopes": available_scopes,
         "items": ledger_items,
         "audits": audit_items,
     }
@@ -667,4 +774,582 @@ async def inspect_orphan_directory_groups(db: AsyncSession) -> dict[str, Any]:
             "policy": "只读诊断不自动删除；清理前须先备份 mediaflow.db 或将孤儿记录导出至 JSON 归档快照",
             "confirmed_preservation_note": "若孤儿组含 status='confirmed' 的人工目标确认，可先迁移至全局偏好后再清理孤儿行",
         },
+    }
+
+
+async def refresh_all_known_directory_ledgers(
+    db: AsyncSession,
+    *,
+    cd2_client: CloudDrive2Client | None = None,
+) -> dict[str, Any]:
+    """逐个强读刷新所有已登记的子分类实盘账本，避免直接全盘扫描总根导致超时或仅出现分类容器。"""
+    settings = get_settings()
+    norm_source_root = (
+        normalize_dir_path(settings.source_root) if settings.source_root else ""
+    )
+    rows = list((await db.scalars(select(SourceDirectoryLedger.scope_root).distinct())).all())
+    scopes = sorted(
+        {
+            normalize_dir_path(s)
+            for s in rows
+            if s and normalize_dir_path(s) != norm_source_root
+        }
+    )
+    if not scopes:
+        raise ValueError("尚未登记具体分类盘点范围，请先输入具体分类目录（如 /115/Library_incs/nas/电视剧/综艺）进行盘点")
+
+    owns_cd2 = cd2_client is None
+    cd2 = cd2_client or CloudDrive2Client()
+    refreshed: list[dict[str, Any]] = []
+    try:
+        for sc in scopes:
+            try:
+                res = await refresh_live_directory_ledger(db, scope_root=sc, cd2_client=cd2)
+                refreshed.append(
+                    {
+                        "scope_root": sc,
+                        "ok": True,
+                        "top_level_dir_count": int((res.get("counts") or {}).get("top_level_dir_count") or 0),
+                        "actionable_count": int(res.get("actionable_count") or 0),
+                    }
+                )
+            except Exception as exc:
+                refreshed.append({"scope_root": sc, "ok": False, "error": str(exc)})
+    finally:
+        if owns_cd2:
+            await cd2.close()
+
+    full_view = await query_directory_ledger_and_audits(db, scope_root="")
+    full_view["refreshed_scopes"] = refreshed
+    return full_view
+
+
+def _validate_managed_show_dir_path(dir_path: str) -> str:
+    """校验目录必须位于受控源根之下且至少下钻 2 级（禁止操作总根与一级大分类目录）。"""
+    norm_path = normalize_dir_path(dir_path)
+    settings = get_settings()
+    norm_source_root = (
+        normalize_dir_path(settings.source_root) if settings.source_root else ""
+    )
+    if not norm_path:
+        raise ValueError("目录路径不能为空")
+    if norm_source_root:
+        if norm_path == norm_source_root or not norm_path.startswith(norm_source_root + "/"):
+            raise ValueError(f"目录不在受控源目录范围内：{norm_path}")
+        rel_parts = [p for p in norm_path[len(norm_source_root) :].strip("/").split("/") if p]
+        if len(rel_parts) < 2:
+            raise ValueError(f"安全保护：禁止直接操作总根或一级分类目录（{norm_path}）")
+    return norm_path
+
+
+async def _find_archive_peer_summary(
+    cd2: CloudDrive2Client,
+    show_path: str,
+) -> dict[str, Any]:
+    """轻量只读核查同分类归档库是否存在该剧集目录及视频数（不写盘）。"""
+    from app.core.inspector import _parse_season_number
+
+    settings = get_settings()
+    norm_src = normalize_dir_path(settings.source_root) if settings.source_root else ""
+    norm_arc = normalize_dir_path(settings.archive_root) if settings.archive_root else ""
+    if not norm_src or not norm_arc or not show_path.startswith(norm_src + "/"):
+        return {"matched": False, "archive_show_path": "", "video_count": 0}
+
+    exp_arc = norm_arc + show_path[len(norm_src) :]
+    arc_parent = posixpath.dirname(exp_arc)
+    tid = extract_dir_tmdb_id(posixpath.basename(show_path))
+    try:
+        peers = await cd2.list_files(arc_parent, force_refresh=False)
+    except Exception:
+        return {"matched": False, "archive_show_path": "", "video_count": 0}
+
+    matched_arc = next(
+        (
+            normalize_dir_path(ad["path"])
+            for ad in peers
+            if ad.get("isDirectory")
+            and (
+                normalize_dir_path(ad["path"]) == exp_arc
+                or (tid and extract_dir_tmdb_id(str(ad.get("name") or "")) == tid)
+            )
+        ),
+        "",
+    )
+    if not matched_arc:
+        return {"matched": False, "archive_show_path": "", "video_count": 0}
+
+    vid_cnt = 0
+    try:
+        arc_children = await cd2.list_files(matched_arc, force_refresh=False)
+        for ac in arc_children:
+            if not ac.get("isDirectory") and is_video_file(str(ac.get("name") or "")):
+                vid_cnt += 1
+            elif ac.get("isDirectory") and _parse_season_number(str(ac.get("name") or "")) is not None:
+                ac_files = await cd2.list_files(ac["path"], force_refresh=False)
+                vid_cnt += sum(
+                    1
+                    for xf in ac_files
+                    if not xf.get("isDirectory")
+                    and is_video_file(str(xf.get("name") or ""))
+                    and int(xf.get("size") or 0) > 0
+                )
+    except Exception:
+        pass
+    return {"matched": True, "archive_show_path": matched_arc, "video_count": vid_cnt}
+
+
+async def inspect_directory_contents(
+    *,
+    dir_path: str,
+    cd2_client: CloudDrive2Client | None = None,
+) -> dict[str, Any]:
+    """实时只读透视单个实盘目录及其直接子目录内的文件构成（不写盘）。"""
+    norm_path = _validate_managed_show_dir_path(dir_path)
+    owns_cd2 = cd2_client is None
+    cd2 = cd2_client or CloudDrive2Client()
+    try:
+        root_entries = checked_listing(
+            await cd2.list_files(norm_path, force_refresh=True), norm_path
+        )
+        entries_out: list[dict[str, Any]] = []
+        video_count = 0
+        subtitle_count = 0
+        scrape_count = 0
+        temp_dl_count = 0
+        other_file_count = 0
+        subdir_count = 0
+
+        def _classify_file(fname: str) -> str:
+            nonlocal video_count, subtitle_count, scrape_count, temp_dl_count, other_file_count
+            if _is_active_download_temp_file(fname):
+                temp_dl_count += 1
+                return "active_download"
+            if is_video_file(fname):
+                video_count += 1
+                return "video"
+            if is_subtitle_file(fname):
+                subtitle_count += 1
+                return "subtitle"
+            if _is_deletable_shell_file(fname):
+                scrape_count += 1
+                return "scrape_asset"
+            other_file_count += 1
+            return "other"
+
+        for ent in root_entries:
+            name = str(ent.get("name") or "")
+            epath = normalize_dir_path(ent.get("path") or f"{norm_path}/{name}")
+            if ent.get("isDirectory"):
+                subdir_count += 1
+                sub_children_out: list[dict[str, Any]] = []
+                sub_error = ""
+                try:
+                    sub_raw = checked_listing(
+                        await cd2.list_files(epath, force_refresh=True), epath
+                    )
+                    for se in sub_raw[:80]:
+                        sname = str(se.get("name") or "")
+                        if se.get("isDirectory"):
+                            sub_children_out.append(
+                                {"name": sname, "is_dir": True, "kind": "dir", "size": 0}
+                            )
+                        else:
+                            sub_children_out.append(
+                                {
+                                    "name": sname,
+                                    "is_dir": False,
+                                    "kind": _classify_file(sname),
+                                    "size": int(se.get("size") or 0),
+                                }
+                            )
+                    if len(sub_raw) > 80:
+                        sub_children_out.append(
+                            {
+                                "name": f"...其余 {len(sub_raw) - 80} 项已省略",
+                                "is_dir": False,
+                                "kind": "truncated",
+                                "size": 0,
+                            }
+                        )
+                except Exception as exc:
+                    sub_error = str(exc)
+                entries_out.append(
+                    {
+                        "name": name,
+                        "path": epath,
+                        "is_dir": True,
+                        "kind": "dir",
+                        "child_count": len(sub_children_out),
+                        "children": sub_children_out,
+                        "error": sub_error,
+                    }
+                )
+            else:
+                entries_out.append(
+                    {
+                        "name": name,
+                        "path": epath,
+                        "is_dir": False,
+                        "kind": _classify_file(name),
+                        "size": int(ent.get("size") or 0),
+                    }
+                )
+
+        archive_peer = await _find_archive_peer_summary(cd2, norm_path)
+    finally:
+        if owns_cd2:
+            await cd2.close()
+
+    return {
+        "ok": True,
+        "path": norm_path,
+        "summary": {
+            "subdir_count": subdir_count,
+            "video_count": video_count,
+            "subtitle_count": subtitle_count,
+            "scrape_asset_count": scrape_count,
+            "active_download_count": temp_dl_count,
+            "other_file_count": other_file_count,
+            "total_file_count": video_count + subtitle_count + scrape_count + temp_dl_count + other_file_count,
+        },
+        "archive_peer": archive_peer,
+        "entries": entries_out,
+    }
+
+
+async def build_empty_shell_cleanup_preview(
+    db: AsyncSession,
+    *,
+    paths: list[str],
+    cd2_client: CloudDrive2Client | None = None,
+) -> dict[str, Any]:
+    """为纯空目录 / 无视频残壳（含 season_attachment_only、empty_dir、未匹配归档外壳）生成零视频硬保护两阶段清理预览。"""
+    unique_paths: list[str] = []
+    seen_p: set[str] = set()
+    for raw_p in paths or []:
+        np = normalize_dir_path(raw_p)
+        if np and np not in seen_p:
+            seen_p.add(np)
+            unique_paths.append(np)
+    if not unique_paths:
+        raise ValueError("请先选择至少一个需要预览清理的空目录或残壳路径")
+
+    owns_cd2 = cd2_client is None
+    cd2 = cd2_client or CloudDrive2Client()
+    preview_items: list[dict[str, Any]] = []
+    executable_paths: list[str] = []
+    blocked_paths: list[str] = []
+
+    try:
+        for top_path in unique_paths:
+            item_plan: dict[str, Any] = {
+                "path": top_path,
+                "name": posixpath.basename(top_path),
+                "tmdb_id": extract_dir_tmdb_id(posixpath.basename(top_path)) or "",
+                "executable": False,
+                "block_reason": "",
+                "shell_kind": "pure_empty",
+                "files_to_delete": [],
+                "dirs_inner_to_outer": [],
+                "archive_peer": {"matched": False, "archive_show_path": "", "video_count": 0},
+            }
+            try:
+                _validate_managed_show_dir_path(top_path)
+            except ValueError as val_err:
+                item_plan["block_reason"] = str(val_err)
+                blocked_paths.append(top_path)
+                preview_items.append(item_plan)
+                continue
+
+            # 深度受限遍历（最多 3 层），确保全树零视频、零字幕、零活跃下载临时文件、零未知文件
+            dirs_inner_to_outer: list[str] = []
+            files_to_delete: list[dict[str, Any]] = []
+            blocking_reasons: list[str] = []
+
+            async def _walk(cur_dir: str, depth: int) -> None:
+                if depth > 3:
+                    blocking_reasons.append(f"目录层级过深（>3层），受保护不自动清理：{cur_dir}")
+                    return
+                try:
+                    entries = checked_listing(
+                        await cd2.list_files(cur_dir, force_refresh=True), cur_dir
+                    )
+                except Exception as exc:
+                    blocking_reasons.append(f"读取目录失败 ({cur_dir}): {exc}")
+                    return
+                for ent in entries:
+                    ename = str(ent.get("name") or "")
+                    epath = normalize_dir_path(ent.get("path") or f"{cur_dir}/{ename}")
+                    if ent.get("isDirectory"):
+                        await _walk(epath, depth + 1)
+                    else:
+                        if _is_active_download_temp_file(ename):
+                            blocking_reasons.append(f"存在活跃下载临时文件：{epath}")
+                        elif is_video_file(ename):
+                            blocking_reasons.append(f"存在视频文件，严禁按残壳清理：{epath}")
+                        elif is_subtitle_file(ename):
+                            blocking_reasons.append(f"存在外挂字幕文件，受保护不清理：{epath}")
+                        elif not _is_deletable_shell_file(ename):
+                            blocking_reasons.append(f"存在未知非刮削文件，受保护不清理：{ename}")
+                        else:
+                            files_to_delete.append(
+                                {
+                                    "path": epath,
+                                    "name": ename,
+                                    "rel_path": epath[len(top_path) :].lstrip("/") or ename,
+                                    "size": int(ent.get("size") or 0),
+                                }
+                            )
+                dirs_inner_to_outer.append(cur_dir)
+
+            await _walk(top_path, 0)
+            item_plan["archive_peer"] = await _find_archive_peer_summary(cd2, top_path)
+            item_plan["files_to_delete"] = files_to_delete
+            item_plan["dirs_inner_to_outer"] = dirs_inner_to_outer
+            item_plan["shell_kind"] = "pure_empty" if not files_to_delete else "scrape_only_shell"
+
+            if blocking_reasons:
+                item_plan["block_reason"] = blocking_reasons[0]
+                blocked_paths.append(top_path)
+            else:
+                item_plan["executable"] = True
+                executable_paths.append(top_path)
+            preview_items.append(item_plan)
+    finally:
+        if owns_cd2:
+            await cd2.close()
+
+    plan_id = ""
+    if executable_paths:
+        plan_id = media_plans.new_plan_id()
+        payload = {
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "items_by_path": {
+                it["path"]: it for it in preview_items if it["executable"]
+            },
+        }
+        await media_plans.save_plans(db, "empty_shell_cleanup", [(plan_id, None, payload)])
+        await db.commit()
+
+    return {
+        "ok": len(executable_paths) > 0,
+        "plan_type": "empty_shell_cleanup",
+        "message": f"空壳安全清理预览完成：{len(executable_paths)} 个可执行，{len(blocked_paths)} 个受阻保护",
+        "plan_id": plan_id,
+        "executable_count": len(executable_paths),
+        "blocked_count": len(blocked_paths),
+        "items": preview_items,
+    }
+
+
+async def execute_empty_shell_cleanup_plan(
+    db: AsyncSession,
+    *,
+    plan_id: str,
+    selected_paths: list[str] | None = None,
+    cd2_client: CloudDrive2Client | None = None,
+) -> dict[str, Any]:
+    """按预览令牌执行零视频空壳/纯空目录的由内到外安全清理，并更新实盘账本与审计回执。"""
+    saved = await media_plans.load_plan(db, plan_id, "empty_shell_cleanup")
+    if not saved or not isinstance(saved.get("items_by_path"), dict):
+        return {
+            "ok": False,
+            "message": "空壳清理预览计划无效或已过期，请重新生成预览",
+            "results": [],
+        }
+
+    items_by_path: dict[str, dict[str, Any]] = saved["items_by_path"]
+    target_paths = (
+        [normalize_dir_path(p) for p in selected_paths if p]
+        if selected_paths
+        else list(items_by_path.keys())
+    )
+    if not target_paths or not (set(target_paths) <= set(items_by_path.keys())):
+        return {
+            "ok": False,
+            "message": "所选路径超出预览计划范围，请重新预览",
+            "results": [],
+        }
+
+    settings = get_settings()
+    norm_source_root = (
+        normalize_dir_path(settings.source_root) if settings.source_root else ""
+    )
+    owns_cd2 = cd2_client is None
+    cd2 = cd2_client or CloudDrive2Client()
+    results: list[dict[str, Any]] = []
+    cleaned_count = 0
+    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    try:
+        for top_path in target_paths:
+            plan_item = items_by_path[top_path]
+            dirs_inner_to_outer: list[str] = list(plan_item.get("dirs_inner_to_outer") or [top_path])
+            expected_dirs = set(dirs_inner_to_outer)
+
+            # 1. 执行前强读所有层复查，防止并发新写入视频/字幕/下载临时文件/新子目录
+            drift_reason = ""
+            live_files_by_dir: dict[str, list[dict[str, Any]]] = {}
+            for d_path in dirs_inner_to_outer:
+                try:
+                    live_entries = checked_listing(
+                        await cd2.list_files(d_path, force_refresh=True), d_path
+                    )
+                except Exception as exc:
+                    drift_reason = f"复查目录失败 ({d_path}): {exc}"
+                    break
+                cur_files: list[dict[str, Any]] = []
+                for ent in live_entries:
+                    ename = str(ent.get("name") or "")
+                    epath = normalize_dir_path(ent.get("path") or f"{d_path}/{ename}")
+                    if ent.get("isDirectory"):
+                        if epath not in expected_dirs:
+                            drift_reason = f"预览后新增未预期子目录 ({ename})，已阻断清理"
+                            break
+                    else:
+                        if not _is_deletable_shell_file(ename):
+                            drift_reason = f"预览后目录内出现受保护文件 ({ename})，已阻断清理"
+                            break
+                        cur_files.append({"path": epath, "name": ename})
+                if drift_reason:
+                    break
+                live_files_by_dir[d_path] = cur_files
+
+            if drift_reason:
+                results.append(
+                    {
+                        "path": top_path,
+                        "name": plan_item.get("name") or posixpath.basename(top_path),
+                        "cleaned": False,
+                        "reason": drift_reason,
+                    }
+                )
+                continue
+
+            # 2. 严格由内到外逐文件、逐空目录删除，最后强刷父目录验证
+            exec_err = ""
+            deleted_files = 0
+            try:
+                for d_path in dirs_inner_to_outer:
+                    for f_obj in live_files_by_dir.get(d_path) or []:
+                        del_f = await cd2.delete_file(f_obj["path"])
+                        if not isinstance(del_f, dict) or del_f.get("success") is not True:
+                            raise ValueError(f"删除文件失败: {f_obj['name']}")
+                        deleted_files += 1
+                    rem = checked_listing(
+                        await cd2.list_files(d_path, force_refresh=True), d_path
+                    )
+                    if rem:
+                        raise ValueError(f"目录未清空，停止删除: {d_path}")
+                    del_d = await cd2.delete_file(d_path)
+                    if not isinstance(del_d, dict) or del_d.get("success") is not True:
+                        raise ValueError(f"删除空目录失败: {d_path}")
+
+                parent_dir = posixpath.dirname(top_path)
+                sibs = checked_listing(
+                    await cd2.list_files(parent_dir, force_refresh=True), parent_dir
+                )
+                if any(normalize_dir_path(x.get("path") or "") == top_path for x in sibs):
+                    raise ValueError("删除后强刷父目录仍可见该目录")
+            except Exception as exc:
+                exec_err = str(exc)
+
+            if exec_err:
+                results.append(
+                    {
+                        "path": top_path,
+                        "name": plan_item.get("name") or posixpath.basename(top_path),
+                        "cleaned": False,
+                        "reason": exec_err,
+                    }
+                )
+                continue
+
+            cleaned_count += 1
+            # 3. 更新实盘账本与独立清理审计回执
+            ledger_rows = list(
+                (
+                    await db.scalars(
+                        select(SourceDirectoryLedger).where(
+                            SourceDirectoryLedger.dir_path == top_path
+                        )
+                    )
+                ).all()
+            )
+            for lr in ledger_rows:
+                lr.ledger_status = "deleted_verified"
+                lr.checked_at = now_naive
+                lr.updated_at = now_naive
+
+            arc_peer = plan_item.get("archive_peer") or {}
+            await record_directory_cleanup_audit(
+                db,
+                source_show_path=top_path,
+                source_scope_root=norm_source_root or posixpath.dirname(top_path),
+                show_name=plan_item.get("name") or posixpath.basename(top_path),
+                tmdb_id=plan_item.get("tmdb_id") or None,
+                action="empty_shell_cleanup",
+                season_state="no_video_verified",
+                root_state="root_cleaned",
+                archive_target_path=str(arc_peer.get("archive_show_path") or ""),
+                detail={
+                    "shell_kind": plan_item.get("shell_kind") or "pure_empty",
+                    "deleted_files": deleted_files,
+                    "deleted_dirs": len(dirs_inner_to_outer),
+                    "plan_id": plan_id,
+                },
+            )
+            results.append(
+                {
+                    "path": top_path,
+                    "name": plan_item.get("name") or posixpath.basename(top_path),
+                    "cleaned": True,
+                    "deleted_files": deleted_files,
+                    "reason": "已由内到外安全清理并核验父目录消失",
+                }
+            )
+    finally:
+        if owns_cd2:
+            await cd2.close()
+
+    plan_row = await db.get(OperationLog, plan_id)
+    if plan_row is not None:
+        plan_row.status = "completed"
+    await db.commit()
+    return {
+        "ok": cleaned_count > 0,
+        "cleaned_count": cleaned_count,
+        "total_count": len(target_paths),
+        "message": f"空壳清理执行完成：成功清理 {cleaned_count} / {len(target_paths)} 个目录",
+        "results": results,
+    }
+
+
+async def clear_completed_cleanup_audits(
+    db: AsyncSession,
+    *,
+    scope_root: str = "",
+    keep_pending: bool = True,
+) -> dict[str, Any]:
+    """清理本地已完结的历史目录清理审计回执（绝不触碰网盘文件，默认保留待收尾项）。"""
+    norm_scope = normalize_dir_path(scope_root) if scope_root else ""
+    stmt = delete(DirectoryCleanupAudit)
+    if norm_scope:
+        stmt = stmt.where(
+            (DirectoryCleanupAudit.source_scope_root == norm_scope)
+            | (DirectoryCleanupAudit.source_scope_root.like(f"{norm_scope}/%"))
+            | (DirectoryCleanupAudit.source_show_path.like(f"{norm_scope}/%"))
+        )
+    if keep_pending:
+        stmt = stmt.where(DirectoryCleanupAudit.root_state != "root_cleanup_pending")
+    res = await db.execute(stmt)
+    deleted_count = int(res.rowcount or 0)
+    await db.commit()
+
+    rem_rows = list((await db.scalars(select(DirectoryCleanupAudit.id))).all())
+    return {
+        "ok": True,
+        "deleted_count": deleted_count,
+        "remaining_count": len(rem_rows),
+        "message": f"已清理 {deleted_count} 条已完成历史审计回执（不触碰网盘任何文件）",
     }

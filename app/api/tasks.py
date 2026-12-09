@@ -182,6 +182,21 @@ async def create_task(
 
 class DirectoryLedgerRefreshRequest(BaseModel):
     scope_root: str = ""
+    refresh_all_known: bool = False
+
+
+class EmptyShellPreviewRequest(BaseModel):
+    paths: list[str] = []
+
+
+class EmptyShellExecuteRequest(BaseModel):
+    plan_id: str
+    selected_paths: list[str] | None = None
+
+
+class ClearCleanupAuditsRequest(BaseModel):
+    scope_root: str = ""
+    keep_pending: bool = True
 
 
 @router.get("/audit/directory-ledger")
@@ -203,17 +218,86 @@ async def refresh_global_directory_ledger_endpoint(
     body: DirectoryLedgerRefreshRequest,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """直接读取 CD2 实时刷新指定源目录范围的顶层物理目录账本（R5/A10/A11）."""
-    from app.services.directory_ledger_service import refresh_live_directory_ledger
+    """直接读取 CD2 实时刷新指定源目录范围或全部已登记分类的顶层物理目录账本（R5/A10/A11）."""
+    from app.services.directory_ledger_service import (
+        refresh_all_known_directory_ledgers,
+        refresh_live_directory_ledger,
+    )
 
     settings = get_settings()
-    target_scope = body.scope_root or settings.source_root or ""
-    if not target_scope:
-        raise HTTPException(status_code=400, detail="请指定需要盘点的源目录路径")
+    norm_source_root = normalize_dir_path(settings.source_root) if settings.source_root else ""
+    req_scope = normalize_dir_path(body.scope_root) if body.scope_root else ""
+
+    if body.refresh_all_known or not req_scope or (norm_source_root and req_scope == norm_source_root):
+        try:
+            return await refresh_all_known_directory_ledgers(db)
+        except ValueError as exc:
+            if req_scope:
+                try:
+                    return await refresh_live_directory_ledger(db, scope_root=req_scope)
+                except ValueError as inner_exc:
+                    raise HTTPException(status_code=400, detail=str(inner_exc)) from inner_exc
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     try:
-        return await refresh_live_directory_ledger(db, scope_root=target_scope)
+        return await refresh_live_directory_ledger(db, scope_root=req_scope)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/audit/directory-ledger/inspect")
+async def inspect_directory_ledger_item(
+    path: str,
+) -> dict[str, Any]:
+    """实时只读透视单个实盘目录及其直接子目录内容（排查残壳/季仅附件/空目录）."""
+    from app.services.directory_ledger_service import inspect_directory_contents
+
+    try:
+        return await inspect_directory_contents(dir_path=path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"读取 CD2 目录内容失败: {exc}") from exc
+
+
+@router.post("/audit/directory-ledger/empty-shell/preview")
+async def preview_empty_shell_cleanup_endpoint(
+    body: EmptyShellPreviewRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """生成零视频空壳/纯空目录安全清理预览计划（含逐文件清单与硬保护拦截）."""
+    from app.services.directory_ledger_service import build_empty_shell_cleanup_preview
+
+    try:
+        return await build_empty_shell_cleanup_preview(db, paths=body.paths)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/audit/directory-ledger/empty-shell/execute")
+async def execute_empty_shell_cleanup_endpoint(
+    body: EmptyShellExecuteRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """按预览令牌执行零视频空壳/纯空目录的由内到外安全清理."""
+    from app.services.directory_ledger_service import execute_empty_shell_cleanup_plan
+
+    return await execute_empty_shell_cleanup_plan(
+        db, plan_id=body.plan_id, selected_paths=body.selected_paths
+    )
+
+
+@router.post("/audit/directory-ledger/audits/clear")
+async def clear_directory_cleanup_audits_endpoint(
+    body: ClearCleanupAuditsRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """清理已完成的历史目录清理审计回执（绝不删网盘文件，默认保留待收尾项）."""
+    from app.services.directory_ledger_service import clear_completed_cleanup_audits
+
+    return await clear_completed_cleanup_audits(
+        db, scope_root=body.scope_root, keep_pending=body.keep_pending
+    )
 
 
 @router.get("/audit/orphan-directory-groups")

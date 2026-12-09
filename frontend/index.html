@@ -580,6 +580,24 @@
     .dark .tr-toolbar-sep { border-inline-start-color: #334155; }
     @media (min-width: 640px) { .tr-toolbar-sep { display: inline-block; } }
     @media (forced-colors: active) { .tr-toolbar-sep { border-inline-start-color: ButtonText; } }
+    .mf-sr-only {
+      position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+      overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+    }
+    .ledger-chip-btn {
+      min-block-size: 1.75rem;
+      padding: 0.25rem 0.625rem;
+      font-size: 0.75rem;
+    }
+    .ledger-chip-btn.is-compact {
+      min-block-size: 1.625rem;
+      padding: 0.1875rem 0.5rem;
+      font-size: 11px;
+    }
+    @media (pointer: coarse) {
+      .ledger-chip-btn { min-block-size: 2.25rem; padding: 0.35rem 0.75rem; }
+      .ledger-chip-btn.is-compact { min-block-size: 2.125rem; }
+    }
   </style>
 </head>
 <body class="bg-slate-50 text-slate-800 dark:bg-[#0b0f19] dark:text-slate-100 min-h-screen flex flex-col antialiased selection:bg-indigo-500 selection:text-white">
@@ -698,6 +716,27 @@
         </div>
       </div>
 
+      <!-- 1.5 网盘实盘治理模块 (CloudDrive2 源库实盘目录核查、残壳清理与独立审计账本，删任务不丢失) -->
+      <div class="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
+        <h2 class="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center justify-between">
+          <span class="flex items-center gap-1.5">
+            <i class="fa-solid fa-hard-drive text-emerald-500" aria-hidden="true"></i>
+            网盘实盘治理
+          </span>
+          <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800">CD2 实盘</span>
+        </h2>
+
+        <div class="space-y-1 text-xs font-medium">
+          <button type="button" onclick="openDirectoryLedgerDialog(true)" id="nav-directory-ledger" class="w-full flex items-center justify-between px-3 py-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left group">
+            <span class="flex items-center gap-2">
+              <i class="fa-solid fa-folder-open text-slate-400 group-hover:text-emerald-500 text-xs" aria-hidden="true"></i>
+              <span>实盘目录与清理审计</span>
+            </span>
+            <span id="nav-directory-ledger-badge" class="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 font-mono">读取中</span>
+          </button>
+        </div>
+      </div>
+
       <!-- 2. MoviePilot 运维模块 (按需求追加：订阅清理、媒体整理修复、资源下载) -->
       <div class="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2">
         <h2 class="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400 flex items-center justify-between">
@@ -734,14 +773,6 @@
               <span>资源下载</span>
             </span>
             <span class="text-[10px] text-slate-400 font-normal">做种≥2 优选</span>
-          </button>
-          <!-- 选项 4: 独立实盘目录与清理审计账本（任务删除后仍可查阅） -->
-          <button type="button" onclick="openDirectoryLedgerDialog(true)" id="nav-directory-ledger" class="w-full flex items-center justify-between px-3 py-2 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition text-left group">
-            <span class="flex items-center gap-2">
-              <i class="fa-solid fa-folder-open text-slate-400 group-hover:text-emerald-500 text-xs"></i>
-              <span>实盘目录与清理审计</span>
-            </span>
-            <span class="text-[10px] text-slate-400 font-normal">独立账本</span>
           </button>
         </div>
       </div>
@@ -15587,7 +15618,8 @@
           checkAppVersion(),
           checkHealth(),
           api('/api/system/config/roots').then(r => { configRoots = r; }).catch(e => console.warn('加载配置根路径失败:', e)),
-          loadGapFillSitesRules(false)
+          loadGapFillSitesRules(false),
+          refreshDirectoryLedgerNavBadge()
         ]);
       } catch (e) {
         console.error('初始化握手失败:', e);
@@ -15599,15 +15631,62 @@
       }
     })();
 
-    // ── 14. 独立实盘物理目录账本、跨任务清理审计与剧根收尾预览控制器 (v2.6.12) ──
+    // ── 14. 独立实盘物理目录账本、跨任务清理审计与剧根/空壳收尾控制器 ──
+    const _LEDGER_ACTIONABLE_STATUSES = new Set([
+      'attachment_shell',
+      'nested_same_id',
+      'season_attachment_only',
+      'empty_dir',
+      'read_failed',
+    ]);
     let _ledgerState = {
       globalMode: false,
       scopeRoot: '',
-      filter: 'all',
+      filter: 'auto',
+      auditFilter: 'all',
       data: null,
       selectedShellPaths: new Set(),
       activePreviewPlan: null,
+      activeEmptyShellPlan: null,
+      inspectedByPath: {},
     };
+
+    function _announceLedgerStatus(msg) {
+      const el = document.getElementById('ledgerActionStatus');
+      if (el) el.textContent = String(msg || '');
+    }
+
+    function _updateDirectoryLedgerNavBadgeFromData(data) {
+      const badge = document.getElementById('nav-directory-ledger-badge');
+      if (!badge || !data) return;
+      const c = data.counts || {};
+      const totalDirs = Number(c.top_level_dir_count || 0);
+      const actionable = Number(
+        data.total_actionable_count != null
+          ? data.total_actionable_count
+          : (Number(data.actionable_count || 0) + Number(data.pending_root_audit_count || 0))
+      );
+      if (actionable > 0) {
+        badge.className = 'text-[10px] px-1.5 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-400 border border-amber-200 dark:border-amber-800 font-mono';
+        badge.textContent = `${actionable}项待处理`;
+      } else if (totalDirs > 0) {
+        badge.className = 'text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 font-mono';
+        badge.textContent = `${totalDirs}目录正常`;
+      } else {
+        badge.className = 'text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700 font-mono';
+        badge.textContent = '待盘点';
+      }
+    }
+
+    async function refreshDirectoryLedgerNavBadge() {
+      try {
+        const data = await api('/api/tasks/audit/directory-ledger');
+        _updateDirectoryLedgerNavBadgeFromData(data);
+      } catch (e) {
+        const badge = document.getElementById('nav-directory-ledger-badge');
+        if (badge && badge.textContent === '读取中') badge.textContent = '独立账本';
+      }
+    }
 
     function _ensureLedgerLightDismissFallback() {
       const dialog = document.getElementById('directoryLedgerDialog');
@@ -15628,19 +15707,54 @@
       }
     }
 
-    async function openDirectoryLedgerDialog(forceGlobal = false, initialFilter = 'all') {
+    function _installLedgerToolbarFocusFallback() {
+      const bar = document.getElementById('ledgerFilterToolbar');
+      if (!bar || bar._rovingBound || ('focusGroup' in HTMLElement.prototype)) return;
+      bar._rovingBound = true;
+      const getItems = () => Array.from(bar.querySelectorAll('button:not([disabled])'));
+      const syncInitialTabindex = () => {
+        const items = getItems();
+        const activeIdx = Math.max(0, items.findIndex(b => b.getAttribute('aria-pressed') === 'true'));
+        items.forEach((b, i) => { b.tabIndex = i === activeIdx ? 0 : -1; });
+      };
+      syncInitialTabindex();
+      bar.addEventListener('focusin', ({ target }) => {
+        const items = getItems();
+        if (items.includes(target)) items.forEach(b => { b.tabIndex = b === target ? 0 : -1; });
+      });
+      bar.addEventListener('keydown', (e) => {
+        const items = getItems();
+        const idx = items.indexOf(document.activeElement);
+        if (idx < 0 || !items.length) return;
+        const rtl = getComputedStyle(bar).direction === 'rtl';
+        let nextIdx = -1;
+        if (e.key === 'ArrowRight') nextIdx = (idx + (rtl ? -1 : 1) + items.length) % items.length;
+        else if (e.key === 'ArrowLeft') nextIdx = (idx + (rtl ? 1 : -1) + items.length) % items.length;
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = items.length - 1;
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          items.forEach((b, i) => { b.tabIndex = i === nextIdx ? 0 : -1; });
+          items[nextIdx].focus();
+        }
+      });
+    }
+
+    async function openDirectoryLedgerDialog(forceGlobal = false, initialFilter = '') {
       _ensureLedgerLightDismissFallback();
       const dialog = document.getElementById('directoryLedgerDialog');
       if (!dialog) return;
       _ledgerState.globalMode = Boolean(forceGlobal || !currentTaskId);
-      _ledgerState.filter = initialFilter || 'all';
+      _ledgerState.filter = initialFilter || 'auto';
+      _ledgerState.auditFilter = 'all';
       _ledgerState.activePreviewPlan = null;
+      _ledgerState.activeEmptyShellPlan = null;
       _ledgerState.selectedShellPaths = new Set();
+      _ledgerState.inspectedByPath = {};
 
       const curTask = currentTaskId ? taskList.find(t => t.id === currentTaskId) : null;
-      _ledgerState.scopeRoot = (!forceGlobal && curTask && curTask.path)
-        ? curTask.path
-        : ((typeof configRoots !== 'undefined' && configRoots && configRoots.source_root) || '');
+      // 全局模式默认聚合全部已盘点范围（空字符串），不再填总根避免误做等值过滤导致全屏为 0
+      _ledgerState.scopeRoot = (!forceGlobal && curTask && curTask.path) ? curTask.path : '';
 
       const scopeInput = document.getElementById('ledgerScopeInput');
       if (scopeInput) scopeInput.value = _ledgerState.scopeRoot || '';
@@ -15649,11 +15763,24 @@
       await reloadDirectoryLedgerData();
     }
 
+    async function selectLedgerScope(scopeRoot) {
+      const val = String(scopeRoot || '').trim();
+      _ledgerState.scopeRoot = val;
+      _ledgerState.globalMode = !val || !currentTaskId || val !== (taskList.find(t => t.id === currentTaskId)?.path || '');
+      _ledgerState.selectedShellPaths = new Set();
+      _ledgerState.activePreviewPlan = null;
+      _ledgerState.activeEmptyShellPlan = null;
+      _ledgerState.inspectedByPath = {};
+      const scopeInput = document.getElementById('ledgerScopeInput');
+      if (scopeInput) scopeInput.value = val;
+      await reloadDirectoryLedgerData();
+    }
+
     async function reloadDirectoryLedgerData() {
       const bodyEl = document.getElementById('directoryLedgerBody');
       if (bodyEl) bodyEl.innerHTML = '<div class="py-8 text-center text-xs text-slate-400"><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>正在读取实盘目录账本与清理审计记录...</div>';
       try {
-        const scopeVal = (document.getElementById('ledgerScopeInput')?.value || _ledgerState.scopeRoot || '').trim();
+        const scopeVal = (document.getElementById('ledgerScopeInput')?.value || '').trim();
         _ledgerState.scopeRoot = scopeVal;
         let data;
         if (!_ledgerState.globalMode && currentTaskId && (!scopeVal || scopeVal === (taskList.find(t => t.id === currentTaskId)?.path || ''))) {
@@ -15663,6 +15790,10 @@
           data = await api(`/api/tasks/audit/directory-ledger${qs}`);
         }
         _ledgerState.data = data;
+        if (_ledgerState.filter === 'auto') {
+          _ledgerState.filter = Number(data.actionable_count || 0) > 0 ? 'actionable' : 'all';
+        }
+        if (!scopeVal) _updateDirectoryLedgerNavBadgeFromData(data);
         renderDirectoryLedgerContent();
       } catch (err) {
         if (bodyEl) bodyEl.innerHTML = `<div class="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 text-xs">读取实盘账本失败：${escapeHtml(err.message || String(err))}</div>`;
@@ -15671,25 +15802,45 @@
 
     async function refreshDirectoryLedgerLive() {
       const btn = document.getElementById('refreshLedgerLiveBtn');
-      const scopeVal = (document.getElementById('ledgerScopeInput')?.value || _ledgerState.scopeRoot || '').trim();
-      if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin text-xs"></i><span>正在强读 CD2...</span>'; }
+      const scopeVal = (document.getElementById('ledgerScopeInput')?.value || '').trim();
+      const configuredRoot = (typeof configRoots !== 'undefined' && configRoots && configRoots.source_root) || '';
+      const isAggregateRefresh = !scopeVal || (configuredRoot && scopeVal.replace(/\/+$/, '') === configuredRoot.replace(/\/+$/, ''));
+      if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin text-xs"></i><span>${isAggregateRefresh ? '正在刷新各分类...' : '正在强读 CD2...'}</span>`;
+      }
       try {
         let data;
-        if (!_ledgerState.globalMode && currentTaskId && (!scopeVal || scopeVal === (taskList.find(t => t.id === currentTaskId)?.path || ''))) {
+        if (!_ledgerState.globalMode && currentTaskId && scopeVal && scopeVal === (taskList.find(t => t.id === currentTaskId)?.path || '')) {
           data = await api(`/api/tasks/${currentTaskId}/directory-ledger/refresh`, { method: 'POST' });
           await loadTasks();
           if (currentTaskId) updateTaskDetailHeader(currentTaskId);
         } else {
           data = await api('/api/tasks/audit/directory-ledger/refresh', {
             method: 'POST',
-            body: JSON.stringify({ scope_root: scopeVal }),
+            body: JSON.stringify({
+              scope_root: isAggregateRefresh ? '' : scopeVal,
+              refresh_all_known: isAggregateRefresh,
+            }),
           });
         }
         _ledgerState.data = data;
         _ledgerState.activePreviewPlan = null;
+        _ledgerState.activeEmptyShellPlan = null;
+        _ledgerState.inspectedByPath = {};
+        if (!scopeVal || isAggregateRefresh) _updateDirectoryLedgerNavBadgeFromData(data);
         renderDirectoryLedgerContent();
+        const refreshedCnt = Array.isArray(data.refreshed_scopes) ? data.refreshed_scopes.filter(x => x.ok).length : 1;
+        const msg = isAggregateRefresh
+          ? `已实时强读刷新 ${refreshedCnt} 个已登记分类的实盘目录`
+          : `已实时强读刷新目录：${scopeVal}`;
+        _announceLedgerStatus(msg);
+        if (typeof showToast === 'function') showToast(msg, 'success');
       } catch (err) {
-        alert(`实时强读 CD2 盘点失败：${err.message || String(err)}`);
+        const msg = `实时强读 CD2 盘点失败：${err.message || String(err)}`;
+        _announceLedgerStatus(msg);
+        if (typeof showToast === 'function') showToast(msg, 'error', 6000);
+        else alert(msg);
       } finally {
         if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fa-solid fa-rotate text-xs"></i><span>实时强读 CD2 盘点</span>'; }
       }
@@ -15700,11 +15851,18 @@
       renderDirectoryLedgerContent();
     }
 
+    function setLedgerAuditFilter(filterKey) {
+      _ledgerState.auditFilter = filterKey || 'all';
+      renderDirectoryLedgerContent();
+    }
+
     function toggleLedgerShellCheck(path, checked) {
       if (checked) _ledgerState.selectedShellPaths.add(path);
       else _ledgerState.selectedShellPaths.delete(path);
       const cntEl = document.getElementById('ledgerSelectedShellCount');
       if (cntEl) cntEl.textContent = String(_ledgerState.selectedShellPaths.size);
+      const emptyCntEl = document.getElementById('ledgerSelectedEmptyCount');
+      if (emptyCntEl) emptyCntEl.textContent = String(_ledgerState.selectedShellPaths.size);
     }
 
     function selectAllArchiveMatchedShells() {
@@ -15714,6 +15872,36 @@
           .filter(it => (it.ledger_status === 'attachment_shell' && it.archive_matched) || it.ledger_status === 'nested_same_id')
           .map(it => it.path)
       );
+      _announceLedgerStatus(`已勾选 ${_ledgerState.selectedShellPaths.size} 个归档匹配外壳与同ID嵌套目录`);
+      renderDirectoryLedgerContent();
+    }
+
+    function selectAllCleanableEmptyShells() {
+      const items = (_ledgerState.data && _ledgerState.data.items) || [];
+      _ledgerState.selectedShellPaths = new Set(
+        items
+          .filter(it => it.ledger_status === 'empty_dir' || it.ledger_status === 'season_attachment_only' || (it.ledger_status === 'attachment_shell' && !it.archive_matched))
+          .map(it => it.path)
+      );
+      _announceLedgerStatus(`已勾选 ${_ledgerState.selectedShellPaths.size} 个纯空目录或无视频残壳`);
+      renderDirectoryLedgerContent();
+    }
+
+    async function inspectLedgerDirectory(dirPath) {
+      if (!dirPath) return;
+      _ledgerState.inspectedByPath[dirPath] = { loading: true };
+      renderDirectoryLedgerContent();
+      try {
+        const res = await api(`/api/tasks/audit/directory-ledger/inspect?path=${encodeURIComponent(dirPath)}`);
+        _ledgerState.inspectedByPath[dirPath] = { loading: false, data: res };
+      } catch (err) {
+        _ledgerState.inspectedByPath[dirPath] = { loading: false, error: err.message || String(err) };
+      }
+      renderDirectoryLedgerContent();
+    }
+
+    function closeLedgerDirectoryInspect(dirPath) {
+      delete _ledgerState.inspectedByPath[dirPath];
       renderDirectoryLedgerContent();
     }
 
@@ -15726,6 +15914,7 @@
           method: 'POST',
           body: JSON.stringify({ task_id: currentTaskId || null, season_record_ids: [recordId] }),
         });
+        _ledgerState.activeEmptyShellPlan = null;
         _ledgerState.activePreviewPlan = prev;
         renderShowRootPreviewZone();
       } catch (err) {
@@ -15735,7 +15924,11 @@
 
     async function previewSelectedLedgerShells() {
       const paths = Array.from(_ledgerState.selectedShellPaths);
-      if (!paths.length) { alert('请先勾选需要生成剧根收尾预览的无视频外壳或同ID嵌套目录'); return; }
+      if (!paths.length) {
+        const msg = '请先勾选需要生成归档剧根收尾预览的无视频外壳或同ID嵌套目录';
+        if (typeof showToast === 'function') showToast(msg, 'warning'); else alert(msg);
+        return;
+      }
       const zone = document.getElementById('directoryLedgerPreviewZone');
       if (zone) zone.innerHTML = '<div class="p-3 rounded-xl bg-purple-50 dark:bg-purple-950/30 text-xs text-purple-700 dark:text-purple-300"><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>正在逐项强读源端与归档库生成剧根级收尾预览...</div>';
       try {
@@ -15743,10 +15936,130 @@
           method: 'POST',
           body: JSON.stringify({ task_id: currentTaskId || null, show_paths: paths }),
         });
+        _ledgerState.activeEmptyShellPlan = null;
         _ledgerState.activePreviewPlan = prev;
         renderShowRootPreviewZone();
       } catch (err) {
         if (zone) zone.innerHTML = `<div class="p-3 rounded-xl bg-rose-50 text-xs text-rose-600">预览生成失败：${escapeHtml(err.message || String(err))}</div>`;
+      }
+    }
+
+    async function previewEmptyShellCleanup(overridePaths = null) {
+      const paths = Array.isArray(overridePaths) && overridePaths.length
+        ? overridePaths
+        : Array.from(_ledgerState.selectedShellPaths);
+      if (!paths.length) {
+        const msg = '请先勾选需要清理的纯空目录或无视频残壳（季仅附件 / 空目录 / 未匹配外壳）';
+        if (typeof showToast === 'function') showToast(msg, 'warning'); else alert(msg);
+        return;
+      }
+      const zone = document.getElementById('directoryLedgerPreviewZone');
+      if (zone) zone.innerHTML = '<div class="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-800 dark:text-amber-300"><i class="fa-solid fa-spinner fa-spin mr-1.5"></i>正在强读 CD2 逐层校验零视频/零字幕/零活跃下载，生成空壳清理预览...</div>';
+      try {
+        const prev = await api('/api/tasks/audit/directory-ledger/empty-shell/preview', {
+          method: 'POST',
+          body: JSON.stringify({ paths }),
+        });
+        _ledgerState.activePreviewPlan = null;
+        _ledgerState.activeEmptyShellPlan = prev;
+        renderEmptyShellPreviewZone();
+      } catch (err) {
+        if (zone) zone.innerHTML = `<div class="p-3 rounded-xl bg-rose-50 text-xs text-rose-600">空壳清理预览失败：${escapeHtml(err.message || String(err))}</div>`;
+      }
+    }
+
+    function renderEmptyShellPreviewZone() {
+      const zone = document.getElementById('directoryLedgerPreviewZone');
+      if (!zone) return;
+      const p = _ledgerState.activeEmptyShellPlan;
+      if (!p) { zone.innerHTML = ''; return; }
+      const items = p.items || [];
+      const rowsHtml = items.map(it => {
+        const files = it.files_to_delete || [];
+        const arc = it.archive_peer || {};
+        const arcNote = arc.matched
+          ? `<span class="text-emerald-700 dark:text-emerald-300">归档库已存在对应目录（${arc.video_count || 0} 个视频）</span>`
+          : `<span class="text-amber-700 dark:text-amber-300">归档库未见同名作品（因源目录零视频、零字幕允许单独清残壳）</span>`;
+        const filePreview = files.length
+          ? `<div class="text-[11px] text-slate-600 dark:text-slate-300 font-mono break-all">待删刮削/垃圾文件 (${files.length})：${escapeHtml(files.slice(0, 8).map(f => f.rel_path || f.name).join('、'))}${files.length > 8 ? ` 等共 ${files.length} 项` : ''}</div>`
+          : '<div class="text-[11px] text-slate-600 dark:text-slate-300">零文件纯空目录（含空季目录），无任何媒体文件</div>';
+        return `
+          <div class="p-3 rounded-xl border ${it.executable ? 'border-amber-200 dark:border-amber-800 bg-amber-50/50 dark:bg-amber-950/20' : 'border-rose-200 dark:border-rose-900 bg-rose-50/50 dark:bg-rose-950/20'} space-y-1 text-xs">
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <span class="font-bold text-slate-900 dark:text-white">${escapeHtml(it.name || it.path)}</span>
+              <span class="px-2 py-0.5 rounded text-[11px] font-semibold ${it.executable ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' : 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'}">${it.executable ? (it.shell_kind === 'pure_empty' ? '纯空目录 · 可安全清除' : '纯刮削残壳 · 可安全清除') : '硬保护阻断'}</span>
+            </div>
+            <div class="font-mono text-[11px] text-slate-500 break-all">${escapeHtml(it.path)}</div>
+            <div class="text-[11px]">• ${arcNote}</div>
+            ${it.executable
+              ? filePreview
+              : `<div class="text-[11px] text-rose-600 dark:text-rose-400 font-semibold">✗ 阻断原因：${escapeHtml(it.block_reason || '受保护不可清理')}</div>`}
+          </div>
+        `;
+      }).join('');
+
+      zone.innerHTML = `
+        <div class="p-3.5 rounded-2xl border border-amber-300 dark:border-amber-800 bg-white dark:bg-slate-900 space-y-2.5">
+          <div class="flex items-center justify-between flex-wrap gap-2">
+            <div class="text-xs font-bold text-amber-800 dark:text-amber-300"><i class="fa-solid fa-broom mr-1"></i>${escapeHtml(p.message || '空壳安全清理预览')}</div>
+            <div class="flex items-center gap-2">
+              <button type="button" onclick="_ledgerState.activeEmptyShellPlan=null;renderEmptyShellPreviewZone()" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">取消预览</button>
+              ${p.plan_id && p.executable_count > 0 ? `
+                <button type="button" onclick="executeConfirmedEmptyShellCleanup('${escapeJsAttr(p.plan_id)}')" id="execEmptyShellPlanBtn" class="px-3.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition cursor-pointer">
+                  确认清理已核验空壳 (${p.executable_count} 个)
+                </button>
+              ` : ''}
+            </div>
+          </div>
+          <div class="space-y-2 max-h-60 overflow-y-auto pr-1">${rowsHtml}</div>
+        </div>
+      `;
+    }
+
+    async function executeConfirmedEmptyShellCleanup(planId) {
+      if (!planId) return;
+      if (!confirm('确认按预览清单由内到外删除已核验的零视频空目录 / 纯刮削残壳吗？（执行前会再次强读校验，如发现新写入视频/字幕将自动阻断）')) return;
+      const btn = document.getElementById('execEmptyShellPlanBtn');
+      if (btn) { btn.disabled = true; btn.textContent = '正在复查并由内到外清理...'; }
+      try {
+        const res = await api('/api/tasks/audit/directory-ledger/empty-shell/execute', {
+          method: 'POST',
+          body: JSON.stringify({ plan_id: planId }),
+        });
+        const msg = res.message || '空壳清理执行完毕';
+        _announceLedgerStatus(msg);
+        if (typeof showToast === 'function') showToast(msg, res.ok ? 'success' : 'warning', 5500);
+        else alert(msg);
+        _ledgerState.activeEmptyShellPlan = null;
+        _ledgerState.selectedShellPaths = new Set();
+        _ledgerState.inspectedByPath = {};
+        await reloadDirectoryLedgerData();
+        await refreshDirectoryLedgerNavBadge();
+      } catch (err) {
+        const msg = `执行空壳清理失败：${err.message || String(err)}`;
+        _announceLedgerStatus(msg);
+        if (typeof showToast === 'function') showToast(msg, 'error', 6000);
+        else alert(msg);
+        if (btn) { btn.disabled = false; btn.textContent = '重试执行'; }
+      }
+    }
+
+    async function clearCompletedLedgerAudits() {
+      const scopeVal = (_ledgerState.scopeRoot || '').trim();
+      const scopeDesc = scopeVal ? `目录范围「${scopeVal}」下` : '全部';
+      if (!confirm(`确认清除${scopeDesc}已完成的历史审计回执（外层已清理 / 预期保留）吗？\n\n仅清除 MediaFlow 本地历史回执，保留「外层待收尾」项，绝不删除任何网盘目录或文件。`)) return;
+      try {
+        const res = await api('/api/tasks/audit/directory-ledger/audits/clear', {
+          method: 'POST',
+          body: JSON.stringify({ scope_root: scopeVal, keep_pending: true }),
+        });
+        const msg = res.message || '已完成历史回执已清理';
+        _announceLedgerStatus(msg);
+        if (typeof showToast === 'function') showToast(msg, 'success');
+        await reloadDirectoryLedgerData();
+      } catch (err) {
+        const msg = `清除历史回执失败：${err.message || String(err)}`;
+        if (typeof showToast === 'function') showToast(msg, 'error', 6000);
       }
     }
 
@@ -15786,11 +16099,14 @@
         <div class="p-3.5 rounded-2xl border border-purple-300 dark:border-purple-800 bg-white dark:bg-slate-900 space-y-2.5">
           <div class="flex items-center justify-between flex-wrap gap-2">
             <div class="text-xs font-bold text-purple-700 dark:text-purple-300"><i class="fa-solid fa-shield-halved mr-1"></i>${escapeHtml(p.message || '剧根收尾预览')}</div>
-            ${p.plan_id && p.executable_count > 0 ? `
-              <button type="button" onclick="executeConfirmedShowRootCleanup('${escapeJsAttr(p.plan_id)}')" id="execShowRootPlanBtn" class="px-3.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-sm transition cursor-pointer">
-                确认执行已核验剧根收尾 (${p.executable_count} 个)
-              </button>
-            ` : ''}
+            <div class="flex items-center gap-2">
+              <button type="button" onclick="_ledgerState.activePreviewPlan=null;renderShowRootPreviewZone()" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">取消预览</button>
+              ${p.plan_id && p.executable_count > 0 ? `
+                <button type="button" onclick="executeConfirmedShowRootCleanup('${escapeJsAttr(p.plan_id)}')" id="execShowRootPlanBtn" class="px-3.5 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-sm transition cursor-pointer">
+                  确认执行已核验剧根收尾 (${p.executable_count} 个)
+                </button>
+              ` : ''}
+            </div>
           </div>
           <div class="space-y-2 max-h-60 overflow-y-auto pr-1">${rowsHtml}</div>
         </div>
@@ -15806,10 +16122,14 @@
           method: 'POST',
           body: JSON.stringify({ plan_id: planId }),
         });
-        alert(res.message || '剧根收尾执行完毕');
+        const msg = res.message || '剧根收尾执行完毕';
+        _announceLedgerStatus(msg);
+        if (typeof showToast === 'function') showToast(msg, 'success', 5500);
+        else alert(msg);
         _ledgerState.activePreviewPlan = null;
         _ledgerState.selectedShellPaths = new Set();
         await reloadDirectoryLedgerData();
+        await refreshDirectoryLedgerNavBadge();
         if (currentTaskId) {
           const t = taskList.find(x => x.id === currentTaskId);
           if (t) t._seasonsLoaded = false;
@@ -15817,9 +16137,62 @@
           await selectTask(currentTaskId);
         }
       } catch (err) {
-        alert(`执行剧根收尾失败：${err.message || String(err)}`);
+        const msg = `执行剧根收尾失败：${err.message || String(err)}`;
+        _announceLedgerStatus(msg);
+        if (typeof showToast === 'function') showToast(msg, 'error', 6000);
+        else alert(msg);
         if (btn) { btn.disabled = false; btn.textContent = '重试执行'; }
       }
+    }
+
+    function _renderInspectDetailPanel(dirPath) {
+      const st = _ledgerState.inspectedByPath[dirPath];
+      if (!st) return '';
+      if (st.loading) {
+        return '<div class="mt-2 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-500"><i class="fa-solid fa-spinner fa-spin mr-1"></i>正在实时读取 CD2 目录内容...</div>';
+      }
+      if (st.error) {
+        return `<div class="mt-2 p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-[11px] text-rose-600 dark:text-rose-300 flex items-center justify-between gap-2"><span>读取目录失败：${escapeHtml(st.error)}</span><button type="button" onclick="closeLedgerDirectoryInspect('${escapeJsAttr(dirPath)}')" class="underline cursor-pointer">收起</button></div>`;
+      }
+      const d = st.data || {};
+      const sum = d.summary || {};
+      const arc = d.archive_peer || {};
+      const entries = d.entries || [];
+      const kindBadge = (k) => {
+        if (k === 'video') return '<span class="px-1 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-[10px]">视频</span>';
+        if (k === 'subtitle') return '<span class="px-1 py-0.5 rounded bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300 text-[10px]">字幕</span>';
+        if (k === 'active_download') return '<span class="px-1 py-0.5 rounded bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 text-[10px]">下载中</span>';
+        if (k === 'scrape_asset') return '<span class="px-1 py-0.5 rounded bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300 text-[10px]">刮削</span>';
+        if (k === 'other') return '<span class="px-1 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 text-[10px]">其他</span>';
+        return '';
+      };
+      const entryLines = entries.length === 0
+        ? '<div class="text-slate-400">（目录为空，无任何文件或子目录）</div>'
+        : entries.map(ent => {
+            if (ent.is_dir) {
+              const kids = ent.children || [];
+              const kidsHtml = ent.error
+                ? `<div class="pl-4 text-rose-500">读取失败：${escapeHtml(ent.error)}</div>`
+                : (kids.length === 0
+                    ? '<div class="pl-4 text-slate-400">（空子目录）</div>'
+                    : `<div class="pl-4 space-y-0.5">${kids.slice(0, 15).map(k => `<div class="flex items-center gap-1.5 flex-wrap">${kindBadge(k.kind)}<span class="font-mono break-all">${escapeHtml(k.name)}</span></div>`).join('')}${kids.length > 15 ? `<div class="text-slate-400">...共 ${kids.length} 项</div>` : ''}</div>`);
+              return `<div class="space-y-0.5"><div class="font-mono font-semibold text-slate-700 dark:text-slate-200"><i class="fa-regular fa-folder mr-1 text-amber-500"></i>${escapeHtml(ent.name)}/ (${kids.length})</div>${kidsHtml}</div>`;
+            }
+            return `<div class="flex items-center gap-1.5 flex-wrap">${kindBadge(ent.kind)}<span class="font-mono break-all">${escapeHtml(ent.name)}</span></div>`;
+          }).join('');
+
+      return `
+        <div class="mt-2 p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-[11px] space-y-1.5">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="font-semibold text-slate-700 dark:text-slate-200">
+              实盘内容：子目录 ${sum.subdir_count || 0} · 视频 ${sum.video_count || 0} · 字幕 ${sum.subtitle_count || 0} · 刮削 ${sum.scrape_asset_count || 0} · 其他 ${sum.other_file_count || 0}
+              ${arc.matched ? ` · <span class="text-emerald-600 dark:text-emerald-400">归档已有(${arc.video_count || 0}视频)</span>` : ' · <span class="text-amber-600 dark:text-amber-400">归档未见同名</span>'}
+            </div>
+            <button type="button" onclick="closeLedgerDirectoryInspect('${escapeJsAttr(dirPath)}')" class="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 underline cursor-pointer">收起</button>
+          </div>
+          <div class="max-h-36 overflow-y-auto space-y-1 pr-1">${entryLines}</div>
+        </div>
+      `;
     }
 
     function renderDirectoryLedgerContent() {
@@ -15829,8 +16202,15 @@
       const c = d.counts || {};
       const allItems = d.items || [];
       const audits = d.audits || [];
-      const f = _ledgerState.filter || 'all';
-      const filtered = f === 'all' ? allItems : allItems.filter(it => it.ledger_status === f);
+      const scopes = d.available_scopes || [];
+      const actionableCount = Number(d.actionable_count || 0);
+      const pendingAuditCount = Number(d.pending_root_audit_count || 0);
+      const f = _ledgerState.filter === 'auto' ? (actionableCount > 0 ? 'actionable' : 'all') : (_ledgerState.filter || 'all');
+      const filtered = f === 'all'
+        ? allItems
+        : (f === 'actionable'
+            ? allItems.filter(it => _LEDGER_ACTIONABLE_STATUSES.has(it.ledger_status))
+            : allItems.filter(it => it.ledger_status === f));
 
       const statusMeta = {
         managed: { label: '仍有视频 · 已纳管', cls: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300' },
@@ -15843,87 +16223,173 @@
         category_container: { label: '子分类容器', cls: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300' },
       };
 
-      const filterBtns = [
-        ['all', `全部顶层 (${c.top_level_dir_count || 0})`],
-        ['attachment_shell', `纯附件外壳 (${c.attachment_shell_count || 0})`],
-        ['nested_same_id', `同ID嵌套 (${c.nested_same_id_count || 0})`],
-        ['season_attachment_only', `季仅附件 (${c.season_attachment_only_count || 0})`],
-        ['read_failed', `读取失败 (${c.read_failed_count || 0})`],
-        ['managed', `仍有视频 (${c.managed_with_video_count || 0})`],
-      ].map(([k, lbl]) => `<button type="button" onclick="setLedgerFilter('${k}')" class="px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${f === k ? 'bg-indigo-600 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200'}">${lbl}</button>`).join('');
+      const curScope = (_ledgerState.scopeRoot || '').trim();
+      const scopeChipsHtml = scopes.length > 0 ? `
+        <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span class="text-slate-500 dark:text-slate-400 font-semibold mr-0.5">已盘点分类：</span>
+          <button type="button" onclick="selectLedgerScope('')" aria-pressed="${curScope === '' ? 'true' : 'false'}" class="sub-quick-btn ledger-chip-btn is-compact">
+            <span>全部已盘点</span>
+            <span class="sub-quick-badge">${scopes.reduce((s, x) => s + Number(x.total_dirs || 0), 0)}</span>
+          </button>
+          ${scopes.map(sc => {
+            const active = curScope === sc.scope_root;
+            const actTag = Number(sc.actionable_count || 0) > 0
+              ? ` · <span class="text-amber-600 dark:text-amber-400 font-bold">${sc.actionable_count}异常</span>`
+              : '';
+            return `<button type="button" onclick="selectLedgerScope('${escapeJsAttr(sc.scope_root)}')" aria-pressed="${active ? 'true' : 'false'}" class="sub-quick-btn ledger-chip-btn is-compact">
+              <span>${escapeHtml(sc.label || sc.scope_root)}</span>
+              <span class="sub-quick-badge">${sc.total_dirs}${actTag}</span>
+            </button>`;
+          }).join('')}
+        </div>
+      ` : '';
+
+      const filterDefs = [
+        ['actionable', '待处理异常', actionableCount, 'amber'],
+        ['all', '全部顶层', c.top_level_dir_count || 0, ''],
+        ['attachment_shell', '纯附件外壳', c.attachment_shell_count || 0, ''],
+        ['nested_same_id', '同ID嵌套', c.nested_same_id_count || 0, ''],
+        ['season_attachment_only', '季仅附件', c.season_attachment_only_count || 0, ''],
+        ['empty_dir', '纯空目录', c.empty_dir_count || 0, ''],
+        ['read_failed', '读取失败', c.read_failed_count || 0, ''],
+        ['managed', '仍有视频', c.managed_with_video_count || 0, 'emerald'],
+      ];
+      const filterBtns = filterDefs.map(([k, lbl, cnt, tone]) => {
+        const pressed = f === k ? 'true' : 'false';
+        const toneAttr = tone ? ` data-tone="${tone}"` : '';
+        return `<button type="button" onclick="setLedgerFilter('${k}')" aria-pressed="${pressed}"${toneAttr} class="sub-quick-btn ledger-chip-btn"><span>${lbl}</span><span class="sub-quick-badge">${cnt}</span></button>`;
+      }).join('');
 
       const rowsHtml = filtered.length === 0
-        ? '<div class="py-6 text-center text-xs text-slate-400">当前筛选下无顶层物理目录记录（可点击右上角「实时强读 CD2 盘点」从网盘拉取最新清单）</div>'
-        : filtered.slice(0, 260).map(it => {
+        ? `<div class="py-6 text-center text-xs text-slate-400">${f === 'actionable' ? '当前范围实盘目录很干净，无残留空壳、嵌套或读取失败异常！' : '当前筛选下无顶层物理目录记录（可在上方选择具体分类并点击「实时强读 CD2 盘点」拉取最新清单）'}</div>`
+        : filtered.slice(0, 260).map((it, idx) => {
             const sm = statusMeta[it.ledger_status] || { label: it.ledger_status, cls: 'bg-slate-100 text-slate-600' };
-            const canSelectShell = it.ledger_status === 'attachment_shell' || it.ledger_status === 'nested_same_id';
+            const isArchiveShell = (it.ledger_status === 'attachment_shell' && it.archive_matched) || it.ledger_status === 'nested_same_id';
+            const isEmptyCleanable = it.ledger_status === 'empty_dir' || it.ledger_status === 'season_attachment_only' || (it.ledger_status === 'attachment_shell' && !it.archive_matched);
+            const canSelect = isArchiveShell || isEmptyCleanable;
             const checked = _ledgerState.selectedShellPaths.has(it.path) ? 'checked' : '';
+            const chkId = `ledgerItemChk-${idx}`;
             const arcBadge = it.ledger_status === 'attachment_shell'
               ? (it.archive_matched
                   ? '<span class="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-[10px] border border-emerald-200 dark:border-emerald-800">同分类归档已有视频(候选)</span>'
-                  : '<span class="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950 text-amber-700 dark:text-amber-300 text-[10px] border border-amber-200 dark:border-amber-800">同分类归档未匹配(保留核实)</span>')
+                  : '<span class="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950 text-amber-700 dark:text-amber-300 text-[10px] border border-amber-200 dark:border-amber-800">同分类归档未匹配(可核查清残壳)</span>')
+              : '';
+            const scopeTag = (!curScope && it.scope_root)
+              ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-[10px] font-mono">${escapeHtml(it.scope_root.replace(d.source_root || '', '').replace(/^\/+/, '') || it.scope_root)}</span>`
+              : '';
+            const cd2Btn = (typeof renderCd2DirJumpBtn === 'function')
+              ? renderCd2DirJumpBtn(it.path, '直达 CD2')
+              : '';
+            const inspectBtn = `<button type="button" onclick="inspectLedgerDirectory('${escapeJsAttr(it.path)}')" class="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-[11px] font-medium cursor-pointer">查看内容</button>`;
+            const singleCleanBtn = isEmptyCleanable
+              ? `<button type="button" onclick="previewEmptyShellCleanup(['${escapeJsAttr(it.path)}'])" class="px-2 py-0.5 rounded-md border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/60 hover:bg-amber-100 text-amber-800 dark:text-amber-300 text-[11px] font-semibold cursor-pointer">预览清残壳</button>`
               : '';
             return `
-              <div class="p-2.5 rounded-xl border border-slate-200/80 dark:border-slate-800 flex items-start justify-between gap-3 text-xs">
-                <div class="flex items-start gap-2.5 min-w-0">
-                  ${canSelectShell ? `<input type="checkbox" ${checked} onchange="toggleLedgerShellCheck('${escapeJsAttr(it.path)}', this.checked)" class="mt-0.5 w-4 h-4 rounded accent-purple-600 cursor-pointer">` : '<span class="w-4 inline-block"></span>'}
-                  <div class="min-w-0 space-y-0.5">
-                    <div class="flex items-center gap-1.5 flex-wrap">
-                      <span class="font-semibold text-slate-900 dark:text-white break-all">${escapeHtml(it.name)}</span>
-                      <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold ${sm.cls}">${sm.label}</span>
-                      ${arcBadge}
-                      ${it.cd2_id ? `<span class="text-[10px] text-slate-400 font-mono">CD2:${escapeHtml(String(it.cd2_id).slice(0, 10))}</span>` : ''}
+              <div class="p-2.5 rounded-xl border border-slate-200/80 dark:border-slate-800 space-y-1 text-xs">
+                <div class="flex items-start justify-between gap-3">
+                  <div class="flex items-start gap-2.5 min-w-0">
+                    ${canSelect ? `<input id="${chkId}" type="checkbox" ${checked} onchange="toggleLedgerShellCheck('${escapeJsAttr(it.path)}', this.checked)" aria-label="勾选 ${escapeHtml(it.name)}" class="mt-0.5 w-4 h-4 rounded accent-purple-600 cursor-pointer">` : '<span class="w-4 inline-block"></span>'}
+                    <div class="min-w-0 space-y-0.5">
+                      <div class="flex items-center gap-1.5 flex-wrap">
+                        <label for="${chkId}" class="font-semibold text-slate-900 dark:text-white break-all cursor-pointer">${escapeHtml(it.name)}</label>
+                        <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold ${sm.cls}">${sm.label}</span>
+                        ${arcBadge}
+                        ${scopeTag}
+                        ${it.cd2_id ? `<span class="text-[10px] text-slate-400 font-mono">CD2:${escapeHtml(String(it.cd2_id).slice(0, 10))}</span>` : ''}
+                      </div>
+                      <div class="text-[11px] text-slate-500 font-mono break-all">${escapeHtml(it.path)}</div>
+                      ${it.nested_children && it.nested_children.length ? `<div class="text-[11px] text-amber-600 dark:text-amber-400 font-mono break-all">嵌套内层：${escapeHtml(it.nested_children.join(' , '))}</div>` : ''}
+                      ${it.error ? `<div class="text-[11px] text-rose-600 dark:text-rose-400">错误：${escapeHtml(it.error)}</div>` : ''}
+                      <div class="flex items-center gap-1.5 flex-wrap pt-0.5">
+                        ${inspectBtn}
+                        ${singleCleanBtn}
+                        ${cd2Btn}
+                      </div>
                     </div>
-                    <div class="text-[11px] text-slate-500 font-mono break-all">${escapeHtml(it.path)}</div>
-                    ${it.nested_children && it.nested_children.length ? `<div class="text-[11px] text-amber-600 dark:text-amber-400 font-mono break-all">嵌套内层：${escapeHtml(it.nested_children.join(' , '))}</div>` : ''}
-                    ${it.error ? `<div class="text-[11px] text-rose-600 dark:text-rose-400">错误：${escapeHtml(it.error)}</div>` : ''}
+                  </div>
+                  <div class="text-right text-[11px] text-slate-500 shrink-0 font-mono">
+                    <div>季目录 ${it.physical_season_count} · 视频 ${it.video_file_count}</div>
+                    <div>总文件 ${it.total_file_count}</div>
                   </div>
                 </div>
-                <div class="text-right text-[11px] text-slate-500 shrink-0 font-mono">
-                  <div>季目录 ${it.physical_season_count} · 视频 ${it.video_file_count}</div>
-                  <div>总文件 ${it.total_file_count}</div>
-                </div>
+                ${_renderInspectDetailPanel(it.path)}
               </div>
             `;
           }).join('');
 
-      const auditsHtml = audits.length === 0
-        ? '<div class="text-xs text-slate-400 py-2">暂无独立目录清理/归档收尾审计记录</div>'
-        : audits.slice(0, 30).map(a => {
+      const auditActionMap = {
+        archive_season: '季归档',
+        clean_source_redundant: '源冗余清理',
+        show_root_cleanup: '剧根收尾',
+        nested_shell_cleanup: '嵌套壳清理',
+        empty_shell_cleanup: '空壳清理',
+      };
+      const af = _ledgerState.auditFilter || 'all';
+      const filteredAudits = af === 'all' ? audits : audits.filter(a => a.root_state === af);
+      const auditsHtml = filteredAudits.length === 0
+        ? '<div class="text-xs text-slate-400 py-2">当前筛选下暂无独立目录清理/归档收尾审计记录</div>'
+        : filteredAudits.slice(0, 50).map(a => {
             const rootStateMap = {
               root_cleaned: ['外层已清理', 'text-emerald-600 dark:text-emerald-400'],
               root_cleanup_pending: ['季已归档，外层待收尾', 'text-amber-600 dark:text-amber-400 font-bold'],
               root_retained_expected: ['仍有其他季/预期保留', 'text-slate-500'],
             };
             const [rLbl, rCls] = rootStateMap[a.root_state] || [a.root_state, 'text-rose-600'];
-            return `<div class="py-1.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px]">
-              <span class="truncate font-medium text-slate-700 dark:text-slate-200">${escapeHtml(a.show_name || a.source_show_path)}</span>
-              <span class="${rCls} shrink-0">${escapeHtml(rLbl)} · ${escapeHtml((a.last_verified_at || '').replace('T', ' ').slice(0, 19))}</span>
+            const actLbl = auditActionMap[a.action] || a.action || '清理';
+            return `<div class="py-1.5 border-b border-slate-100 dark:border-slate-800 flex items-start justify-between gap-2 text-[11px]">
+              <div class="min-w-0">
+                <div class="flex items-center gap-1.5 flex-wrap">
+                  <span class="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px]">${escapeHtml(actLbl)}</span>
+                  <span class="font-medium text-slate-700 dark:text-slate-200 break-all">${escapeHtml(a.show_name || a.source_show_path)}</span>
+                </div>
+                <div class="text-[10px] text-slate-400 font-mono truncate">${escapeHtml(a.source_show_path || '')}</div>
+              </div>
+              <span class="${rCls} shrink-0 text-right">${escapeHtml(rLbl)}<br><span class="text-[10px] text-slate-400 font-normal">${escapeHtml((a.last_verified_at || '').replace('T', ' ').slice(0, 19))}</span></span>
             </div>`;
           }).join('');
 
       bodyEl.innerHTML = `
+        ${scopeChipsHtml}
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
           <div class="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700"><div class="text-slate-400 text-[11px]">顶层物理目录</div><div class="text-base font-bold text-slate-900 dark:text-white">${c.top_level_dir_count || 0}</div></div>
           <div class="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700"><div class="text-slate-400 text-[11px]">物理季目录数</div><div class="text-base font-bold text-slate-900 dark:text-white">${c.physical_season_dir_count || 0}</div></div>
           <div class="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700"><div class="text-slate-400 text-[11px]">总文件 / 视频文件</div><div class="text-base font-bold text-slate-900 dark:text-white">${c.total_file_count || 0} / ${c.video_file_count || 0}</div></div>
-          <div class="p-2.5 rounded-xl bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800"><div class="text-purple-600 dark:text-purple-300 text-[11px]">归档匹配外壳 / 嵌套</div><div class="text-base font-bold text-purple-700 dark:text-purple-300">${c.archive_matched_shell_count || 0} / ${c.nested_same_id_count || 0}</div></div>
+          <button type="button" onclick="setLedgerFilter('actionable')" class="text-left p-2.5 rounded-xl ${actionableCount > 0 ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800' : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800'} border transition cursor-pointer">
+            <div class="${actionableCount > 0 ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300'} text-[11px]">待处理异常（残壳/嵌套/空目录）</div>
+            <div class="text-base font-bold ${actionableCount > 0 ? 'text-amber-800 dark:text-amber-200' : 'text-emerald-700 dark:text-emerald-300'}">${actionableCount} <span class="text-[11px] font-normal">· 归档匹配 ${c.archive_matched_shell_count || 0}</span></div>
+          </button>
         </div>
         <div id="directoryLedgerPreviewZone"></div>
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-center gap-1.5">${filterBtns}</div>
-          <div class="flex items-center gap-2">
-            <button type="button" onclick="selectAllArchiveMatchedShells()" class="px-2.5 py-1 rounded-lg border border-purple-300 dark:border-purple-700 text-purple-700 dark:text-purple-300 text-xs font-medium hover:bg-purple-50 transition cursor-pointer">全选归档匹配外壳与嵌套</button>
-            <button type="button" onclick="previewSelectedLedgerShells()" class="px-3 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-sm transition cursor-pointer">预览所选剧根收尾 (<span id="ledgerSelectedShellCount">${_ledgerState.selectedShellPaths.size}</span>)</button>
+        <div id="ledgerFilterToolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="实盘目录状态筛选与清理操作" aria-controls="ledgerDirectoryRows" class="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <div role="group" aria-label="目录状态筛选" class="flex flex-wrap items-center gap-1">${filterBtns}</div>
+          <span role="separator" aria-orientation="vertical" class="tr-toolbar-sep"></span>
+          <div role="group" aria-label="批量勾选与预览清理" class="flex flex-wrap items-center gap-1.5">
+            <button type="button" onclick="selectAllArchiveMatchedShells()" class="px-2.5 py-1 rounded-lg border border-purple-300 dark:border-purple-700 text-purple-700 dark:text-purple-300 text-xs font-medium hover:bg-purple-50 transition cursor-pointer">全选归档匹配外壳</button>
+            <button type="button" onclick="previewSelectedLedgerShells()" class="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold shadow-sm transition cursor-pointer">剧根收尾 (<span id="ledgerSelectedShellCount">${_ledgerState.selectedShellPaths.size}</span>)</button>
+            <button type="button" onclick="selectAllCleanableEmptyShells()" class="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300 text-xs font-medium hover:bg-amber-50 transition cursor-pointer">全选空壳/季仅附件</button>
+            <button type="button" onclick="previewEmptyShellCleanup()" class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition cursor-pointer">预览清残壳 (<span id="ledgerSelectedEmptyCount">${_ledgerState.selectedShellPaths.size}</span>)</button>
           </div>
         </div>
-        <div class="space-y-1.5 max-h-72 overflow-y-auto pr-1">${rowsHtml}</div>
-        <details class="rounded-xl border border-slate-200 dark:border-slate-800 p-3 bg-slate-50/60 dark:bg-slate-900/50">
-          <summary class="text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer">跨任务独立清理/归档收尾审计回执 (${audits.length} 条，删任务不丢失)</summary>
-          <div class="mt-2 max-h-40 overflow-y-auto">${auditsHtml}</div>
+        <div id="ledgerDirectoryRows" class="space-y-1.5 max-h-72 overflow-y-auto pr-1">${rowsHtml}</div>
+        <details ${pendingAuditCount > 0 ? 'open' : ''} class="rounded-xl border border-slate-200 dark:border-slate-800 p-3 bg-slate-50/60 dark:bg-slate-900/50">
+          <summary class="text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer">跨任务独立清理/归档收尾审计回执 (${audits.length} 条${pendingAuditCount > 0 ? ` · ${pendingAuditCount} 条待收尾` : ''}，删任务不丢失)</summary>
+          <div class="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1 text-[11px]">
+              ${[
+                ['all', `全部 (${audits.length})`],
+                ['root_cleanup_pending', `外层待收尾 (${pendingAuditCount})`],
+                ['root_cleaned', `外层已清理 (${audits.filter(x => x.root_state === 'root_cleaned').length})`],
+                ['root_retained_expected', `预期保留 (${audits.filter(x => x.root_state === 'root_retained_expected').length})`],
+              ].map(([k, lbl]) => `<button type="button" onclick="setLedgerAuditFilter('${k}')" aria-pressed="${af === k ? 'true' : 'false'}" class="sub-quick-btn ledger-chip-btn is-compact">${lbl}</button>`).join('')}
+            </div>
+            ${audits.some(x => x.root_state !== 'root_cleanup_pending') ? `<button type="button" onclick="clearCompletedLedgerAudits()" class="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">清除已完成历史回执</button>` : ''}
+          </div>
+          <div class="mt-2 max-h-48 overflow-y-auto">${auditsHtml}</div>
         </details>
       `;
+      _installLedgerToolbarFocusFallback();
       if (_ledgerState.activePreviewPlan) renderShowRootPreviewZone();
+      else if (_ledgerState.activeEmptyShellPlan) renderEmptyShellPreviewZone();
     }
 
     // ── v2.6.25 超范围尾集迁入 Season 0 / DVD 偏移重编号预览与执行 ──
@@ -16023,20 +16489,21 @@
   <dialog id="directoryLedgerDialog" closedby="any" aria-labelledby="directoryLedgerTitle" class="m-auto rounded-2xl max-w-4xl w-[94vw] max-h-[88vh] p-0 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
     <div class="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-2">
-        <i class="fa-solid fa-hard-drive text-emerald-500"></i>
-        <h1 id="directoryLedgerTitle" class="text-sm sm:text-base font-bold">源目录实盘物理账本与剧根收尾治理</h1>
+        <i class="fa-solid fa-hard-drive text-emerald-500" aria-hidden="true"></i>
+        <h1 id="directoryLedgerTitle" class="text-sm sm:text-base font-bold">源目录实盘物理账本与残壳/剧根清理治理</h1>
       </div>
       <div class="flex items-center gap-2 flex-wrap">
-        <input id="ledgerScopeInput" type="text" placeholder="/115/Library_incs/nas/电视剧/综艺" aria-label="盘点源目录路径" class="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono w-64">
+        <input id="ledgerScopeInput" type="text" placeholder="留空查看全部已盘点分类，或填子分类路径" aria-label="盘点源目录路径" class="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-mono w-64">
         <button type="button" onclick="reloadDirectoryLedgerData()" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-xs font-medium cursor-pointer">查询账本</button>
         <button type="button" id="refreshLedgerLiveBtn" onclick="refreshDirectoryLedgerLive()" class="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer">
-          <i class="fa-solid fa-rotate text-xs"></i><span>实时强读 CD2 盘点</span>
+          <i class="fa-solid fa-rotate text-xs" aria-hidden="true"></i><span>实时强读 CD2 盘点</span>
         </button>
         <form method="dialog" class="inline">
           <button type="submit" autofocus aria-label="关闭实盘账本弹窗" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">关闭</button>
         </form>
       </div>
     </div>
+    <p id="ledgerActionStatus" role="status" class="mf-sr-only"></p>
     <div id="directoryLedgerBody" class="p-5 space-y-4 overflow-y-auto flex-1"></div>
   </dialog>
 

@@ -1,5 +1,11 @@
 # MediaFlow 版本管理
 
+## v2.6.29 网盘实盘目录与清理审计实用化升级：全局聚合、空壳安全清理、目录透视与独立侧边栏治理（2026-12-09）
+
+- **修复侧边栏打开实盘账本永远显示 0 条的核心缺陷并防误扫总根**　定位全局入口自动填入总根 `/115/Library_incs/nas` 后与 `SourceDirectoryLedger.scope_root` 子分类记录做严格等值匹配导致查出 0 条的根因：升级 `query_directory_ledger_and_audits` 支持精确路径与子路径前缀聚合，返回已登记分类清单 `available_scopes` 及 `actionable_count`；`POST /api/tasks/audit/directory-ledger/refresh` 新增 `refresh_all_known`，聚合视图刷新自动逐个强读已登记子分类（`refresh_all_known_directory_ledgers`），避免直接递归总根导致超时或仅出现分类容器。
+- **补齐目录实时透视、零视频空壳/纯空目录两阶段安全清理与历史回执清理闭环**　新增 `GET /api/tasks/audit/directory-ledger/inspect` 只读透视单目录及直接子目录的视频/字幕/刮削/下载临时文件构成及归档库对照；新增 `POST /api/tasks/audit/directory-ledger/empty-shell/preview` 与 `/execute` 为 `empty_dir`、`season_attachment_only` 与未匹配归档纯刮削残壳提供零视频硬保护两阶段清理（发现任何视频、字幕、活跃下载临时文件、未知非刮削文件或总根/一级分类均硬阻断，执行前强读复查防并发漂移，严格由内到外逐层清理并更新账本为 `deleted_verified` 且写入 `empty_shell_cleanup` 审计回执）；新增 `POST /api/tasks/audit/directory-ledger/audits/clear` 支持清除本地已完成历史审计回执（默认保留 `root_cleanup_pending`，绝不触碰网盘）。
+- **独立侧边栏「网盘实盘治理」分区与动态状态徽标**　将「实盘目录与清理审计」移出「MoviePilot 运维」，归入独立的「网盘实盘治理（CD2 实盘）」分区，右侧徽标实时展示待处理残壳/异常数（无异常显示目录正常）；弹窗默认聚合全部已盘点分类并提供分类快捷切换、异常存在时自动直达「待处理异常」筛选，补齐「纯空目录」筛选、行内「查看内容 / 预览清残壳 / 直达 CD2」操作及审计回执状态筛选与清理按钮（遵循无障碍 `<dialog>` 与 `role="toolbar"` 键盘漫游焦点规范）。新增 `tests/test_directory_ledger_audit_upgrade.py` 与 `tests/test_directory_ledger_audit_ui.js` 并注册至 `tests/run_all_tests.py`，7 套关联回归全量通过；升级《MediaFlow齐全可归档模块需求与交互方案》至 `v2.6.29`。
+
 ## v2.6.28 媒体整理修复「已解决」自动补刮削、近 3/7/30 天筛选与批量清除防回灌（2026-12-09）
 
 - **落地结案自动补刮削与同季目录去重（免手动点击）**　在 `app/services/transfer_repair_service.py` 新增 `_resolve_scrape_target`、`_inspect_dir_metadata` 与 `_auto_scrape_resolved_items`，贯通单条落地核验（`verify_repair_item`）、批量入队初检（`execute_repair_plans` 阶段 C）、批量在途核验（`verify_inflight_items`）及后台心跳（`run_transfer_repair_tick`）：新落地结案条目按 `(storage, scrape_path, scrape_type)` 自动去重调用 MoviePilot 补刮削（同季多集仅刮 1 次季目录，平铺电影严格降级为单文件），先只读检查同名 `.nfo` 与图片已齐全时零远程调用直接标为 `already_complete`，自动跳过归档库结案项与 `scrape=False` 目录；补刮瞬态失败不阻塞结案并由后台心跳在 24 小时内自动兜底重试（每轮上限 3 目录），手动「补刮削本组目录」退居次要重刮入口并同步刷新同目录其他已解决条目状态。

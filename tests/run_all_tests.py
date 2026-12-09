@@ -20,6 +20,8 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.29 实盘目录与清理审计全局聚合、目录透视、零视频空壳清理与历史回执清理验收", "cmd": [sys.executable, "tests/test_directory_ledger_audit_upgrade.py"], "type": "python"},
+    {"name": "v2.6.29 实盘目录与清理审计侧边栏分区、动态徽标与交互前端契约验收", "cmd": ["node", "tests/test_directory_ledger_audit_ui.js"], "type": "node"},
     {"name": "v2.6.28 媒体整理修复已解决自动补刮削、近3/7/30天筛选与批量清除防回灌验收", "cmd": [sys.executable, "tests/test_transfer_repair_resolved_auto_scrape_and_cleanup.py"], "type": "python"},
     {"name": "v2.6.28 媒体整理修复已解决筛选工具栏与自动补刮削前端契约验收", "cmd": ["node", "tests/test_transfer_repair_resolved_ui.js"], "type": "node"},
     {"name": "v2.6.26 媒体整理修复跳过与搁置记录批量删除与防回灌验收", "cmd": [sys.executable, "tests/test_transfer_repair_skipped_batch_delete.py"], "type": "python"},
