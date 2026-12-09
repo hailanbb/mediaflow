@@ -570,6 +570,16 @@
       justify-content: space-between; gap: 0.5rem; font-size: 0.75rem; color: #64748b;
     }
     .dark .sub-load-footer { background: rgba(15, 23, 42, 0.65); border-color: #334155; color: #94a3b8; }
+
+    .tr-toolbar-sep {
+      display: none;
+      block-size: 1.25rem;
+      border-inline-start: 1px solid #cbd5e1;
+      margin-inline: 0.125rem;
+    }
+    .dark .tr-toolbar-sep { border-inline-start-color: #334155; }
+    @media (min-width: 640px) { .tr-toolbar-sep { display: inline-block; } }
+    @media (forced-colors: active) { .tr-toolbar-sep { border-inline-start-color: ButtonText; } }
   </style>
 </head>
 <body class="bg-slate-50 text-slate-800 dark:bg-[#0b0f19] dark:text-slate-100 min-h-screen flex flex-col antialiased selection:bg-indigo-500 selection:text-white">
@@ -1148,6 +1158,9 @@
               </button>
             </div>
           </div>
+
+          <!-- 已解决专属筛选与批量清除工具栏（仅在「已解决」标签下展示） -->
+          <div id="trResolvedToolbarWrap" class="hidden space-y-1.5 pt-1"></div>
 
           <!-- 动态列表容器 -->
           <div class="space-y-3 pt-1" id="transferQueueContainer">
@@ -13773,14 +13786,17 @@
     // =========================================================================
     let currentTransferRepairTab = 'pending';
     let currentTransferRepairGroupBy = 'work';
+    let currentResolvedDays = 0;
     let currentRepairDetailItem = null;
     let currentTransferRepairSummary = null;
     let currentTransferRepairItems = [];
+    let currentResolvedRepairTotal = 0;
     let currentSkippedRepairItems = [];
     let currentSkippedRepairTotal = 0;
     let transferRepairPollTimer = null;
     let transferRepairPollingBusy = false;
     const selectedTransferRepairIds = new Set();
+    const selectedResolvedRepairIds = new Set();
     const selectedSkippedRepairIds = new Set();
 
     function stopTransferRepairAutoPoll() {
@@ -13966,8 +13982,10 @@
     function switchTransferRepairTab(tab) {
       currentTransferRepairTab = tab;
       selectedTransferRepairIds.clear();
+      selectedResolvedRepairIds.clear();
       selectedSkippedRepairIds.clear();
       updateTransferRepairBatchBtn();
+      renderResolvedRepairToolbar();
       ['pending', 'executing', 'resolved', 'rules_records'].forEach(t => {
         const btn = document.getElementById(`trTab-${t}`);
         if (!btn) return;
@@ -14080,7 +14098,9 @@
       try {
         if (currentTransferRepairTab === 'rules_records') {
           currentTransferRepairItems = [];
+          currentResolvedRepairTotal = 0;
           updateTransferRepairBatchBtn();
+          renderResolvedRepairToolbar();
           const [rules, skippedResp] = await Promise.all([
             api('/api/moviepilot/transfer-repair/rules'),
             api('/api/moviepilot/transfer-repair/items?tab=rules_records&group_by=none&limit=200'),
@@ -14097,13 +14117,26 @@
           return;
         }
 
+        const isResolvedTab = currentTransferRepairTab === 'resolved';
+        const limitParam = isResolvedTab ? 200 : 100;
+        const daysParam = isResolvedTab && currentResolvedDays > 0 ? `&days=${currentResolvedDays}` : '';
         const res = await api(
-          `/api/moviepilot/transfer-repair/items?tab=${currentTransferRepairTab}&group_by=${currentTransferRepairGroupBy}&limit=100`
+          `/api/moviepilot/transfer-repair/items?tab=${currentTransferRepairTab}&group_by=${currentTransferRepairGroupBy}&limit=${limitParam}${daysParam}`
         );
         const items = res.items || [];
         const groups = res.groups || [];
         currentTransferRepairItems = items;
+        if (isResolvedTab) {
+          currentResolvedRepairTotal = Math.max(Number(res.total ?? items.length) || 0, items.length);
+          const validResolvedIds = new Set(items.map(it => String(it.id)));
+          Array.from(selectedResolvedRepairIds).forEach(id => {
+            if (!validResolvedIds.has(String(id))) selectedResolvedRepairIds.delete(id);
+          });
+        } else {
+          currentResolvedRepairTotal = 0;
+        }
         updateTransferRepairBatchBtn();
+        renderResolvedRepairToolbar();
 
         if (items.length === 0) {
           const summary = currentTransferRepairSummary || {};
@@ -14117,12 +14150,17 @@
             emptyTitle = '当前无正在执行或核验中的任务';
             emptyDesc = '所有已提交整理任务均已完成目标落地核验。';
           } else if (currentTransferRepairTab === 'resolved') {
-            emptyTitle = '暂无已结案记录';
-            emptyDesc = '完成真实落地核验或已有合格目标核实的记录将汇总于此。';
+            if (currentResolvedDays > 0) {
+              emptyTitle = `近 ${currentResolvedDays} 天内暂无已解决记录`;
+              emptyDesc = '可切换上方「近 7 天」「近 30 天」或「全部」查看更早的历史记录。';
+            } else {
+              emptyTitle = '暂无已结案记录';
+              emptyDesc = '完成真实落地核验或已有合格目标核实的记录将汇总于此；新落地目录会自动完成补刮削。';
+            }
           }
           container.innerHTML = `
             <div class="p-8 text-center rounded-xl border border-dashed border-emerald-300 dark:border-emerald-800/60 bg-emerald-50/30 dark:bg-emerald-950/20">
-              <i class="fa-solid fa-circle-check text-2xl text-emerald-500 mb-2 block"></i>
+              <i class="fa-solid fa-circle-check text-2xl text-emerald-500 mb-2 block" aria-hidden="true"></i>
               <div class="font-bold text-xs text-emerald-800 dark:text-emerald-300">${emptyTitle}</div>
               <p class="text-[11px] text-slate-500 dark:text-slate-400 mt-1">${emptyDesc}</p>
             </div>`;
@@ -14143,27 +14181,97 @@
       const items = group.items || [];
       const readyIds = items.filter(it => it.status === 'ready').map(it => it.id);
       const tmdbTag = group.tmdb_id ? `<span class="font-mono text-[10px] text-slate-400">TMDB:${group.tmdb_id}</span>` : '';
+      const isResolvedTab = currentTransferRepairTab === 'resolved';
+      const groupItemIds = items.map(it => String(it.id));
+      const allGroupSelected = isResolvedTab && groupItemIds.length > 0 && typeof selectedResolvedRepairIds !== 'undefined' && groupItemIds.every(id => selectedResolvedRepairIds.has(id));
+      const safeGroupLabel = escapeHtml(group.label || group.title || '未识别作品');
+
+      let resolvedScrapeActionHtml = '';
+      if (isResolvedTab && items.length > 0) {
+        const scrapeCandidates = items.filter(
+          it => it.resolution_code !== 'already_archived_verified' && (it.resolution_code === 'repaired' || it.target_path)
+        );
+        if (scrapeCandidates.length === 0) {
+          resolvedScrapeActionHtml = `
+            <span class="px-2 py-0.5 rounded-full bg-teal-50 dark:bg-teal-950/70 border border-teal-200 dark:border-teal-800 text-teal-700 dark:text-teal-300 text-[10px] font-medium">
+              归档库已入库（免补刮）
+            </span>`;
+        } else {
+          const targetItem = scrapeCandidates[0];
+          const safeTargetId = escapeHtml(String(targetItem.id));
+          const scrapedItem = scrapeCandidates.find(it => {
+            const v = it.verification || {};
+            return Boolean(v.scraped_at) || v.auto_scrape_status === 'completed' || v.auto_scrape_status === 'already_complete';
+          });
+          const failedItem = scrapeCandidates.find(it => (it.verification || {}).auto_scrape_status === 'failed');
+          const cfgSkippedItem = scrapeCandidates.find(it => (it.verification || {}).auto_scrape_status === 'skipped_by_config');
+
+          if (scrapedItem) {
+            const v = scrapedItem.verification || {};
+            const metaText = (v.nfo_count !== undefined || v.image_count !== undefined)
+              ? ` · NFO ${Number(v.nfo_count || 0)} / 图 ${Number(v.image_count || 0)}`
+              : '';
+            const statusText = v.auto_scrape_status === 'already_complete'
+              ? `元数据已齐全${metaText}`
+              : `已自动补刮削${metaText}`;
+            resolvedScrapeActionHtml = `
+              <span class="px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-[10px] font-medium">
+                <i class="fa-solid fa-circle-check mr-1" aria-hidden="true"></i>${statusText}
+              </span>
+              <button type="button" onclick="scrapeRepairTarget('${safeTargetId}')" aria-label="重新补刮削本组目录 ${safeGroupLabel}" class="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 text-[11px] font-medium transition" title="系统已在落地时自动补刮削，如需强制重刮可手动触发">
+                <i class="fa-solid fa-wand-magic-sparkles mr-1" aria-hidden="true"></i>补刮削本组目录
+              </button>`;
+          } else if (failedItem) {
+            const errHint = escapeHtml((failedItem.verification || {}).auto_scrape_error || '上次自动补刮削未成功');
+            resolvedScrapeActionHtml = `
+              <span class="px-2 py-0.5 rounded-full bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-[10px] font-medium" title="${errHint}">
+                自动补刮待重试
+              </span>
+              <button type="button" onclick="scrapeRepairTarget('${safeTargetId}')" aria-label="补刮削本组目录 ${safeGroupLabel}" class="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium transition" title="调用 MoviePilot 对该季/作品目标目录补刮削 NFO 与缩略图">
+                <i class="fa-solid fa-wand-magic-sparkles mr-1" aria-hidden="true"></i>补刮削本组目录
+              </button>`;
+          } else if (cfgSkippedItem) {
+            resolvedScrapeActionHtml = `
+              <span class="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-[10px] font-medium">
+                MP目录未开启刮削
+              </span>
+              <button type="button" onclick="scrapeRepairTarget('${safeTargetId}')" aria-label="补刮削本组目录 ${safeGroupLabel}" class="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 dark:text-slate-400 text-[11px] font-medium transition">
+                <i class="fa-solid fa-wand-magic-sparkles mr-1" aria-hidden="true"></i>补刮削本组目录
+              </button>`;
+          } else {
+            resolvedScrapeActionHtml = `
+              <button type="button" onclick="scrapeRepairTarget('${safeTargetId}')" aria-label="补刮削本组目录 ${safeGroupLabel}" class="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium transition" title="调用 MoviePilot 对该季/作品目标目录补刮削 NFO 与缩略图">
+                <i class="fa-solid fa-wand-magic-sparkles mr-1" aria-hidden="true"></i>补刮削本组目录
+              </button>`;
+          }
+        }
+      }
+
       return `
         <div class="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/50 overflow-hidden shadow-sm">
           <div class="px-4 py-3 bg-slate-50/80 dark:bg-slate-900/80 border-b border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div class="flex items-center gap-2 flex-wrap min-w-0">
-              <i class="fa-solid fa-layer-group text-indigo-500 text-xs"></i>
-              <span class="font-bold text-slate-900 dark:text-white text-xs truncate">${escapeHtml(group.label || group.title)}</span>
+              ${isResolvedTab ? `
+                <input type="checkbox" id="trResGrpChk-${idx}" ${allGroupSelected ? 'checked' : ''} onchange="toggleResolvedRepairGroupSelect(${JSON.stringify(groupItemIds).replace(/"/g, '&quot;')}, this.checked)" class="rounded accent-indigo-600 flex-shrink-0">
+                <label for="trResGrpChk-${idx}" class="flex items-center gap-2 flex-wrap min-w-0 cursor-pointer">
+                  <i class="fa-solid fa-layer-group text-indigo-500 text-xs" aria-hidden="true"></i>
+                  <span class="font-bold text-slate-900 dark:text-white text-xs truncate">${safeGroupLabel}</span>
+                </label>
+              ` : `
+                <i class="fa-solid fa-layer-group text-indigo-500 text-xs" aria-hidden="true"></i>
+                <span class="font-bold text-slate-900 dark:text-white text-xs truncate">${safeGroupLabel}</span>
+              `}
               ${tmdbTag}
               <span class="px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-[10px] font-medium">${items.length} 个文件</span>
               ${group.ready_count > 0 ? `<span class="px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[10px] font-medium">可自动整理 ${group.ready_count}</span>` : ''}
             </div>
-            <div class="flex items-center gap-2 flex-shrink-0">
+            <div class="flex items-center gap-2 flex-shrink-0 flex-wrap">
               ${readyIds.length > 0 && currentTransferRepairTab === 'pending' ? `
-                <button onclick="executeGroupReadyRepairs(${JSON.stringify(readyIds).replace(/"/g, '&quot;')})" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition">
-                  <i class="fa-solid fa-play mr-1"></i>一键整理本组 (${readyIds.length})
+                <button type="button" onclick="executeGroupReadyRepairs(${JSON.stringify(readyIds).replace(/"/g, '&quot;')})" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition">
+                  <i class="fa-solid fa-play mr-1" aria-hidden="true"></i>一键整理本组 (${readyIds.length})
                 </button>
               ` : ''}
-              ${items.length > 0 && currentTransferRepairTab === 'resolved' && items.some(it => it.resolution_code !== 'already_archived_verified' && (it.resolution_code === 'repaired' || it.target_path)) ? `
-                <button onclick="scrapeRepairTarget('${(items.find(it => it.resolution_code !== 'already_archived_verified' && (it.resolution_code === 'repaired' || it.target_path)) || items[0]).id}')" class="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-[11px] font-medium transition" title="调用 MoviePilot 对该季/作品目标目录补刮削 NFO 与缩略图">
-                  <i class="fa-solid fa-wand-magic-sparkles mr-1"></i>补刮削本组目录
-                </button>
-              ` : ''}
+              ${resolvedScrapeActionHtml}
             </div>
           </div>
           <div class="divide-y divide-slate-100 dark:divide-slate-800/70">
@@ -14239,68 +14347,96 @@
         ? 'px-4 py-3 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 text-xs hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition'
         : 'p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 flex flex-col md:flex-row items-start md:items-center justify-between gap-3 text-xs shadow-sm hover:border-slate-300 dark:hover:border-slate-700 transition';
       const checkedAttr = selectedTransferRepairIds.has(item.id) ? 'checked' : '';
+      const safeId = escapeHtml(String(item.id));
+      const isResolvedRow = st === 'resolved' && currentTransferRepairTab === 'resolved';
+      const resCheckedAttr = (typeof selectedResolvedRepairIds !== 'undefined' && selectedResolvedRepairIds.has(String(item.id))) ? 'checked' : '';
+      const fileLabel = escapeHtml(item.file_basename || item.source_path || showTitle);
+      const resolvedTimeRaw = item.resolved_at || item.updated_at || '';
+      const resolvedTimeFormatted = typeof formatRepairShortTime === 'function' ? formatRepairShortTime(resolvedTimeRaw) : resolvedTimeRaw;
+      const resolvedTimeTxt = (isResolvedRow && resolvedTimeFormatted)
+        ? `<span class="font-mono text-[10px] text-slate-400" title="结案时间">${escapeHtml(resolvedTimeFormatted)}</span>`
+        : '';
+      const itemVer = item.verification || {};
+      let itemScrapeBadge = '';
+      if (isResolvedRow && item.resolution_code !== 'already_archived_verified') {
+        if (itemVer.auto_scrape_status === 'already_complete') {
+          itemScrapeBadge = '<span class="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[10px] font-medium">元数据齐全</span>';
+        } else if (itemVer.scraped_at || itemVer.auto_scrape_status === 'completed') {
+          itemScrapeBadge = '<span class="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[10px] font-medium">已自动补刮</span>';
+        } else if (itemVer.auto_scrape_status === 'failed') {
+          itemScrapeBadge = '<span class="px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 text-[10px] font-medium">补刮待重试</span>';
+        }
+      }
 
-      return `
-        <div class="${wrapperCls}">
-          <div class="flex items-start gap-2.5 min-w-0 flex-1">
-            ${st === 'ready' && currentTransferRepairTab === 'pending' ? `
-              <input type="checkbox" ${checkedAttr} onchange="toggleRepairItemSelect('${item.id}', this.checked)" class="mt-1 rounded text-indigo-600 flex-shrink-0">
-            ` : ''}
-            <div class="space-y-1 min-w-0 flex-1">
+      const contentBodyHtml = `
               <div class="flex items-center gap-2 flex-wrap">
                 <span class="font-bold text-slate-900 dark:text-white text-xs">${showTitle}</span>
                 <span class="px-2 py-0.5 rounded text-[10px] font-mono font-medium ${badgeBg}">${badgeText}</span>
+                ${itemScrapeBadge}
                 <span class="font-mono text-[11px] text-indigo-600 dark:text-indigo-400 font-semibold">${seasonTxt} ${epsTxt}${partTxt}</span>
                 ${sizeTxt}
                 <span class="font-mono text-[10px] text-slate-400">#${item.latest_history_id || 0}</span>
+                ${resolvedTimeTxt}
               </div>
               <div class="text-slate-500 dark:text-slate-400 font-mono text-[11px] truncate" title="${escapeHtml(item.source_path)}">
                 [${escapeHtml(item.src_storage || 'local')}] ${escapeHtml(item.file_basename || item.source_path)}
               </div>
               ${rawErrTxt}
               <div class="text-slate-700 dark:text-slate-300 text-[11px] flex items-center gap-1.5">
-                <i class="fa-solid fa-circle-dot text-[9px] ${st === 'ready' || st === 'resolved' ? 'text-emerald-500' : (st === 'conflict' ? 'text-red-500' : 'text-amber-500')}"></i>
+                <i class="fa-solid fa-circle-dot text-[9px] ${st === 'ready' || st === 'resolved' ? 'text-emerald-500' : (st === 'conflict' ? 'text-red-500' : 'text-amber-500')}" aria-hidden="true"></i>
                 <span>${escapeHtml(item.main_block_reason || '待诊断')}</span>
-              </div>
-            </div>
+              </div>`;
+
+      return `
+        <div class="${wrapperCls}">
+          <div class="flex items-start gap-2.5 min-w-0 flex-1">
+            ${st === 'ready' && currentTransferRepairTab === 'pending' ? `
+              <input type="checkbox" ${checkedAttr} onchange="toggleRepairItemSelect('${safeId}', this.checked)" class="mt-1 rounded accent-indigo-600 flex-shrink-0">
+              <div class="space-y-1 min-w-0 flex-1">${contentBodyHtml}</div>
+            ` : (isResolvedRow ? `
+              <input type="checkbox" id="trResChk-${safeId}" ${resCheckedAttr} onchange="toggleResolvedRepairSelect('${safeId}', this.checked)" class="mt-1 rounded accent-indigo-600 flex-shrink-0">
+              <label for="trResChk-${safeId}" class="space-y-1 min-w-0 flex-1 cursor-pointer">${contentBodyHtml}</label>
+            ` : `
+              <div class="space-y-1 min-w-0 flex-1">${contentBodyHtml}</div>
+            `)}
           </div>
 
           <div class="flex items-center gap-1.5 flex-shrink-0 flex-wrap">
             ${st === 'ready' ? `
-              <button type="button" onclick="executeSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition text-[11px] flex items-center gap-1 shadow-sm">
-                <i class="fa-solid fa-play text-[10px]"></i> 整理
+              <button type="button" onclick="executeSingleRepair('${safeId}')" class="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold transition text-[11px] flex items-center gap-1 shadow-sm">
+                <i class="fa-solid fa-play text-[10px]" aria-hidden="true"></i> 整理
               </button>
-              <button type="button" onclick="previewSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/30 hover:bg-indigo-100 dark:hover:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-medium transition text-[11px] flex items-center gap-1" title="先调用 MP 只读预览落盘路径并核查目标是否已入库">
-                <i class="fa-solid fa-magnifying-glass-chart text-[10px]"></i> 预览
+              <button type="button" onclick="previewSingleRepair('${safeId}')" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/30 hover:bg-indigo-100 dark:hover:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-medium transition text-[11px] flex items-center gap-1" title="先调用 MP 只读预览落盘路径并核查目标是否已入库">
+                <i class="fa-solid fa-magnifying-glass-chart text-[10px]" aria-hidden="true"></i> 预览
               </button>
             ` : ''}
             ${(st === 'ready' || st === 'needs_confirmation' || st === 'conflict' || st === 'waiting_environment') ? `
-              <button type="button" onclick="recheckSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg ${st === 'waiting_environment' ? 'bg-blue-600 hover:bg-blue-700 text-white font-semibold shadow-sm' : 'border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 font-medium'} transition text-[11px] flex items-center gap-1" title="重新核查源文件、目标路径、MP 历史与归档库">
-                <i class="fa-solid fa-rotate-right text-[10px]"></i> 重新核实
+              <button type="button" onclick="recheckSingleRepair('${safeId}')" class="px-2.5 py-1.5 rounded-lg ${st === 'waiting_environment' ? 'bg-blue-600 hover:bg-blue-700 text-white font-semibold shadow-sm' : 'border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 font-medium'} transition text-[11px] flex items-center gap-1" title="重新核查源文件、目标路径、MP 历史与归档库">
+                <i class="fa-solid fa-rotate-right text-[10px]" aria-hidden="true"></i> 重新核实
               </button>
             ` : ''}
             ${st === 'exhausted' ? `
-              <button type="button" onclick="restoreSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 font-semibold transition text-[11px] flex items-center gap-1">
-                <i class="fa-solid fa-rotate-left text-[10px]"></i> 重置重试
+              <button type="button" onclick="restoreSingleRepair('${safeId}')" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 font-semibold transition text-[11px] flex items-center gap-1">
+                <i class="fa-solid fa-rotate-left text-[10px]" aria-hidden="true"></i> 重置重试
               </button>
             ` : ''}
             ${(st === 'submitted' || st === 'verifying') ? `
-              <button type="button" onclick="verifySingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold transition text-[11px] flex items-center gap-1">
-                <i class="fa-solid fa-check-double text-[10px]"></i> 核验落地
+              <button type="button" onclick="verifySingleRepair('${safeId}')" class="px-2.5 py-1.5 rounded-lg bg-teal-600 hover:bg-teal-700 text-white font-semibold transition text-[11px] flex items-center gap-1">
+                <i class="fa-solid fa-check-double text-[10px]" aria-hidden="true"></i> 核验落地
               </button>
               ${item.verification && item.verification.in_mp_queue === false ? `
-                <button type="button" onclick="restoreSingleRepair('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 font-medium transition text-[11px] flex items-center gap-1" title="MP 整理队列已无此任务，退回待处理以便重新提交">
-                  <i class="fa-solid fa-rotate-left text-[10px]"></i> 退回待处理
+                <button type="button" onclick="restoreSingleRepair('${safeId}')" class="px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 font-medium transition text-[11px] flex items-center gap-1" title="MP 整理队列已无此任务，退回待处理以便重新提交">
+                  <i class="fa-solid fa-rotate-left text-[10px]" aria-hidden="true"></i> 退回待处理
                 </button>
               ` : ''}
             ` : ''}
             ${st !== 'resolved' && st !== 'submitted' && st !== 'verifying' ? `
-              <button type="button" onclick="openRepairChoiceModal('${item.id}')" class="px-2.5 py-1.5 rounded-lg ${st === 'needs_confirmation' ? 'bg-amber-500 hover:bg-amber-600 text-white font-semibold shadow-sm' : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium'} transition text-[11px] flex items-center gap-1">
-                <i class="fa-solid fa-pen text-[10px]"></i> ${st === 'ready' || st === 'waiting_environment' ? '修改参数' : '补充选择'}
+              <button type="button" onclick="openRepairChoiceModal('${safeId}')" class="px-2.5 py-1.5 rounded-lg ${st === 'needs_confirmation' ? 'bg-amber-500 hover:bg-amber-600 text-white font-semibold shadow-sm' : 'bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-medium'} transition text-[11px] flex items-center gap-1">
+                <i class="fa-solid fa-pen text-[10px]" aria-hidden="true"></i> ${st === 'ready' || st === 'waiting_environment' ? '修改参数' : '补充选择'}
               </button>
             ` : ''}
-            <button type="button" onclick="openRepairDetailModal('${item.id}')" class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition text-[11px] flex items-center gap-1">
-              <i class="fa-solid fa-eye text-[10px]"></i> 详情
+            <button type="button" onclick="openRepairDetailModal('${safeId}')" aria-label="详情 ${fileLabel}" class="px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition text-[11px] flex items-center gap-1">
+              <i class="fa-solid fa-eye text-[10px]" aria-hidden="true"></i> 详情
             </button>
           </div>
         </div>
@@ -14568,8 +14704,9 @@
     async function verifySingleRepair(itemId) {
       try {
         const res = await api(`/api/moviepilot/transfer-repair/items/${itemId}/verify`, { method: 'POST' });
+        const scrapedPart = (res.auto_scrape && res.auto_scrape.scraped > 0) ? '，已自动补刮削元数据' : '';
         showToast(
-          res.message || '核验完成',
+          (res.message || '核验完成') + scrapedPart,
           res.status === 'resolved' ? 'success' : (res.status === 'verifying' ? 'info' : 'warning'),
           5000
         );
@@ -14585,10 +14722,11 @@
       try {
         const res = await api('/api/moviepilot/transfer-repair/verify-inflight', { method: 'POST' });
         const backPart = res.returned_to_pending ? `，失败退回待处理 ${res.returned_to_pending} 项` : '';
+        const scrapePart = res.auto_scraped ? `，自动补刮削 ${res.auto_scraped} 个目录` : '';
         showToast(
-          `已核验 ${res.verified || 0} 项：结案 ${res.resolved || 0} 项${backPart}，剩余在途 ${res.executing_remaining || 0} 项`,
+          `已核验 ${res.verified || 0} 项：结案 ${res.resolved || 0} 项${scrapePart}${backPart}，剩余在途 ${res.executing_remaining || 0} 项`,
           (res.resolved || 0) > 0 ? 'success' : 'info',
-          5000
+          5200
         );
         loadTransferRepairData();
       } catch (e) {
@@ -14736,6 +14874,249 @@
         loadTransferRepairData();
       } catch (e) {
         showToast(`清空失败: ${e.message}`, 'error', 6000);
+      }
+    }
+
+    function formatRepairShortTime(isoStr) {
+      if (!isoStr) return '';
+      const d = new Date(isoStr);
+      if (Number.isNaN(d.getTime())) return String(isoStr);
+      const pad = n => String(n).padStart(2, '0');
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    function _ensureResolvedToolbarRovingFocus() {
+      const bar = document.getElementById('trResolvedToolbar');
+      if (!bar || ('focusGroup' in HTMLElement.prototype)) return;
+      const getItems = () => Array.from(bar.querySelectorAll('button:not(.hidden)'));
+      const syncTabStops = (preferred) => {
+        const items = getItems();
+        if (!items.length) return;
+        const activeBtn = (preferred && items.includes(preferred))
+          ? preferred
+          : (items.find(b => b.getAttribute('aria-pressed') === 'true') || items[0]);
+        items.forEach(b => { b.tabIndex = b === activeBtn ? 0 : -1; });
+      };
+      syncTabStops();
+      if (bar.dataset.rovingBound === '1') return;
+      bar.dataset.rovingBound = '1';
+      bar.addEventListener('focusin', ({ target }) => {
+        const items = getItems();
+        if (items.includes(target)) syncTabStops(target);
+      });
+      bar.addEventListener('keydown', (e) => {
+        const items = getItems();
+        if (!items.length) return;
+        const idx = items.indexOf(document.activeElement);
+        if (idx < 0) return;
+        const rtl = getComputedStyle(bar).direction === 'rtl';
+        const steps = { ArrowRight: rtl ? -1 : 1, ArrowLeft: rtl ? 1 : -1 };
+        let nextIdx = -1;
+        if (e.key in steps) {
+          nextIdx = (idx + steps[e.key] + items.length) % items.length;
+        } else if (e.key === 'Home') {
+          nextIdx = 0;
+        } else if (e.key === 'End') {
+          nextIdx = items.length - 1;
+        }
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          syncTabStops(items[nextIdx]);
+          items[nextIdx].focus();
+        }
+      });
+    }
+
+    function renderResolvedRepairToolbar() {
+      const wrap = document.getElementById('trResolvedToolbarWrap');
+      if (!wrap) return;
+      if (currentTransferRepairTab !== 'resolved') {
+        wrap.classList.add('hidden');
+        wrap.innerHTML = '';
+        return;
+      }
+
+      const counts = (currentTransferRepairSummary && currentTransferRepairSummary.counts) || {};
+      const items = currentTransferRepairItems || [];
+      const totalAll = Math.max(Number(counts.resolved_total || 0), currentResolvedDays === 0 ? currentResolvedRepairTotal : 0, items.length);
+      const filteredTotal = Math.max(Number(currentResolvedRepairTotal || 0), items.length);
+      const selectedCnt = items.filter(it => selectedResolvedRepairIds.has(String(it.id))).length;
+      const allSelected = items.length > 0 && selectedCnt === items.length;
+
+      const dayOptions = [
+        { days: 0, label: '全部', count: totalAll },
+        { days: 3, label: '近 3 天', count: Number(counts.resolved_3d ?? 0) },
+        { days: 7, label: '近 7 天', count: Number(counts.resolved_7d ?? 0) },
+        { days: 30, label: '近 30 天', count: Number(counts.resolved_30d ?? 0) },
+      ];
+
+      const rangeLabel = currentResolvedDays > 0 ? `近 ${currentResolvedDays} 天` : '全部历史';
+      const countSummary = filteredTotal > items.length
+        ? `${rangeLabel}共 ${filteredTotal} 条 · 当前显示 ${items.length} 条`
+        : `${rangeLabel}共 ${filteredTotal} 条`;
+
+      wrap.classList.remove('hidden');
+      wrap.innerHTML = `
+        <div id="trResolvedToolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="已解决记录筛选与批量清理" aria-controls="transferQueueContainer" class="flex flex-wrap items-center justify-between gap-2 p-2 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50">
+          <div role="group" aria-label="按时间范围筛选" class="inline-flex items-center flex-wrap gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800/80 border border-slate-200/70 dark:border-slate-700/70">
+            ${dayOptions.map(opt => {
+              const pressed = Number(currentResolvedDays) === opt.days ? 'true' : 'false';
+              return `
+                <button type="button" class="sub-quick-btn" data-resolved-days="${opt.days}" aria-pressed="${pressed}" onclick="setResolvedRepairDaysFilter(${opt.days})">
+                  <span>${opt.label}</span>
+                  <span class="sub-quick-badge">${opt.count}</span>
+                </button>`;
+            }).join('')}
+          </div>
+          <span role="separator" aria-orientation="vertical" class="tr-toolbar-sep"></span>
+          <div role="group" aria-label="批量清除操作" class="flex items-center gap-1.5 flex-wrap">
+            ${items.length > 0 ? `
+              <button type="button" id="trSelectAllResolvedBtn" onclick="toggleSelectAllResolvedRepairs()" class="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-medium transition">
+                ${allSelected ? '取消全选' : `全选当前 (${items.length})`}
+              </button>
+              <button type="button" id="trDeleteSelectedResolvedBtn" onclick="deleteSelectedResolvedRepairs()" class="${selectedCnt > 0 ? '' : 'hidden '}px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold transition">
+                <i class="fa-solid fa-trash-can mr-1" aria-hidden="true"></i>删除所选 (${selectedCnt})
+              </button>
+            ` : ''}
+            ${currentResolvedDays > 0 && filteredTotal > 0 ? `
+              <button type="button" id="trDeleteFilteredResolvedBtn" onclick="deleteAllResolvedRepairs(${currentResolvedDays})" class="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 text-[11px] font-semibold transition">
+                <i class="fa-solid fa-broom mr-1" aria-hidden="true"></i>清除近 ${currentResolvedDays} 天 (${filteredTotal})
+              </button>
+            ` : ''}
+            ${totalAll > 0 ? `
+              <button type="button" id="trDeleteAllResolvedBtn" onclick="deleteAllResolvedRepairs(0)" class="px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 dark:text-rose-300 text-[11px] font-semibold transition">
+                <i class="fa-solid fa-trash-can mr-1" aria-hidden="true"></i>全部清除 (${totalAll})
+              </button>
+            ` : ''}
+          </div>
+        </div>
+        <p id="trResolvedStatusLine" role="status" class="text-[11px] text-slate-500 dark:text-slate-400 px-1">
+          ${countSummary} · 新整理落地目录已自动补刮削；清除仅删 MediaFlow 本地历史台账，绝不删 MoviePilot 历史或任何媒体文件。
+        </p>
+      `;
+      _ensureResolvedToolbarRovingFocus();
+    }
+
+    function setResolvedRepairDaysFilter(days) {
+      const nextDays = [0, 3, 7, 30].includes(Number(days)) ? Number(days) : 0;
+      if (currentResolvedDays === nextDays && currentTransferRepairTab === 'resolved') {
+        renderResolvedRepairToolbar();
+        return;
+      }
+      currentResolvedDays = nextDays;
+      selectedResolvedRepairIds.clear();
+      loadTransferRepairItems();
+    }
+
+    function updateResolvedRepairSelectionUI() {
+      const items = currentTransferRepairItems || [];
+      const selectedCnt = items.filter(it => selectedResolvedRepairIds.has(String(it.id))).length;
+      const allSelected = items.length > 0 && selectedCnt === items.length;
+      const selAllBtn = document.getElementById('trSelectAllResolvedBtn');
+      const delSelBtn = document.getElementById('trDeleteSelectedResolvedBtn');
+
+      if (selAllBtn) {
+        selAllBtn.textContent = allSelected ? '取消全选' : `全选当前 (${items.length})`;
+      }
+      if (delSelBtn) {
+        if (selectedCnt > 0) {
+          delSelBtn.classList.remove('hidden');
+          delSelBtn.innerHTML = `<i class="fa-solid fa-trash-can mr-1" aria-hidden="true"></i>删除所选 (${selectedCnt})`;
+        } else {
+          delSelBtn.classList.add('hidden');
+        }
+      }
+    }
+
+    function toggleResolvedRepairSelect(itemId, checked) {
+      const key = String(itemId || '');
+      if (!key) return;
+      if (checked) selectedResolvedRepairIds.add(key);
+      else selectedResolvedRepairIds.delete(key);
+      updateResolvedRepairSelectionUI();
+    }
+
+    function toggleResolvedRepairGroupSelect(ids, checked) {
+      if (!Array.isArray(ids)) return;
+      ids.forEach(rawId => {
+        const key = String(rawId || '');
+        if (!key) return;
+        if (checked) selectedResolvedRepairIds.add(key);
+        else selectedResolvedRepairIds.delete(key);
+        const chk = document.getElementById(`trResChk-${key}`);
+        if (chk) chk.checked = Boolean(checked);
+      });
+      updateResolvedRepairSelectionUI();
+    }
+
+    function toggleSelectAllResolvedRepairs() {
+      const items = currentTransferRepairItems || [];
+      if (items.length === 0) return;
+      const allSelected = items.every(it => selectedResolvedRepairIds.has(String(it.id)));
+      items.forEach(it => {
+        const key = String(it.id);
+        if (allSelected) selectedResolvedRepairIds.delete(key);
+        else selectedResolvedRepairIds.add(key);
+        const chk = document.getElementById(`trResChk-${key}`);
+        if (chk) chk.checked = !allSelected;
+      });
+      document.querySelectorAll('input[id^="trResGrpChk-"]').forEach(gChk => {
+        gChk.checked = !allSelected;
+      });
+      updateResolvedRepairSelectionUI();
+    }
+
+    async function deleteSelectedResolvedRepairs() {
+      const ids = Array.from(selectedResolvedRepairIds);
+      if (ids.length === 0) {
+        showToast('请先勾选需要清除的已解决记录', 'warning', 3200);
+        return;
+      }
+      if (!confirm(`确认清除已勾选的 ${ids.length} 条已解决记录吗？\n\n安全提示：仅清理 MediaFlow 本地台账记录，绝不删除 MoviePilot 历史或任何媒体文件与元数据；已清除的历史 ID 后续扫描不会重新导入。`)) {
+        return;
+      }
+      try {
+        const res = await api('/api/moviepilot/transfer-repair/delete-batch', {
+          method: 'POST',
+          body: JSON.stringify({ scope: 'resolved_selected', item_ids: ids }),
+        });
+        selectedResolvedRepairIds.clear();
+        showToast(res.message || `已清除 ${res.deleted || 0} 条记录`, res.ok ? 'success' : 'warning', 5200);
+        loadTransferRepairData();
+      } catch (e) {
+        showToast(`批量清除失败: ${e.message}`, 'error', 6000);
+      }
+    }
+
+    async function deleteAllResolvedRepairs(days = 0) {
+      const effDays = Number(days) > 0 ? Number(days) : 0;
+      const counts = (currentTransferRepairSummary && currentTransferRepairSummary.counts) || {};
+      const totalTarget = effDays > 0
+        ? Math.max(Number(currentResolvedRepairTotal || 0), (currentTransferRepairItems || []).length)
+        : Math.max(Number(counts.resolved_total || 0), Number(currentResolvedRepairTotal || 0), (currentTransferRepairItems || []).length);
+      if (totalTarget <= 0) {
+        showToast(effDays > 0 ? `近 ${effDays} 天内没有可清除的已解决记录` : '当前没有可清除的已解决记录', 'info', 3200);
+        return;
+      }
+      const rangeConfirm = effDays > 0
+        ? `确认清除近 ${effDays} 天的 ${totalTarget} 条已解决记录吗？`
+        : `确认全部清除 ${totalTarget} 条已解决历史记录吗？`;
+      if (!confirm(`${rangeConfirm}\n\n安全提示：仅清理 MediaFlow 本地历史台账，绝不删除 MoviePilot 历史或任何媒体文件与刮削元数据；已清理的旧历史 ID 后续扫描不会重新导入。`)) {
+        return;
+      }
+      try {
+        const payload = effDays > 0
+          ? { scope: 'resolved_all', days: effDays }
+          : { scope: 'resolved_all' };
+        const res = await api('/api/moviepilot/transfer-repair/delete-batch', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        selectedResolvedRepairIds.clear();
+        showToast(res.message || `已清除 ${res.deleted || 0} 条记录`, res.ok ? 'success' : 'warning', 5200);
+        loadTransferRepairData();
+      } catch (e) {
+        showToast(`清除失败: ${e.message}`, 'error', 6000);
       }
     }
 

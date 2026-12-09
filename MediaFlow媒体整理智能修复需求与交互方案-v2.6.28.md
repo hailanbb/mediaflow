@@ -1,14 +1,32 @@
 # MediaFlow「媒体整理修复」智能诊断、自动修复需求与交互方案
 
-现行版本 `v2.6.26` · 2026-12-08。此前实盘记录与环境版本见下文各期核查日期。
+现行版本 `v2.6.28` · 2026-12-09。此前实盘记录与环境版本见下文各期核查日期。
 
 本文对应「MoviePilot 运维 → 媒体整理修复」，重点解决电视剧整理失败时，需要人工寻找记录、选择作品、媒体类型、季号、集号并重新整理的问题；同时覆盖跨机部署（Windows 宿主机 + Linux/Docker NAS + CloudDrive2 源库/归档库双端）下的真实存储核查、跨库归档完备核验、目标落地核验与经验复用闭环。电影共享诊断框架，使用独立的电影身份、简化表单与版本规则。
 
-本次变更见「v2.6.26 运维交互」，历史演进见「v2.6.24 运维交互」、「v2.6.17 运维交互」、「v2.6.4 运维交互」、「v2.6.3 运维交互」、「v2.6.2 运维交互」与「v2.6.1 运维交互」。第 0 节记录以往版本的实现与实盘验证，第 1 至 13 节保留模块设计和分阶段目标。
+本次变更见「v2.6.28 运维交互」，历史演进见「v2.6.26 运维交互」、「v2.6.24 运维交互」、「v2.6.17 运维交互」、「v2.6.4 运维交互」、「v2.6.3 运维交互」、「v2.6.2 运维交互」与「v2.6.1 运维交互」。第 0 节记录以往版本的实现与实盘验证，第 1 至 13 节保留模块设计和分阶段目标。
 
 **范围约定：默认仅处理模块启用基线之后新发生的整理失败，启用前的存量失败历史暂不治理。** 旧记录保留在 MoviePilot，不导入默认待处理列表、不自动重试、不计入待修复数。下文 2026-11-18 的 670 条历史快照仅作为错误类型分析样本，不是待执行任务清单。
 
 ---
+
+## v2.6.28 运维交互
+
+### 「已解决」落地自动补刮削、近 3/7/30 天时间筛选与手动/全部清除闭环
+
+- **新落地结案自动补刮削与同季去重（免手动点击）**：针对「已解决」标签中先前需人工点击「补刮削本组目录」才能补齐季/单集 `.nfo` 与缩略图的运维负担，在 `app/services/transfer_repair_service.py` 新增 `_resolve_scrape_target`、`_inspect_dir_metadata` 与 `_auto_scrape_resolved_items`，并在单条核验（`verify_repair_item`）、批量入队初检（`execute_repair_plans` 阶段 C）、批量在途核验（`verify_inflight_items`）及后台调度心跳（`run_transfer_repair_tick`）全链路贯通：
+  - **按目标目录去重**：同季多集同时核验落地时，按 `(storage, scrape_path, scrape_type)` 合并去重，每轮仅调用 1 次 MoviePilot `POST /api/v1/media/scrape/{storage}`，补刮后失效目录缓存并重新清点 NFO 与图片数量同步写回同组全部已解决条目；
+  - **零冗余与安全边界**：调用补刮前先只读检查目标目录，若对应视频同名 `.nfo`（或 `movie.nfo`）与图片已齐全则直接标记 `auto_scrape_status="already_complete"` 跳过远程调用；平铺分类电影目录仍严格降级为 `file` 单文件补刮；`already_archived_verified`（归档库结案）与 MP 目录配置 `scrape=False` 自动跳过；
+  - **非阻塞兜底重试**：自动补刮瞬态失败不阻塞条目进入 `resolved`，仅记录 `auto_scrape_status="failed"` 与尝试次数，后台调度心跳阶段 1b 对近 24 小时内新结案且未补刮或失败（`< 2` 次）的条目按目录去重轻量自动兜底补刮（每轮上限 3 个目录）；手动 `scrape_repair_target` 仍保留作为故障重刮兜底，且目录级补刮同步刷新同目录其他已解决条目状态。
+- **「已解决」近 3/7/30 天时间筛选与实时分档计数**：
+  - `GET /api/moviepilot/transfer-repair/items` 新增可选参数 `days`（支持 `3` / `7` / `30` / 空=全部），在 `tab="resolved"` 下按 `coalesce(resolved_at, updated_at)` 精确过滤并降序排列，返回条目补充 `resolved_at` 字段；
+  - `GET /api/moviepilot/transfer-repair/summary` 在原有聚合 SQL 中零额外查询补齐 `resolved_3d`、`resolved_7d`、`resolved_30d` 统计，供前端时间筛选按钮直接展示分档数量。
+- **「已解决」手动勾选清除、按时间范围清除与一键全部清除**：
+  - 扩展 `POST /api/moviepilot/transfer-repair/delete-batch` 支持可选 `days` 与 `scope: "resolved_selected" | "resolved_all"`：勾选删除严格限定仅删 `status == "resolved"` 条目（误传活跃/跳过/搁置 ID 自动忽略），`resolved_all` 不传 `days` 一次性清空全部已解决记录、传 `days` 仅清除该时间窗口内记录；所有被删记录关联的 MP 历史 ID 自动沉淀写入 `scan_cursor.seen_history_ids` 并推进 `last_scanned_history_id` 杜绝后续扫描回灌，且严守绝不删除 MoviePilot 历史或任何磁盘/网盘媒体文件与元数据的底线。
+- **前端已解决工具栏、自动补刮状态徽章与无障碍交互**：
+  - 在「已解决」页签顶部新增专属筛选与清理工具栏（`role="toolbar"`、`focusgroup="toolbar wrap"` + roving-tabindex 键盘导航回退、`role="status"` 独立状态行），提供 **全部 / 近 3 天 / 近 7 天 / 近 30 天** 分段筛选按钮、**全选当前 / 取消全选**、**删除所选**、**清除近 N 天**（筛选态）与 **全部清除**（均带二次 `confirm()` 安全提示与 Toast 反馈），列表拉取上限提升至 200 条并支持单条及按组整组勾选（原生 `<input type="checkbox">` + 显式 `<label for>`）；
+  - 分组卡片头部自动展示 `已自动补刮削 · NFO X / 图 Y`、`元数据已齐全`、`自动补刮待重试` 或 `归档库已入库（免补刮）` 徽章，单条卡片同步展示结案时间与补刮微标，「补刮削本组目录」退居低调重刮兜底按钮。
+- **自动化验收**：新增 `tests/test_transfer_repair_resolved_auto_scrape_and_cleanup.py`（5 项后端隔离用例覆盖同季去重自动补刮、平铺电影单文件安全降级、元数据齐全/`scrape=False` 跳过、补刮失败不阻塞结案与心跳重试、近 3/7/30 天筛选及勾选/窗口/全量清除防回灌）与 `tests/test_transfer_repair_resolved_ui.js`（前端工具栏、筛选、`aria-pressed`、自动补刮徽章与批量清除契约），均已注册至 `tests/run_all_tests.py`。
 
 ## v2.6.26 运维交互
 
@@ -410,19 +428,19 @@ flowchart TD
 | :--- | :--- |
 | `POST /api/moviepilot/transfer-repair/scan` | 启动增量发现与跨机存储核查诊断，返回拆分统计与 `truncated` |
 | `POST /api/moviepilot/transfer-repair/baseline/reset` | 重新锚定基线至 MP 最新失败 ID（或指定 ID）并可选清理旧脏记录 |
-| `GET /api/moviepilot/transfer-repair/summary` | 仪表盘汇总（自然日今日统计、基线状态、MP 版本、展开后的运行中队列） |
-| `GET /api/moviepilot/transfer-repair/items` | 分页列表与分组聚合（支持 `tab`、`category`、`keyword`、`group_by=work\|failure\|none`） |
+| `GET /api/moviepilot/transfer-repair/summary` | 仪表盘汇总（自然日今日统计、已解决近 3/7/30 天分档计数、基线状态、MP 版本、展开后的运行中队列） |
+| `GET /api/moviepilot/transfer-repair/items` | 分页列表与分组聚合（支持 `tab`、`category`、`keyword`、`days=3\|7\|30`、`group_by=work\|failure\|none`，已解决条目补充返回 `resolved_at`） |
 | `GET /api/moviepilot/transfer-repair/items/{id}` | 单项完整详情（原识别、新识别、存储证据、目标核验、MP 预览、核验进度） |
 | `POST /api/moviepilot/transfer-repair/items/{id}/recheck` | 只读重诊断（不触发整理） |
 | `POST /api/moviepilot/transfer-repair/items/{id}/preview` | 实时刷新 `FileItem`、匹配 `target-path` 并调 MP `preview=true` 校验 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/plan` | 保存用户补充选择、重算 `plan_hash` 并按作用域创建复用规则 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/verify` | 手动触发已提交任务的目标落地与伴随字幕核验 |
 | `POST /api/moviepilot/transfer-repair/execute` | 两阶段批量或单项执行（阶段 A 全量预检与预览 → 阶段 B `background=true` 异步入队 → 共享初检） |
-| `POST /api/moviepilot/transfer-repair/verify-inflight` | 单轮共享缓存批量推进当前在途（`submitted/verifying`）条目的队列与目标落地核验 |
+| `POST /api/moviepilot/transfer-repair/verify-inflight` | 单轮共享缓存批量推进当前在途（`submitted/verifying`）条目的队列与目标落地核验，并对新结案条目按目标目录去重自动补刮削 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/restore` | 将已搁置保护、源缺失跳过或脱离 MP 队列的卡滞项恢复至待处理（保留用户已确认季集） |
 | `POST /api/moviepilot/transfer-repair/restore-batch` | 单轮共享探测缓存批量恢复跳过/搁置项（`skipped_and_protected`）或批量处理脱离队列的空闲核验项（`stalled_executing`） |
-| `POST /api/moviepilot/transfer-repair/delete-batch` | 批量删除跳过/搁置本地记录（支持 `item_ids` 或 `scope=skipped_and_protected\|skipped_only\|protected_only`），严格锁定仅删 `skipped/protected` 并沉淀已见历史 ID 防回灌，不触碰 MP 历史与媒体文件 |
-| `POST /api/moviepilot/transfer-repair/items/{id}/scrape` | 对已落地条目的所属季/专属目录（或平铺单文件）调用 MP 免重拷补刮削并实盘清点 NFO/图片 |
+| `POST /api/moviepilot/transfer-repair/delete-batch` | 批量删除跳过/搁置或已解决本地记录（支持 `item_ids`、`scope=skipped_and_protected\|skipped_only\|protected_only\|resolved_selected\|resolved_all` 及可选 `days`），按域严格校验状态白名单并沉淀已见历史 ID 防回灌，绝不触碰 MP 历史与媒体文件 |
+| `POST /api/moviepilot/transfer-repair/items/{id}/scrape` | 手动重刮兜底接口：对已落地条目的所属季/专属目录（或平铺单文件）调用 MP 免重拷补刮削、实盘清点 NFO/图片并同步刷新同目录其他已解决条目状态 |
 | `POST /api/moviepilot/transfer-repair/items/{id}/protect` | 兼容接口：搁置或委派 `restore_repair_item` 恢复待处理（禁止对在途/已结案项加锁） |
 | `GET/PUT /api/moviepilot/transfer-repair/settings` | 读取与保存自动化设置（始终携带 `mp_client` 防 0 基线） |
 | `GET/POST /api/moviepilot/transfer-repair/rules`、`DELETE .../rules/{rule_id}` | 经验复用规则查询、创建与删除 |

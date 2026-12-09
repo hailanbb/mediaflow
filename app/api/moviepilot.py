@@ -1010,6 +1010,7 @@ class TransferRepairBatchRestoreRequest(BaseModel):
 class TransferRepairBatchDeleteRequest(BaseModel):
     item_ids: list[str] | None = None
     scope: str | None = None
+    days: int | None = None
 
 
 class TransferRepairPlanUpdateRequest(BaseModel):
@@ -1107,9 +1108,10 @@ async def list_transfer_repair_items(
     group_by: str = "work",
     limit: int = 100,
     offset: int = 0,
+    days: int | None = None,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """获取整理修复项列表与作品/故障组聚合视图。"""
+    """获取整理修复项列表与作品/故障组聚合视图（已解决页签支持按近 3/7/30 天筛选）。"""
     from app.services.transfer_repair_service import get_repair_items
     return await get_repair_items(
         db,
@@ -1119,6 +1121,7 @@ async def list_transfer_repair_items(
         group_by=group_by,
         limit=limit,
         offset=offset,
+        days=days,
     )
 
 
@@ -1327,11 +1330,12 @@ async def delete_transfer_repair_items_batch_endpoint(
     req: TransferRepairBatchDeleteRequest | None = None,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """批量删除跳过与搁置记录（仅清理 MediaFlow 本地台账并记住已见历史 ID 防回灌，绝不删 MP 历史或媒体文件）。"""
+    """批量删除跳过/搁置或已解决记录（仅清理 MediaFlow 本地台账并记住已见历史 ID 防回灌，绝不删 MP 历史或媒体文件）。"""
     from app.services.transfer_repair_service import delete_repair_items_batch
     item_ids = req.item_ids if req else None
     scope = req.scope if req else None
-    return await delete_repair_items_batch(db, item_ids=item_ids, scope=scope)
+    days = req.days if req else None
+    return await delete_repair_items_batch(db, item_ids=item_ids, scope=scope, days=days)
 
 
 @router.post("/transfer-repair/items/{item_id}/protect")

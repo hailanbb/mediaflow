@@ -353,6 +353,11 @@ class _StorageProbeCache:
         self._expected_target_cache[cache_key] = res
         return res
 
+    def invalidate_dir(self, storage: str, dir_path: str) -> None:
+        norm_dir = normalize_file_path(dir_path)
+        if norm_dir:
+            self._dir_cache.pop((storage or "local", norm_dir), None)
+
     async def list_dir(self, storage: str, dir_path: str) -> tuple[bool, list[dict[str, Any]], str]:
         norm_dir = normalize_file_path(dir_path)
         if not norm_dir:
@@ -2079,6 +2084,7 @@ async def verify_repair_item(
     item_id: str,
     *,
     probe_cache: _StorageProbeCache | None = None,
+    defer_auto_scrape: bool = False,
 ) -> dict[str, Any]:
     """对已提交整理的项目执行真实落地核验（第 7.3 节：绝不以接口返回成功冒充落地成功）。"""
     item = await db.get(TransferRepairItem, item_id)
@@ -2094,7 +2100,13 @@ async def verify_repair_item(
     owns_cache = probe_cache is None
     probe_cache = probe_cache or _StorageProbeCache(mp_client)
     try:
-        return await _verify_repair_item_impl(db, mp_client, item, probe_cache)
+        return await _verify_repair_item_impl(
+            db,
+            mp_client,
+            item,
+            probe_cache,
+            defer_auto_scrape=defer_auto_scrape,
+        )
     finally:
         if owns_cache:
             await probe_cache.close()
@@ -2105,6 +2117,8 @@ async def _verify_repair_item_impl(
     mp_client: MoviePilotClient,
     item: TransferRepairItem,
     probe_cache: _StorageProbeCache,
+    *,
+    defer_auto_scrape: bool = False,
 ) -> dict[str, Any]:
     evidence = json.loads(item.evidence_json or "{}")
     preview = json.loads(item.preview_json or "{}")
@@ -2243,7 +2257,19 @@ async def _verify_repair_item_impl(
         )
         item.updated_at = _utc_now()
         await db.commit()
-        return {"ok": True, "status": "resolved", "message": item.main_block_reason, "verification": ver}
+        auto_scrape_info: dict[str, Any] | None = None
+        if not defer_auto_scrape:
+            auto_scrape_info = await _auto_scrape_resolved_items(
+                db, mp_client, [item], probe_cache=probe_cache
+            )
+            ver = json.loads(item.verification_json or "{}")
+        return {
+            "ok": True,
+            "status": "resolved",
+            "message": item.main_block_reason,
+            "verification": ver,
+            "auto_scrape": auto_scrape_info,
+        }
 
     # 目标尚未核实落地 -> 对照 MP 实时整理队列判断是在拷贝排队还是已脱离队列（防假死盲等）
     q_ok, q_tasks = await probe_cache.get_mp_queue_tasks()
@@ -2811,12 +2837,17 @@ async def execute_repair_plans(
                     item.updated_at = _utc_now()
                     results_map[item.id] = {"id": item.id, "ok": False, "reason": f"执行异常: {exc}"}
 
-        # ── 阶段 C：共享一次探测缓存完成入队初检 ──
+        # ── 阶段 C：共享一次探测缓存完成入队初检，并对本轮即刻落地的条目按目录去重自动补刮削 ──
         if submitted_items:
             verify_cache = _StorageProbeCache(mp_client)
+            newly_resolved: list[TransferRepairItem] = []
             try:
                 for item in submitted_items:
-                    verify_res = await verify_repair_item(db, mp_client, item.id, probe_cache=verify_cache)
+                    verify_res = await verify_repair_item(
+                        db, mp_client, item.id, probe_cache=verify_cache, defer_auto_scrape=True
+                    )
+                    if verify_res.get("status") == "resolved":
+                        newly_resolved.append(item)
                     results_map[item.id] = {
                         "id": item.id,
                         "ok": verify_res.get("status") in ("submitted", "verifying", "resolved"),
@@ -2825,6 +2856,8 @@ async def execute_repair_plans(
                         "reason": verify_res.get("message") if verify_res.get("status") not in ("submitted", "verifying", "resolved") else None,
                         "message": verify_res.get("message") or "已提交 MoviePilot 整理队列，进入目标落地核验",
                     }
+                if newly_resolved:
+                    await _auto_scrape_resolved_items(db, mp_client, newly_resolved, probe_cache=verify_cache)
             finally:
                 await verify_cache.close()
     finally:
@@ -2863,21 +2896,34 @@ async def get_repair_summary(
             except Exception:
                 pass
 
+    now_utc = _utc_now()
     today_start = _today_start_utc()
+    cutoff_3d = now_utc - timedelta(days=3)
+    cutoff_7d = now_utc - timedelta(days=7)
+    cutoff_30d = now_utc - timedelta(days=30)
 
     status = TransferRepairItem.status
     code = TransferRepairItem.resolution_code
     when = func.coalesce(TransferRepairItem.resolved_at, TransferRepairItem.updated_at)
     res = await db.execute(
-        select(status, code, func.count(), func.sum(case((when >= today_start, 1), else_=0)))
+        select(
+            status,
+            code,
+            func.count(),
+            func.sum(case((when >= today_start, 1), else_=0)),
+            func.sum(case((when >= cutoff_3d, 1), else_=0)),
+            func.sum(case((when >= cutoff_7d, 1), else_=0)),
+            func.sum(case((when >= cutoff_30d, 1), else_=0)),
+        )
         .group_by(status, code)
     )
     counts = dict.fromkeys((
         "pending", "ready", "waiting_env", "needs_confirmation", "conflict", "executing",
-        "resolved_today", "resolved_total", "already_present_verified", "already_archived_verified",
+        "resolved_today", "resolved_total", "resolved_3d", "resolved_7d", "resolved_30d",
+        "already_present_verified", "already_archived_verified",
         "repaired_today", "skipped", "protected", "exhausted",
     ), 0)
-    for st, res_code, total, today in res:
+    for st, res_code, total, today, cnt_3d, cnt_7d, cnt_30d in res:
         if st in PENDING_STATUSES or st == "exhausted":
             counts["pending"] += total
         if st in ("ready", "needs_confirmation", "conflict", "skipped", "protected", "exhausted"):
@@ -2888,13 +2934,16 @@ async def get_repair_summary(
             counts["executing"] += total
         elif st == "resolved":
             counts["resolved_total"] += total
-            counts["resolved_today"] += today
+            counts["resolved_today"] += int(today or 0)
+            counts["resolved_3d"] += int(cnt_3d or 0)
+            counts["resolved_7d"] += int(cnt_7d or 0)
+            counts["resolved_30d"] += int(cnt_30d or 0)
             if res_code in ("already_present_verified", "superseded_by_success", "already_archived_verified"):
-                counts["already_present_verified"] += today
+                counts["already_present_verified"] += int(today or 0)
             if res_code == "already_archived_verified":
-                counts["already_archived_verified"] += today
+                counts["already_archived_verified"] += int(today or 0)
             elif res_code == "repaired":
-                counts["repaired_today"] += today
+                counts["repaired_today"] += int(today or 0)
 
     cursor = _load_scan_cursor(baseline)
     pending_gaps = cursor["pending_gaps"]
@@ -2949,9 +2998,12 @@ async def get_repair_items(
     group_by: str = "work",
     limit: int = 100,
     offset: int = 0,
+    days: int | None = None,
 ) -> dict[str, Any]:
-    """查询媒体整理修复项列表，支持按标签页分流与按作品/季/发布包或故障组聚合（第 9.2 节）。"""
+    """查询媒体整理修复项列表，支持按标签页分流、已解决按近 N 天筛选与按作品/季/发布包或故障组聚合（第 9.2 节）。"""
     query = select(TransferRepairItem)
+    resolved_when = func.coalesce(TransferRepairItem.resolved_at, TransferRepairItem.updated_at)
+    effective_days = int(days) if (days is not None and int(days) > 0) else None
 
     if tab == "pending":
         query = query.where(TransferRepairItem.status.in_(list(PENDING_STATUSES) + ["exhausted"]))
@@ -2959,6 +3011,9 @@ async def get_repair_items(
         query = query.where(TransferRepairItem.status.in_(["submitted", "verifying"]))
     elif tab == "resolved":
         query = query.where(TransferRepairItem.status == "resolved")
+        if effective_days is not None:
+            cutoff = _utc_now() - timedelta(days=effective_days)
+            query = query.where(resolved_when >= cutoff)
     elif tab == "rules_records":
         query = query.where(TransferRepairItem.status.in_(["skipped", "protected"]))
 
@@ -2974,7 +3029,10 @@ async def get_repair_items(
     total_res = await db.execute(select(func.count()).select_from(query.subquery()))
     total = int(total_res.scalar() or 0)
 
-    query = query.order_by(TransferRepairItem.latest_history_id.desc(), TransferRepairItem.updated_at.desc()).offset(offset).limit(limit)
+    if tab == "resolved":
+        query = query.order_by(resolved_when.desc(), TransferRepairItem.latest_history_id.desc()).offset(offset).limit(limit)
+    else:
+        query = query.order_by(TransferRepairItem.latest_history_id.desc(), TransferRepairItem.updated_at.desc()).offset(offset).limit(limit)
     items = (await db.execute(query)).scalars().all()
 
     items_data: list[dict[str, Any]] = []
@@ -3017,6 +3075,7 @@ async def get_repair_items(
             "verification": json.loads(it.verification_json or "{}"),
             "is_protected": it.is_protected,
             "retry_count": it.retry_count,
+            "resolved_at": it.resolved_at.isoformat() if it.resolved_at else None,
             "updated_at": it.updated_at.isoformat() if it.updated_at else None,
         })
 
@@ -3052,6 +3111,7 @@ async def get_repair_items(
 
     return {
         "total": total,
+        "days": effective_days,
         "items": items_data,
         "groups": list(groups_map.values()),
     }
@@ -3317,17 +3377,48 @@ async def delete_repair_items_batch(
     *,
     item_ids: list[str] | None = None,
     scope: str | None = None,
+    days: int | None = None,
 ) -> dict[str, Any]:
-    """批量删除跳过与搁置记录（仅清理 MediaFlow 本地台账，保留已见 MP 历史 ID 防下次扫描回灌）。"""
-    allowed_statuses = ["skipped", "protected"]
+    """批量删除跳过/搁置或已解决记录（仅清理 MediaFlow 本地台账，保留已见 MP 历史 ID 防下次扫描回灌）。"""
+    allowed_skip_statuses = ["skipped", "protected"]
     cleaned_ids = list(dict.fromkeys(str(x).strip() for x in (item_ids or []) if str(x).strip()))
+    effective_days = int(days) if (days is not None and int(days) > 0) else None
+    is_resolved_scope = scope in ("resolved_selected", "resolved_all", "resolved_only")
 
-    if cleaned_ids:
+    if scope == "resolved_selected":
+        if not cleaned_ids:
+            return {
+                "ok": False,
+                "deleted": 0,
+                "ignored": 0,
+                "skipped_deleted": 0,
+                "protected_deleted": 0,
+                "resolved_deleted": 0,
+                "message": "请先勾选要删除的已解决记录",
+            }
         rows = (
             await db.execute(
                 select(TransferRepairItem).where(
                     TransferRepairItem.id.in_(cleaned_ids),
-                    TransferRepairItem.status.in_(allowed_statuses),
+                    TransferRepairItem.status == "resolved",
+                )
+            )
+        ).scalars().all()
+        ignored_cnt = max(0, len(cleaned_ids) - len(rows))
+    elif scope in ("resolved_all", "resolved_only"):
+        stmt = select(TransferRepairItem).where(TransferRepairItem.status == "resolved")
+        if effective_days is not None:
+            cutoff = _utc_now() - timedelta(days=effective_days)
+            resolved_when = func.coalesce(TransferRepairItem.resolved_at, TransferRepairItem.updated_at)
+            stmt = stmt.where(resolved_when >= cutoff)
+        rows = (await db.execute(stmt)).scalars().all()
+        ignored_cnt = 0
+    elif cleaned_ids:
+        rows = (
+            await db.execute(
+                select(TransferRepairItem).where(
+                    TransferRepairItem.id.in_(cleaned_ids),
+                    TransferRepairItem.status.in_(allowed_skip_statuses),
                 )
             )
         ).scalars().all()
@@ -3336,7 +3427,7 @@ async def delete_repair_items_batch(
         rows = (
             await db.execute(
                 select(TransferRepairItem).where(
-                    TransferRepairItem.status.in_(allowed_statuses)
+                    TransferRepairItem.status.in_(allowed_skip_statuses)
                 )
             )
         ).scalars().all()
@@ -3366,19 +3457,28 @@ async def delete_repair_items_batch(
             "ignored": 0,
             "skipped_deleted": 0,
             "protected_deleted": 0,
-            "message": "请先勾选要删除的跳过/搁置记录或指定清理范围",
+            "resolved_deleted": 0,
+            "message": "请先勾选要删除的记录或指定清理范围",
         }
 
     if not rows:
-        msg = "当前没有可删除的跳过或搁置记录"
-        if ignored_cnt > 0:
-            msg = f"所选 {ignored_cnt} 条记录均不在跳过/搁置状态，未执行删除"
+        if is_resolved_scope:
+            msg = (
+                f"所选 {ignored_cnt} 条记录均不在已解决状态，未执行删除"
+                if ignored_cnt > 0
+                else (f"近 {effective_days} 天内没有可清除的已解决记录" if effective_days else "当前没有可清除的已解决记录")
+            )
+        else:
+            msg = "当前没有可删除的跳过或搁置记录"
+            if ignored_cnt > 0:
+                msg = f"所选 {ignored_cnt} 条记录均不在跳过/搁置状态，未执行删除"
         return {
             "ok": True,
             "deleted": 0,
             "ignored": ignored_cnt,
             "skipped_deleted": 0,
             "protected_deleted": 0,
+            "resolved_deleted": 0,
             "message": msg,
         }
 
@@ -3387,9 +3487,12 @@ async def delete_repair_items_batch(
     deleted_history_ids: set[int] = set()
     skipped_deleted = 0
     protected_deleted = 0
+    resolved_deleted = 0
     for it in rows:
         deleted_ids.append(it.id)
-        if it.status == "protected" or it.is_protected:
+        if it.status == "resolved":
+            resolved_deleted += 1
+        elif it.status == "protected" or it.is_protected:
             protected_deleted += 1
         else:
             skipped_deleted += 1
@@ -3417,20 +3520,228 @@ async def delete_repair_items_batch(
     await db.commit()
 
     parts: list[str] = []
+    if resolved_deleted:
+        parts.append(f"近 {effective_days} 天已解决记录 {resolved_deleted} 条" if (is_resolved_scope and effective_days) else f"已解决记录 {resolved_deleted} 条")
     if skipped_deleted:
         parts.append(f"跳过记录 {skipped_deleted} 条")
     if protected_deleted:
         parts.append(f"搁置记录 {protected_deleted} 条")
     detail = "（" + "、".join(parts) + "）" if parts else ""
-    extra = f"，另有 {ignored_cnt} 条非跳过/搁置项已自动忽略" if ignored_cnt else ""
+    extra = (
+        f"，另有 {ignored_cnt} 条非目标状态项已自动忽略"
+        if ignored_cnt
+        else ""
+    )
     return {
         "ok": True,
         "deleted": len(deleted_ids),
         "ignored": ignored_cnt,
         "skipped_deleted": skipped_deleted,
         "protected_deleted": protected_deleted,
-        "message": f"已删除 {len(deleted_ids)} 条本地记录{detail}{extra}（未触碰 MoviePilot 历史与媒体文件）",
+        "resolved_deleted": resolved_deleted,
+        "message": f"已清除 {len(deleted_ids)} 条本地记录{detail}{extra}（未触碰 MoviePilot 历史与媒体文件）",
     }
+
+
+def _resolve_scrape_target(item: TransferRepairItem) -> tuple[str, str, str, str, str] | None:
+    """解析已落地条目的补刮削目标（安全边界：季/作品专属目录用 dir，平铺分类目录严格降级为 file）。"""
+    ver = json.loads(item.verification_json or "{}")
+    preview = json.loads(item.preview_json or "{}")
+    pv_target = ""
+    for pv_it in (preview.get("items") or []):
+        if isinstance(pv_it, dict) and (pv_it.get("target") or pv_it.get("dest")):
+            pv_target = str(pv_it.get("target") or pv_it.get("dest") or "")
+            break
+    dest_file = normalize_file_path(ver.get("dest_path") or item.target_path or pv_target or "")
+    storage = (item.target_storage or item.dest_storage or item.src_storage or "local").strip() or "local"
+    if not dest_file or not posixpath.splitext(posixpath.basename(dest_file))[1]:
+        return None
+
+    parent_dir = posixpath.dirname(dest_file) or "/"
+    dir_name = posixpath.basename(parent_dir.rstrip("/"))
+    dir_lower = dir_name.lower()
+    is_dedicated_dir = bool(
+        dir_lower.startswith("season ")
+        or dir_lower in ("specials", "sps")
+        or "[tmdbid=" in parent_dir.lower()
+        or (item.title and item.title.strip() in dir_name)
+    )
+    scrape_path = parent_dir if is_dedicated_dir else dest_file
+    scrape_type = "dir" if is_dedicated_dir else "file"
+    return storage, scrape_path, scrape_type, parent_dir, dest_file
+
+
+def _inspect_dir_metadata(entries: list[dict[str, Any]], dest_file: str) -> tuple[int, int, bool]:
+    """清点目录内 NFO/图片数量，并判断该视频的专属 NFO 与图片是否已齐全。"""
+    dest_stem = posixpath.splitext(posixpath.basename(dest_file))[0].casefold()
+    nfo_cnt = 0
+    img_cnt = 0
+    has_item_nfo = False
+    has_item_img = False
+    for e in entries:
+        name = str(e.get("name") or "")
+        lower = name.casefold()
+        ext = posixpath.splitext(lower)[1]
+        if ext == ".nfo":
+            nfo_cnt += 1
+            if lower == f"{dest_stem}.nfo" or lower == "movie.nfo":
+                has_item_nfo = True
+        elif ext in (".jpg", ".jpeg", ".png", ".webp"):
+            img_cnt += 1
+            stem = posixpath.splitext(lower)[0]
+            if (
+                stem == dest_stem
+                or stem.startswith(f"{dest_stem}-")
+                or stem.startswith(f"{dest_stem}.")
+                or stem in ("poster", "fanart", "folder", "landscape", "backdrop")
+            ):
+                has_item_img = True
+    return nfo_cnt, img_cnt, bool(has_item_nfo and has_item_img)
+
+
+async def _auto_scrape_resolved_items(
+    db: AsyncSession,
+    mp_client: MoviePilotClient | None,
+    items: list[TransferRepairItem],
+    *,
+    probe_cache: _StorageProbeCache | None = None,
+    max_targets: int | None = None,
+) -> dict[str, Any]:
+    """对新落地结案条目按目标目录去重自动补刮削元数据（不阻塞结案、尊重目录 scrape=False 与归档库豁免）。"""
+    summary = {"targets": 0, "scraped": 0, "already_complete": 0, "skipped": 0, "failed": 0}
+    if not items:
+        return summary
+
+    # 按 (storage, scrape_path, scrape_type, parent_dir) 去重聚合，避免同季多集重复刮同一目录
+    grouped: dict[tuple[str, str, str, str], list[tuple[TransferRepairItem, str]]] = {}
+    dirty = False
+    for it in items:
+        if it.status != "resolved":
+            continue
+        ver = json.loads(it.verification_json or "{}")
+        if it.resolution_code == "already_archived_verified":
+            if ver.get("auto_scrape_status") != "skipped_archived":
+                ver["auto_scrape_status"] = "skipped_archived"
+                it.verification_json = json.dumps(ver, ensure_ascii=False)
+                dirty = True
+            summary["skipped"] += 1
+            continue
+        plan = json.loads(it.plan_json or "{}")
+        if plan.get("scrape") is False:
+            if ver.get("auto_scrape_status") != "skipped_by_config":
+                ver["auto_scrape_status"] = "skipped_by_config"
+                it.verification_json = json.dumps(ver, ensure_ascii=False)
+                dirty = True
+            summary["skipped"] += 1
+            continue
+        resolved_target = _resolve_scrape_target(it)
+        if not resolved_target:
+            summary["skipped"] += 1
+            continue
+        storage, scrape_path, scrape_type, parent_dir, dest_file = resolved_target
+        grouped.setdefault((storage, scrape_path, scrape_type, parent_dir), []).append((it, dest_file))
+
+    if not grouped:
+        if dirty:
+            await db.commit()
+        return summary
+
+    if not mp_client or not hasattr(mp_client, "scrape_media_path"):
+        for group_entries in grouped.values():
+            for it, _ in group_entries:
+                ver = json.loads(it.verification_json or "{}")
+                if not ver.get("auto_scrape_status"):
+                    ver["auto_scrape_status"] = "unsupported"
+                    it.verification_json = json.dumps(ver, ensure_ascii=False)
+                    dirty = True
+        if dirty:
+            await db.commit()
+        return summary
+
+    owns_cache = probe_cache is None
+    cache = probe_cache or _StorageProbeCache(mp_client)
+    try:
+        for (storage, scrape_path, scrape_type, parent_dir), group_entries in grouped.items():
+            if max_targets is not None and summary["targets"] >= max_targets:
+                break
+            summary["targets"] += 1
+
+            ok_pre, pre_entries, _ = await cache.list_dir(storage, parent_dir)
+            if ok_pre:
+                all_complete = True
+                nfo_cnt = 0
+                img_cnt = 0
+                for _, d_file in group_entries:
+                    n_c, i_c, item_ok = _inspect_dir_metadata(pre_entries, d_file)
+                    nfo_cnt, img_cnt = n_c, i_c
+                    if not item_ok:
+                        all_complete = False
+                if all_complete:
+                    now_dt = _utc_now()
+                    now_iso = now_dt.isoformat()
+                    for it, _ in group_entries:
+                        ver = json.loads(it.verification_json or "{}")
+                        ver["scraped_at"] = ver.get("scraped_at") or now_iso
+                        ver["scrape_path"] = scrape_path
+                        ver["scrape_type"] = scrape_type
+                        ver["nfo_count"] = nfo_cnt
+                        ver["image_count"] = img_cnt
+                        ver["auto_scraped"] = True
+                        ver["auto_scrape_status"] = "already_complete"
+                        ver.pop("auto_scrape_error", None)
+                        it.verification_json = json.dumps(ver, ensure_ascii=False)
+                        it.updated_at = now_dt
+                        dirty = True
+                    summary["already_complete"] += 1
+                    continue
+
+            try:
+                mp_res = await mp_client.scrape_media_path(scrape_path, storage=storage, item_type=scrape_type)
+            except Exception as exc:
+                mp_res = {"success": False, "message": f"调用 MoviePilot 自动补刮削异常: {exc}"}
+
+            now_dt = _utc_now()
+            now_iso = now_dt.isoformat()
+            if isinstance(mp_res, dict) and mp_res.get("success") is True:
+                cache.invalidate_dir(storage, parent_dir)
+                ok_post, post_entries, _ = await cache.list_dir(storage, parent_dir)
+                nfo_cnt, img_cnt = (0, 0)
+                if ok_post:
+                    nfo_cnt, img_cnt, _ = _inspect_dir_metadata(post_entries, group_entries[0][1])
+                for it, _ in group_entries:
+                    ver = json.loads(it.verification_json or "{}")
+                    ver["scraped_at"] = now_iso
+                    ver["scrape_path"] = scrape_path
+                    ver["scrape_type"] = scrape_type
+                    ver["nfo_count"] = nfo_cnt
+                    ver["image_count"] = img_cnt
+                    ver["auto_scraped"] = True
+                    ver["auto_scrape_status"] = "completed"
+                    ver.pop("auto_scrape_error", None)
+                    it.verification_json = json.dumps(ver, ensure_ascii=False)
+                    it.updated_at = now_dt
+                    dirty = True
+                summary["scraped"] += 1
+            else:
+                reason = str((mp_res or {}).get("message") or "MoviePilot 返回补刮削失败")
+                for it, _ in group_entries:
+                    ver = json.loads(it.verification_json or "{}")
+                    ver["scrape_path"] = scrape_path
+                    ver["scrape_type"] = scrape_type
+                    ver["auto_scrape_status"] = "failed"
+                    ver["auto_scrape_attempts"] = int(ver.get("auto_scrape_attempts") or 0) + 1
+                    ver["auto_scrape_error"] = reason
+                    it.verification_json = json.dumps(ver, ensure_ascii=False)
+                    it.updated_at = now_dt
+                    dirty = True
+                summary["failed"] += 1
+    finally:
+        if owns_cache:
+            await cache.close()
+
+    if dirty:
+        await db.commit()
+    return summary
 
 
 async def scrape_repair_target(
@@ -3449,30 +3760,10 @@ async def scrape_repair_target(
             "message": "该条目已在归档库完备入库，无需通过 MoviePilot 源库重复补刮削",
         }
 
-    ver = json.loads(item.verification_json or "{}")
-    preview = json.loads(item.preview_json or "{}")
-    pv_target = ""
-    for pv_it in (preview.get("items") or []):
-        if isinstance(pv_it, dict) and (pv_it.get("target") or pv_it.get("dest")):
-            pv_target = str(pv_it.get("target") or pv_it.get("dest") or "")
-            break
-    dest_file = normalize_file_path(ver.get("dest_path") or item.target_path or pv_target or "")
-    storage = (item.target_storage or item.dest_storage or item.src_storage or "local").strip() or "local"
-
-    if not dest_file or not posixpath.splitext(posixpath.basename(dest_file))[1]:
+    resolved_target = _resolve_scrape_target(item)
+    if not resolved_target:
         return {"ok": False, "message": "尚未记录有效的落地视频文件路径，请先完成整理落地核验"}
-
-    parent_dir = posixpath.dirname(dest_file) or "/"
-    dir_name = posixpath.basename(parent_dir.rstrip("/"))
-    dir_lower = dir_name.lower()
-    is_dedicated_dir = bool(
-        dir_lower.startswith("season ")
-        or dir_lower in ("specials", "sps")
-        or "[tmdbid=" in parent_dir.lower()
-        or (item.title and item.title.strip() in dir_name)
-    )
-    scrape_path = parent_dir if is_dedicated_dir else dest_file
-    scrape_type = "dir" if is_dedicated_dir else "file"
+    storage, scrape_path, scrape_type, parent_dir, dest_file = resolved_target
 
     if not hasattr(mp_client, "scrape_media_path"):
         return {"ok": False, "message": "当前客户端不支持远程补刮削接口"}
@@ -3487,23 +3778,52 @@ async def scrape_repair_target(
         return {"ok": False, "message": reason, "scrape_path": scrape_path}
 
     probe_cache = _StorageProbeCache(mp_client)
-    ok_list, entries, _ = await probe_cache.list_dir(storage, parent_dir)
-    nfo_cnt = 0
-    img_cnt = 0
+    try:
+        ok_list, entries, _ = await probe_cache.list_dir(storage, parent_dir)
+    finally:
+        await probe_cache.close()
+    nfo_cnt, img_cnt = (0, 0)
     if ok_list:
-        for e in entries:
-            ext = posixpath.splitext(str(e.get("name") or ""))[1].lower()
-            if ext == ".nfo":
-                nfo_cnt += 1
-            elif ext in (".jpg", ".jpeg", ".png", ".webp"):
-                img_cnt += 1
+        nfo_cnt, img_cnt, _ = _inspect_dir_metadata(entries, dest_file)
 
-    ver["scraped_at"] = _utc_now().isoformat()
+    now_dt = _utc_now()
+    now_iso = now_dt.isoformat()
+    ver = json.loads(item.verification_json or "{}")
+    ver["scraped_at"] = now_iso
     ver["scrape_path"] = scrape_path
+    ver["scrape_type"] = scrape_type
     ver["nfo_count"] = nfo_cnt
     ver["image_count"] = img_cnt
+    ver["auto_scrape_status"] = "completed"
+    ver.pop("auto_scrape_error", None)
     item.verification_json = json.dumps(ver, ensure_ascii=False)
-    item.updated_at = _utc_now()
+    item.updated_at = now_dt
+
+    # 目录级补刮削同步刷新同季/同目录下其他已解决条目的刮削状态快照
+    if scrape_type == "dir":
+        peer_rows = (
+            await db.execute(
+                select(TransferRepairItem).where(
+                    TransferRepairItem.status == "resolved",
+                    TransferRepairItem.id != item.id,
+                    TransferRepairItem.resolution_code != "already_archived_verified",
+                )
+            )
+        ).scalars().all()
+        for peer in peer_rows:
+            p_target = _resolve_scrape_target(peer)
+            if p_target and p_target[0] == storage and p_target[1] == scrape_path:
+                p_ver = json.loads(peer.verification_json or "{}")
+                p_ver["scraped_at"] = now_iso
+                p_ver["scrape_path"] = scrape_path
+                p_ver["scrape_type"] = scrape_type
+                p_ver["nfo_count"] = nfo_cnt
+                p_ver["image_count"] = img_cnt
+                p_ver["auto_scrape_status"] = "completed"
+                p_ver.pop("auto_scrape_error", None)
+                peer.verification_json = json.dumps(p_ver, ensure_ascii=False)
+                peer.updated_at = now_dt
+
     await db.commit()
 
     return {
@@ -3521,7 +3841,7 @@ async def verify_inflight_items(
     mp_client: MoviePilotClient,
     limit: int = 20,
 ) -> dict[str, Any]:
-    """批量推进当前在途（submitted/verifying）条目的落地核验（单轮共享存储与队列探测缓存）。"""
+    """批量推进当前在途（submitted/verifying）条目的落地核验，并对新结案条目按目录去重自动补刮削。"""
     ver_res = await db.execute(
         select(TransferRepairItem.id)
         .where(TransferRepairItem.status.in_(["submitted", "verifying"]))
@@ -3530,18 +3850,33 @@ async def verify_inflight_items(
     )
     ids = [row[0] for row in ver_res.all()]
     if not ids:
-        return {"verified": 0, "resolved": 0, "executing_remaining": 0}
+        return {"verified": 0, "resolved": 0, "auto_scraped": 0, "executing_remaining": 0}
 
     probe_cache = _StorageProbeCache(mp_client)
     resolved_cnt = 0
     failed_back_cnt = 0
+    newly_resolved_ids: list[str] = []
+    auto_scrape_summary = {"targets": 0, "scraped": 0, "already_complete": 0, "skipped": 0, "failed": 0}
     try:
         for item_id in ids:
-            r = await verify_repair_item(db, mp_client, item_id, probe_cache=probe_cache)
+            r = await verify_repair_item(
+                db, mp_client, item_id, probe_cache=probe_cache, defer_auto_scrape=True
+            )
             if r.get("status") == "resolved":
                 resolved_cnt += 1
+                newly_resolved_ids.append(item_id)
             elif r.get("status") not in ("submitted", "verifying"):
                 failed_back_cnt += 1
+
+        if newly_resolved_ids:
+            resolved_rows = (
+                await db.execute(
+                    select(TransferRepairItem).where(TransferRepairItem.id.in_(newly_resolved_ids))
+                )
+            ).scalars().all()
+            auto_scrape_summary = await _auto_scrape_resolved_items(
+                db, mp_client, resolved_rows, probe_cache=probe_cache
+            )
     finally:
         await probe_cache.close()
 
@@ -3554,17 +3889,25 @@ async def verify_inflight_items(
     return {
         "verified": len(ids),
         "resolved": resolved_cnt,
+        "auto_scraped": int(auto_scrape_summary.get("scraped", 0)),
+        "auto_scrape_summary": auto_scrape_summary,
         "returned_to_pending": failed_back_cnt,
         "executing_remaining": remaining,
     }
 
 
 async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient) -> dict[str, Any]:
-    """后台调度器单次心跳：核验在途项 → 定时增量扫描 → 自动修复 ready 项（受并发与额度约束）。"""
+    """后台调度器单次心跳：核验在途项并自动补刮削 → 近 24h 结案兜底补刮削 → 定时增量扫描 → 自动修复 ready 项。"""
     baseline = await get_or_create_baseline(db, mp_client)
-    tick_info: dict[str, Any] = {"verified": 0, "scanned": False, "auto_executed": 0, "executing_remaining": 0}
+    tick_info: dict[str, Any] = {
+        "verified": 0,
+        "auto_scraped": 0,
+        "scanned": False,
+        "auto_executed": 0,
+        "executing_remaining": 0,
+    }
 
-    # 1. 恢复并核验所有 submitted / verifying 项（R19）
+    # 1. 恢复并核验所有 submitted / verifying 项（R19），新结案条目按目标目录去重自动补刮削
     ver_res = await db.execute(
         select(TransferRepairItem.id)
         .where(TransferRepairItem.status.in_(["submitted", "verifying"]))
@@ -3572,10 +3915,59 @@ async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient
         .limit(20)
     )
     probe_cache = _StorageProbeCache(mp_client)
+    newly_resolved_ids: list[str] = []
     try:
         for (item_id,) in ver_res.all():
-            await verify_repair_item(db, mp_client, item_id, probe_cache=probe_cache)
+            r = await verify_repair_item(
+                db, mp_client, item_id, probe_cache=probe_cache, defer_auto_scrape=True
+            )
             tick_info["verified"] += 1
+            if r.get("status") == "resolved":
+                newly_resolved_ids.append(item_id)
+
+        if newly_resolved_ids:
+            resolved_rows = (
+                await db.execute(
+                    select(TransferRepairItem).where(TransferRepairItem.id.in_(newly_resolved_ids))
+                )
+            ).scalars().all()
+            scrape_res = await _auto_scrape_resolved_items(
+                db, mp_client, resolved_rows, probe_cache=probe_cache
+            )
+            tick_info["auto_scraped"] += int(scrape_res.get("scraped", 0))
+
+        # 1b. 近 24 小时内结案但尚未补刮削（或曾失败且重试 < 2 次）的条目轻量自动补刮兜底（每轮最多 3 个目录）
+        if hasattr(mp_client, "scrape_media_path"):
+            recent_cutoff = _utc_now() - timedelta(hours=24)
+            resolved_when = func.coalesce(TransferRepairItem.resolved_at, TransferRepairItem.updated_at)
+            recent_rows = (
+                await db.execute(
+                    select(TransferRepairItem)
+                    .where(
+                        TransferRepairItem.status == "resolved",
+                        TransferRepairItem.resolution_code.in_(
+                            ["repaired", "already_present_verified", "superseded_by_success"]
+                        ),
+                        resolved_when >= recent_cutoff,
+                    )
+                    .order_by(resolved_when.desc())
+                    .limit(30)
+                )
+            ).scalars().all()
+            pending_scrape_rows: list[TransferRepairItem] = []
+            for row in recent_rows:
+                ver = json.loads(row.verification_json or "{}")
+                st_scrape = str(ver.get("auto_scrape_status") or "")
+                if ver.get("scraped_at") or st_scrape in ("completed", "already_complete", "skipped_by_config", "skipped_archived", "unsupported"):
+                    continue
+                if st_scrape == "failed" and int(ver.get("auto_scrape_attempts") or 0) >= 2:
+                    continue
+                pending_scrape_rows.append(row)
+            if pending_scrape_rows:
+                fallback_scrape = await _auto_scrape_resolved_items(
+                    db, mp_client, pending_scrape_rows, probe_cache=probe_cache, max_targets=3
+                )
+                tick_info["auto_scraped"] += int(fallback_scrape.get("scraped", 0))
     finally:
         await probe_cache.close()
 

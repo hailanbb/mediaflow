@@ -2,7 +2,7 @@
 
 现行版本 `v2.6.27` · 2026-12-08。此前实盘记录与环境版本见下文各期核查日期。
 
-本文对应「MoviePilot 运维 → MoviePilot 资源站搜索与下载」（即手动 PT 资源检索与推送下载模块），与《[剧集订阅智能清理需求与交互方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.23.md)》《[电影订阅智能清理需求与交互方案](MediaFlow电影订阅智能清理需求与交互方案-v2.6.2.md)》《[媒体整理智能修复需求与交互方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.26.md)》同属 MoviePilot 运维域，职责严格解耦。本次变更见「v2.6.27 运维交互」，第 0 节记录 v2.6.1 ~ v2.6.27 现行落地能力与实盘依据，第 1 ~ 6 节定义检索模式、媒体识别三层闭环、安全护栏、接口契约与验收场景。
+本文对应「MoviePilot 运维 → MoviePilot 资源站搜索与下载」（即手动 PT 资源检索与推送下载模块），与《[剧集订阅智能清理需求与交互方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.23.md)》《[电影订阅智能清理需求与交互方案](MediaFlow电影订阅智能清理需求与交互方案-v2.6.2.md)》《[媒体整理智能修复需求与交互方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.28.md)》同属 MoviePilot 运维域，职责严格解耦。本次变更见「v2.6.27 运维交互」，第 0 节记录 v2.6.1 ~ v2.6.27 现行落地能力与实盘依据，第 1 ~ 6 节定义检索模式、媒体识别三层闭环、安全护栏、接口契约与验收场景。
 
 ---
 
@@ -138,5 +138,5 @@ v2.6.27 彻底废除 `{"title": body.title}` 假兜底，建立三层提交闭�
 ## 6. 核查范围与依据
 
 - 本地代码与测试：[MP 客户端](app/clients/moviepilot.py)、[MP 代理路由](app/api/moviepilot.py)、[前端页面](frontend/index.html)、[后端单元测试](tests/test_moviepilot.py)、[前端运维页测试](tests/test_v261_moviepilot_ui.js)、[前端静态审计](tests/audit_frontend.js)。
-- 相邻方案：[剧集订阅智能清理方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.23.md)、[电影订阅智能清理方案](MediaFlow电影订阅智能清理需求与交互方案-v2.6.2.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.26.md)、[缺集待补方案](MediaFlow缺集待补模块需求与交互方案-v2.6.12.md)。
+- 相邻方案：[剧集订阅智能清理方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.23.md)、[电影订阅智能清理方案](MediaFlow电影订阅智能清理需求与交互方案-v2.6.2.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.28.md)、[缺集待补方案](MediaFlow缺集待补模块需求与交互方案-v2.6.12.md)。
 - 外部契约：[MoviePilot v2 download.py](https://github.com/jxxghp/MoviePilot/blob/v2/app/api/endpoints/download.py)、[MoviePilot v2 context.py](https://github.com/jxxghp/MoviePilot/blob/v2/app/core/context.py)。
