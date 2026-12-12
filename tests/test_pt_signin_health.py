@@ -105,6 +105,12 @@ def _make_section(title: str, dates: list[str], rows: list[dict]) -> dict:
 
 
 class PtSigninHealthTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from datetime import datetime
+        self.clock = patch("app.services.pt_signin_service._site_now", return_value=datetime(2026, 12, 9, 16))
+        self.now_mock = self.clock.start()
+        self.addCleanup(self.clock.stop)
+
     def _sample_sites(self) -> list[dict]:
         return [
             {"id": 14, "name": "馒头", "domain": "m-team.cc", "url": "https://api.m-team.cc", "is_active": True, "public": False, "pri": 9},
@@ -170,6 +176,8 @@ class PtSigninHealthTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("12/7 未记录", by_name["新站未满3天"]["reason"])
 
     def test_pre_cron_morning_shifts_window_when_today_all_none(self):
+        from datetime import datetime
+        self.now_mock.return_value = datetime(2026, 12, 10, 1)
         dates = ["12/10", "12/9", "12/8", "12/7"]
         sign_rows = [
             _make_row("麒麟", "default", "今日未记录", [("none", "12月10日 未记录"), ("success", "12月9日 签到成功"), ("success", "12月8日 签到成功"), ("success", "12月7日 签到成功")]),
@@ -200,7 +208,9 @@ class PtSigninHealthTests(unittest.IsolatedAsyncioTestCase):
         ]
         fake_mp.close = AsyncMock()
 
-        with patch("app.clients.moviepilot.MoviePilotClient", return_value=fake_mp):
+        with (patch("app.clients.moviepilot.MoviePilotClient", return_value=fake_mp),
+              patch("app.api.system.get_settings") as settings):
+            settings.return_value.mp_url = settings.return_value.mp_token = True
             async with AsyncClient(transport=ASGITransport(app=_test_app), base_url="http://test") as client:
                 resp = await client.get("/api/system/health?force_refresh=true&scope=pt_signin")
 

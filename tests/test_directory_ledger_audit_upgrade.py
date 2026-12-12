@@ -289,7 +289,9 @@ class TestDirectoryLedgerAuditUpgrade(unittest.IsolatedAsyncioTestCase):
             exec_res = await execute_empty_shell_cleanup_plan(
                 db, plan_id=prev["plan_id"], cd2_client=cd2
             )
-            self.assertTrue(exec_res["ok"])
+            self.assertFalse(exec_res["ok"])
+            self.assertTrue(exec_res["partial_success"])
+            self.assertEqual(exec_res["total_count"], 2)
             self.assertEqual(exec_res["cleaned_count"], 1)
             self.assertNotIn(shell_show, cd2.dirs)
             self.assertIn(empty_show, cd2.dirs)

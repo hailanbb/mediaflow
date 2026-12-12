@@ -10,6 +10,7 @@
 """
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.31 订阅、补缺、清理、状态与恢复回归", "cmd": [sys.executable, "tests/test_v2631.py"], "type": "python"},
     {"name": "v2.6.30 PT 站点自动签到连续3日健康过滤、红绿灯判定与凌晨窗口顺延验收", "cmd": [sys.executable, "tests/test_pt_signin_health.py"], "type": "python"},
     {"name": "v2.6.30 顶部栏豆瓣后 PT 站点红绿灯胶囊与7日双轨看板前端契约验收", "cmd": ["node", "tests/test_pt_signin_ui.js"], "type": "node"},
     {"name": "v2.6.29 实盘目录与清理审计全局聚合、目录透视、零视频空壳清理与历史回执清理验收", "cmd": [sys.executable, "tests/test_directory_ledger_audit_upgrade.py"], "type": "python"},
@@ -113,7 +115,7 @@ LIVE_SUITES = [
     {"name": "23. 原生 Edge Playwright 无头浏览器 E2E 冒烟巡检", "cmd": [sys.executable, "tests/e2e_browser_smoke.py"], "type": "python"},
 ]
 
-def run_suite(include_live: bool = False, extended: bool = False):
+def run_suite(include_live: bool = False, extended: bool = False, jobs: int = 1):
     print("=" * 70)
     print("🚀 启动 MediaFlow 全矩阵自动化回归测试流水线")
     print("=" * 70)
@@ -132,7 +134,7 @@ def run_suite(include_live: bool = False, extended: bool = False):
     else:
         print(f"另有 {len(extra)} 个历史专项，可用 --extended 一并执行。")
 
-    for s in target_suites:
+    def run_one(s):
         print(f"\n▶ 正在执行套件: 【{s['name']}】...")
         t0 = time.time()
         suite_tmp_dir = tempfile.mkdtemp(prefix="mf-suite-")
@@ -144,9 +146,13 @@ def run_suite(include_live: bool = False, extended: bool = False):
                            MF_ARCHIVE_ROOT="/dst", MF_LIBRARY_ROOT="/dst")
         sub_env["MF_DATA_DIR"] = suite_tmp_dir
         sub_env["PYTHONIOENCODING"] = "utf-8"
+        cmd = s["cmd"]
+        if s not in LIVE_SUITES and cmd[0] == sys.executable:
+            cmd = [sys.executable, "-B", "tests/offline_suite.py", *(x for x in cmd[1:] if x != "-B")]
         try:
             res = subprocess.run(
-                s["cmd"],
+                cmd,
+                timeout=600,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -155,6 +161,8 @@ def run_suite(include_live: bool = False, extended: bool = False):
                 env=sub_env,
                 cwd=project_root,
             )
+        except subprocess.TimeoutExpired:
+            res = subprocess.CompletedProcess(cmd, 124, "", "单套测试超过 600 秒")
         finally:
             shutil.rmtree(suite_tmp_dir, ignore_errors=True)
         cost = time.time() - t0
@@ -172,9 +180,11 @@ def run_suite(include_live: bool = False, extended: bool = False):
             print(f"  ✓ 测试通过！(耗时 {cost:.2f}s)")
         else:
             print(f"  ✗ 测试失败！(耗时 {cost:.2f}s)")
-            print("  --- 错误详情 ---")
+            print("  --- 错误详情 ---", s["cmd"][-1])
             print(res.stderr or res.stdout)
 
+    with ThreadPoolExecutor(max_workers=1 if include_live else jobs) as pool:
+        list(pool.map(run_one, target_suites))
     total_cost = time.time() - start_total
     all_passed = all(r["passed"] for r in results)
 
@@ -193,4 +203,5 @@ def run_suite(include_live: bool = False, extended: bool = False):
         sys.exit(1)
 
 if __name__ == "__main__":
-    run_suite(include_live="--live" in sys.argv[1:], extended="--extended" in sys.argv[1:])
+    jobs = int(sys.argv[sys.argv.index("--jobs") + 1]) if "--jobs" in sys.argv else 1
+    run_suite(jobs=jobs, include_live="--live" in sys.argv[1:], extended="--extended" in sys.argv[1:])

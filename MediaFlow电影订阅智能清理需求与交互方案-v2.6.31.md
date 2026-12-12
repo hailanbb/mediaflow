@@ -1,8 +1,28 @@
-# MediaFlow「订阅清理」电影智能治理需求与交互方案
+# MediaFlow「订阅清理」电影智能治理需求与交互方案 v2.6.31
 
-现行版本 `v2.6.2` · 2026-12-02。此前实盘记录与环境版本见下文各期核查日期。
+> **当前基线**　MediaFlow v2.6.31 · 2026-12-12。本文先说明当前行为，再保留原有业务规则与历史案例。相同场景以当前版本说明为准。
 
-本文对应「MoviePilot 运维 → 订阅清理（剧集 / 电影）→ 电影」。与《[剧集订阅智能清理需求与交互方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.23.md)》共用独立分轨三阶段采集引擎、CD2 实盘核验索引、诚实批量进度状态机、CD2 实盘路径一键复制与高性能页面交互框架，并独立定义电影专属的 CD2 入库核验、老片死种补缺、发行阶段保护与异常特征清理规则。本次变更见「v2.6.2 运维交互」与「v2.6.1 运维交互」，第 0 节记录此前已上线的基础行为；第 1 ~ 11 节保留 v2.5.40 原始实盘调研基线与长期自动治理远景作为参考。
+## 核实远端结果后再改变电影订阅状态
+
+### 适用范围
+
+电影只管理订阅。暂停、恢复或退订均不使用剧集季目录清理逻辑。没有季号不能由此推断为第一季。
+
+### 操作与反馈
+
+1. 批量修改前核对所选电影、年份、TMDB ID 和目标状态。明确成功才改本地快照，超时或返回格式不明确时只读回一次，不重复提交。
+2. 部分失败时按条目核对 MP。失败项应维持原状态，刷新后仅对仍未生效的电影重试。电影清理不删除媒体文件。
+
+### 验收样例
+
+- 三个模拟响应分别成功、超时未生效和业务拒绝，成功数为 1。快照只更新第一条。
+- 模拟同一片名的电影和电视剧，电影操作不触发季目录删除。
+
+关联测试见 [模块回归](tests/test_v2540_subscription_cleaner.py) 和 [跨模块回归](tests/test_v2631.py)。升级与恢复步骤见 [恢复手册](RECOVERY.md)。
+
+---
+
+本文对应「MoviePilot 运维 → 订阅清理（剧集 / 电影）→ 电影」。与《[剧集订阅智能清理需求与交互方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.31.md)》共用独立分轨三阶段采集引擎、CD2 实盘核验索引、诚实批量进度状态机、CD2 实盘路径一键复制与高性能页面交互框架，并独立定义电影专属的 CD2 入库核验、老片死种补缺、发行阶段保护与异常特征清理规则。本次变更见「v2.6.2 运维交互」与「v2.6.1 运维交互」，第 0 节记录此前已上线的基础行为；第 1 ~ 11 节保留 v2.5.40 原始实盘调研基线与长期自动治理远景作为参考。
 
 ---
 
@@ -263,5 +283,5 @@ MP last_update 为空时不代填“无进展 60 天”。可用下载/整理历
 ## 11. 核查范围与依据
 
 - 本地代码与页面依据：[订阅诊断引擎](app/core/subscription_cleaner.py)、[CD2 实盘索引](app/services/subscription_cd2_index.py)、[订阅统一采集与补缺服务](app/services/subscription_governance_service.py)、[订阅操作服务](app/services/subscription_service.py)、[MP API](app/api/moviepilot.py)、[MP 客户端](app/clients/moviepilot.py)、[TMDB 客户端](app/clients/tmdb.py)、[前端页面](frontend/index.html)、[专项测试](tests/test_v2563_subscription_governance.py)、[基础测试](tests/test_moviepilot.py)。
-- 共用流程与既有需求：[剧集订阅智能清理方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.23.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.28.md)、[订阅清理历史改进](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)。
+- 共用流程与既有需求：[剧集订阅智能清理方案](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.31.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.31.md)、[订阅清理历史改进](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)。
 - 外部契约：[MP v2.15.6 媒体库接口](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/api/endpoints/mediaserver.py)、[订阅模型与状态](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/db/models/subscribe.py)、[订阅写入接口](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/api/endpoints/subscribe.py)、[TMDB 电影发行日期](https://developer.themoviedb.org/reference/movie-release-dates)。

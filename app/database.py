@@ -64,6 +64,7 @@ async def get_db() -> AsyncGenerator[AsyncSession, None]:
 def _migrate_legacy_columns(sync_conn) -> None:
     """为历史 SQLite 表按需幂等补齐新增列（防止升级后 no such column 报错）。"""
     migrations: dict[str, list[tuple[str, str]]] = {
+        "gap_fill_episodes": [("submitted_at", "DATETIME")],
         "season_records": [
             ("evidence_json", "TEXT"),
             ("conflict_json", "TEXT"),

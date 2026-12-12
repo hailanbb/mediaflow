@@ -41,6 +41,7 @@ class GapFillEpisode(Base):
     covered_episodes_json: Mapped[str] = mapped_column(Text, default="[]")
     search_diag_json: Mapped[str] = mapped_column(Text, default="{}")
     is_legacy_inferred: Mapped[bool] = mapped_column(Boolean, default=False)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_reconciled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(

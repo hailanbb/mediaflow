@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import logging
 import re
 from typing import Any
@@ -217,6 +217,24 @@ def _extract_autosignin_tables(page_payload: Any) -> dict[str, Any]:
     return {"dates": all_dates, "sign": tracks["sign"], "login": tracks["login"]}
 
 
+def _site_now() -> datetime:
+    return datetime.now(timezone(timedelta(hours=8)))
+
+
+def _matrix_day(label: str, today: date) -> date | None:
+    m = re.fullmatch(r"(?:(\d{4})[-/年])?(\d{1,2})[-/月](\d{1,2})日?", label.strip())
+    if not m:
+        return None
+    for year in ([int(m[1])] if m[1] else [today.year, today.year - 1]):
+        try:
+            day = date(year, int(m[2]), int(m[3]))
+        except ValueError:
+            continue
+        if day <= today:
+            return day
+    return None
+
+
 def evaluate_autosignin_pt_health(
     plugin_config: dict[str, Any] | None,
     page_payload: Any,
@@ -254,6 +272,11 @@ def evaluate_autosignin_pt_health(
 
     parsed = _extract_autosignin_tables(page_payload)
     all_dates: list[str] = list(parsed.get("dates") or [])
+    clock = _site_now()
+    dates = [_matrix_day(label, clock.date()) for label in all_dates]
+    valid_headers = None not in dates and len(set(dates)) == len(dates)
+    if valid_headers and dates:
+        all_dates.sort(key=lambda label: _matrix_day(label, clock.date()), reverse=True)
     sign_rows: dict[str, dict[str, Any]] = parsed.get("sign") or {}
     login_rows: dict[str, dict[str, Any]] = parsed.get("login") or {}
 
@@ -304,12 +327,16 @@ def evaluate_autosignin_pt_health(
             if lr and (lr["days"].get(first_date) or {}).get("state", "none") != "none":
                 any_recorded_today = True
                 break
-        if not any_recorded_today and len(all_dates) >= required_days + 1:
+        if not any_recorded_today and clock.hour < 12 and len(all_dates) >= required_days + 1:
             today_pending = True
             window_start = 1
 
     window_dates = all_dates[window_start : window_start + required_days]
 
+    dates_ok = valid_headers and all(
+        _matrix_day(label, clock.date()) == clock.date() - timedelta(days=i)
+        for i, label in enumerate(all_dates[:window_start + required_days])
+    )
     evaluated_sites: list[dict[str, Any]] = []
     for sname, meta in pt_candidates:
         sid = int(meta["id"]) if meta and meta.get("id") is not None else None
@@ -343,7 +370,7 @@ def evaluate_autosignin_pt_health(
 
         window_slice = [d for d in merged_days if d["in_window"]]
         consecutive_ok = (
-            len(window_slice) >= required_days
+            plugin_enabled and dates_ok and len(window_slice) >= required_days
             and (has_sign or has_login)
             and all(d["day_ok"] for d in window_slice)
         )
@@ -369,7 +396,11 @@ def evaluate_autosignin_pt_health(
         else:
             lamp = "red"
             reason = ""
-            if not window_slice or len(window_slice) < required_days:
+            if not plugin_enabled:
+                reason = "插件已停用"
+            elif not dates_ok:
+                reason = "日期不连续、重复或未更新，无法核实"
+            elif not window_slice or len(window_slice) < required_days:
                 reason = f"插件历史不足 {required_days} 日，暂无法确认连续 {required_days} 日正常"
             else:
                 # 优先提取核验窗口内首个异常日的明确报错/未确认提示
@@ -420,8 +451,10 @@ def evaluate_autosignin_pt_health(
     red_count = sum(1 for s in evaluated_sites if s["lamp"] == "red")
     total_pt = len(evaluated_sites)
 
-    if total_pt == 0:
-        overall_status = "plugin_disabled" if not plugin_enabled else "empty"
+    if not plugin_enabled:
+        overall_status = "plugin_disabled"
+    elif total_pt == 0:
+        overall_status = "empty"
     elif red_count > 0:
         overall_status = "has_red"
     else:
@@ -505,6 +538,9 @@ async def check_pt_signin_health(
         page_obj = None if isinstance(page_res, Exception) else page_res
         sites_list = sites_res if isinstance(sites_res, list) else []
 
+        if not cfg_dict or not isinstance(page_obj, (list, dict)) or not isinstance(sites_res, list):
+            return {"ok": False, "status": "partial", "sites": [], "checked_at": now_iso,
+                    "error": "插件配置、状态页或站点目录不完整，无法核实签到"}
         return evaluate_autosignin_pt_health(
             cfg_dict,
             page_obj,

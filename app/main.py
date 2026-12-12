@@ -92,7 +92,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     repair_scheduler_task = None
     _cmd_str = " ".join(sys.argv).lower()
     _is_test = ("pytest" in sys.modules or "pytest" in _cmd_str or "unittest" in _cmd_str)
-    if not _is_test:
+    import os
+    if not _is_test and os.getenv("MEDIAFLOW_ISOLATED_TEST") != "1":
         try:
             from app.services.transfer_repair_service import transfer_repair_scheduler_loop
             repair_scheduler_task = asyncio.create_task(transfer_repair_scheduler_loop(poll_seconds=60))
@@ -139,7 +140,7 @@ async def auth_middleware(request: Request, call_next):
         path = request.url.path
         # 白名单：首页、静态文件、文档与健康检查放行
         is_public = (
-            path in ("/", "/index.html", "/favicon.ico", "/api/system/version")
+            path in ("/", "/index.html", "/favicon.ico", "/api/system/version", "/api/system/ready")
             or path.startswith(("/static/", "/docs", "/openapi.json", "/api/system/health"))
             or path.endswith((".html", ".css", ".js", ".ico", ".png", ".svg", ".woff", ".woff2"))
         )

@@ -13,3 +13,10 @@ scratch/
 .test-deps/
 .wrangler/
 .dev.vars
+*.log
+.venv/
+*.db-wal
+*.db-shm
+backups/
+.env.*
+!.env.example

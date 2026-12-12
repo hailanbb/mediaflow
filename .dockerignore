@@ -8,3 +8,15 @@ data/
 *.md
 .vscode/
 .idea/
+*.log
+.env.*
+.venv/
+.test-deps/
+scratch/
+reports/
+backups/
+manual-actions-*/
+mf-probe-*/
+tests/
+scripts/
+**/*.db*

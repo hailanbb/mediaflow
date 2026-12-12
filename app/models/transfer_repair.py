@@ -11,6 +11,13 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.database import Base
 
 
+class DismissedRepairHistory(Base):
+    """用户主动移除的 MP 历史记录，独立于扫描去重窗口。"""
+    __tablename__ = "dismissed_repair_history"
+    origin: Mapped[str] = mapped_column(String(256), primary_key=True)
+    history_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+
+
 class TransferRepairBaseline(Base):
     """MoviePilot 媒体整理修复接管基线与全局自动化设置。"""
 

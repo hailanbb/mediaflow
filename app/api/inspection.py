@@ -34,6 +34,7 @@ async def run_inspection(task_id: str, db: AsyncSession = Depends(get_db)) -> St
 
     from app.services.task_service import TASK_RUNNING_WORKERS
     async with _RUN_TASK_LOCK:
+        await db.refresh(task)
         existing_worker = TASK_RUNNING_WORKERS.get(task_id)
         if existing_worker and not existing_worker.done():
             if task.status == "paused":
@@ -46,6 +47,8 @@ async def run_inspection(task_id: str, db: AsyncSession = Depends(get_db)) -> St
         if task.status in ("running", "stopping") or prog.get("status") in ("running", "stopping"):
             return StatusResponse(ok=False, message="任务正在执行或保存中，请等待完成")
 
+        task.status = "running"
+        await db.commit()
         TASK_CANCELLED.discard(task_id)
         # 1. 立即重置内存中的进度状态为初始 running
         TASK_PROGRESS[task_id] = {
@@ -59,11 +62,6 @@ async def run_inspection(task_id: str, db: AsyncSession = Depends(get_db)) -> St
             "error": None,
         }
 
-        # 2. 标记数据库任务状态为 running
-        task.status = "running"
-        await db.commit()
-
-        # 3. 异步启动后台分析并登记 worker (P1-7 原子认领)
         TASK_RUNNING_WORKERS[task_id] = asyncio.create_task(start_background_inspection(task_id))
     return StatusResponse(
         ok=True,
@@ -71,41 +69,55 @@ async def run_inspection(task_id: str, db: AsyncSession = Depends(get_db)) -> St
     )
 
 
+async def _change_inspection(task_id: str, db: AsyncSession, action: str) -> StatusResponse:
+    from app.services.task_service import TASK_RUNNING_WORKERS
+    async with _RUN_TASK_LOCK:
+        task = await db.get(Task, task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if action == "stop":
+            return await _stop_inspection(task_id, task, db)
+        worker = TASK_RUNNING_WORKERS.get(task_id)
+        if not worker or worker.done():
+            if task.status in ("running", "paused", "stopping"):
+                task.status = "stopped"
+                await db.commit()
+            TASK_PROGRESS.pop(task_id, None)
+            return StatusResponse(ok=False, message="没有可操作的初检任务，请重新初检")
+        expected, target = ("running", "paused") if action == "pause" else ("paused", "running")
+        if task.status != expected or task_id in TASK_CANCELLED:
+            return StatusResponse(ok=False, message="任务状态已变化，请刷新")
+        task.status = target
+        await db.commit()
+        if worker.done():
+            await db.refresh(task)
+            if task.status == target:
+                task.status = "stopped"
+                await db.commit()
+            return StatusResponse(ok=False, message="初检已结束，请刷新")
+        if action == "pause":
+            await pause_task(task_id)
+            return StatusResponse(ok=True, message="初检任务已暂停")
+        await resume_task(task_id)
+        return StatusResponse(ok=True, message="初检任务已恢复执行")
+
+
 @router.post("/{task_id}/pause", response_model=StatusResponse)
 async def pause_inspection(task_id: str, db: AsyncSession = Depends(get_db)) -> StatusResponse:
-    """暂停正在进行的初检任务。"""
-    task = await db.get(Task, task_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
-
-    await pause_task(task_id)
-    task.status = "paused"
-    await db.commit()
-
-    return StatusResponse(ok=True, message="初检任务已暂停")
+    return await _change_inspection(task_id, db, "pause")
 
 
 @router.post("/{task_id}/resume", response_model=StatusResponse)
 async def resume_inspection(task_id: str, db: AsyncSession = Depends(get_db)) -> StatusResponse:
-    """恢复/继续暂停的初检任务。"""
-    task = await db.get(Task, task_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
-
-    await resume_task(task_id)
-    task.status = "running"
-    await db.commit()
-
-    return StatusResponse(ok=True, message="初检任务已恢复执行")
+    return await _change_inspection(task_id, db, "resume")
 
 
 @router.post("/{task_id}/stop", response_model=StatusResponse)
 async def stop_inspection(task_id: str, db: AsyncSession = Depends(get_db)) -> StatusResponse:
-    """停止/终止初检任务，保留已分析好的数据。"""
-    task = await db.get(Task, task_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
+    return await _change_inspection(task_id, db, "stop")
 
+
+async def _stop_inspection(task_id, task, db):
     from app.services.task_service import TASK_RUNNING_WORKERS, TASK_PROGRESS, TASK_CANCELLED
     worker = TASK_RUNNING_WORKERS.get(task_id)
     # 若无活跃协程 worker，直接将持久化状态更新为 stopped，防止孤儿任务卡在 running

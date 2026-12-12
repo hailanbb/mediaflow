@@ -883,7 +883,7 @@ async def execute_show_root_cleanup_plan(
     items_by_path: dict[str, dict[str, Any]] = saved["items_by_path"]
     target_paths = (
         [posixpath.normpath(p) for p in selected_show_paths if p]
-        if selected_show_paths
+        if selected_show_paths is not None
         else list(items_by_path.keys())
     )
     if not target_paths or not (set(target_paths) <= set(items_by_path.keys())):
@@ -906,6 +906,9 @@ async def execute_show_root_cleanup_plan(
     cleaned_count = 0
 
     try:
+        target_paths = list(dict.fromkeys(target_paths))
+        if not await media_plans.claim_cleanup(db, plan_id, "show_root_cleanup"):
+            return {"ok": False, "message": "计划已认领或过期，请核对最新回执", "results": []}
         for top_path in target_paths:
             plan_item = items_by_path[top_path]
             arc_show_path = plan_item["target_show_path"]
@@ -1201,8 +1204,8 @@ async def execute_show_root_cleanup_plan(
 
         # 消费成功后使本次计划令牌置为已执行，防重复误用
         plan_row = await db.get(OperationLog, plan_id)
-        if plan_row is not None and cleaned_count == len(target_paths):
-            plan_row.status = "completed"
+        if plan_row is not None:
+            plan_row.status = "completed" if cleaned_count == len(target_paths) else "partial" if cleaned_count else "failed"
 
         if affected_tasks:
             from app.services.gap_fill_tracker import refresh_task_summary

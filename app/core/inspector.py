@@ -3042,6 +3042,7 @@ async def _discover_shows(
     scan_stats: dict[str, Any] | None = None,
     dir_states: dict[str, dict[str, Any]] | None = None,
     failed_dirs_out: list[dict[str, Any]] | None = None,
+    force_refresh: bool = False,
     nested_ancestor: dict[str, Any] | None = None,
     top_dir_key: str = "",
 ) -> None:
@@ -3081,7 +3082,7 @@ async def _discover_shows(
             pass
 
     try:
-        items = await cd2_client.list_files(dir_path)
+        items = await cd2_client.list_files(dir_path, force_refresh=True) if force_refresh else await cd2_client.list_files(dir_path)
     except Exception as e:
         if log:
             log.warning("递归扫描 %s 失败: %s", dir_path, e)
@@ -3267,6 +3268,7 @@ async def _discover_shows(
                 scan_stats=scan_stats,
                 dir_states=dir_states,
                 failed_dirs_out=failed_dirs_out,
+                force_refresh=force_refresh,
                 nested_ancestor=child_nested_ctx,
                 top_dir_key=child_top_key,
             )

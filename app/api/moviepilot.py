@@ -145,6 +145,22 @@ class BatchDeleteSubscriptionsRequest(BaseModel):
     cleanup_source: bool = False  # 仅限电视剧：退订后联动彻底删除受控源季目录及空剧集目录并刷新 CD2
 
 
+async def _set_subscription_state(mp, sid: int, state: str) -> None:
+    """明确成功才更新本地。响应丢失时只读回一次，绝不重复写。"""
+    try:
+        result = await mp.update_subscription_status(sid, state)
+    except Exception:
+        result = None
+    if isinstance(result, dict):
+        if result.get("success") is True:
+            return
+        if result.get("success") is False:
+            raise ValueError(result.get("message") or "MoviePilot 拒绝变更")
+    entries = await mp.list_subscriptions()
+    if not any(str(x.get("id") or x.get("sub_id")) == str(sid) and x.get("state") == state for x in entries):
+        raise ValueError("MoviePilot 未确认变更，请刷新订阅后核对")
+
+
 class SubscriptionStatusUpdateRequest(BaseModel):
     state: str  # "S" (暂停) | "R" (追更) | "P" (待定)
 
@@ -364,7 +380,7 @@ async def update_single_subscription_status(
     mp = MoviePilotClient()
     from app.models.operation import OperationLog
     try:
-        res = await mp.update_subscription_status(sub_id, body.state)
+        await _set_subscription_state(mp, sub_id, body.state)
         state_name = "暂停观察 (S)" if body.state == "S" else ("活跃追更 (R)" if body.state == "R" else f"待定 ({body.state})")
         op_log = OperationLog(
             action="update_subscription_status",
@@ -401,6 +417,7 @@ async def batch_update_subscription_status(
     success_count = 0
     fail_count = 0
     errors: list[str] = []
+    succeeded = []
     total_count = len(body.sub_ids)
     state_name = "暂停观察 (S)" if body.state == "S" else ("活跃追更 (R)" if body.state == "R" else f"待定 ({body.state})")
 
@@ -426,7 +443,8 @@ async def batch_update_subscription_status(
                 message=f"正在变更第 {idx + 1}/{total_count} 项（已完成 {idx} 项）：订阅 #{sid}...",
             )
             try:
-                await mp.update_subscription_status(sid, body.state)
+                await _set_subscription_state(mp, sid, body.state)
+                succeeded.append(sid)
                 success_count += 1
             except Exception as e:
                 fail_count += 1
@@ -442,12 +460,12 @@ async def batch_update_subscription_status(
         if success_count > 0:
             op_log = OperationLog(
                 action="batch_update_subscription_status",
-                status="completed",
-                detail_json=json.dumps({"sub_ids": body.sub_ids, "state": body.state, "success_count": success_count}, ensure_ascii=False),
+                status="partial" if fail_count else "completed",
+                detail_json=json.dumps({"sub_ids": succeeded, "failed_count": fail_count, "state": body.state, "success_count": success_count}, ensure_ascii=False),
             )
             db.add(op_log)
             await db.commit()
-            await mutate_unified_snapshot_on_state_change(db, body.sub_ids, body.state)
+            await mutate_unified_snapshot_on_state_change(db, succeeded, body.state)
 
         msg = f"批量变更状态完成：成功 {success_count} 项设置为 {state_name}"
         if fail_count > 0:
@@ -460,7 +478,7 @@ async def batch_update_subscription_status(
             progress_pct=100,
             message=msg,
         )
-        return StatusResponse(ok=success_count > 0, message=msg)
+        return StatusResponse(ok=fail_count == 0, message=msg + ("。失败项 " + "、".join(errors[:5]) if errors else ""))
     finally:
         await mp.close()
 
@@ -735,7 +753,6 @@ async def batch_delete_subscriptions(
         sub_name_map: dict[int, str] = {}
         sub_obj_map: dict[int, dict] = {}
         mp_list_loaded = False
-        prefetched_queues: tuple[list[dict], list[dict]] | None = None
         shared_cd2_snap: dict | None = None
         cd2_snap_dirty = False
         try:
@@ -751,12 +768,6 @@ async def batch_delete_subscriptions(
             log.warning("获取订阅列表映射失败: %s", map_err)
 
         if cleanup_source:
-            try:
-                q_dl, q_tr = await asyncio.gather(mp.get_active_downloads(), mp.get_transfer_queue())
-                if isinstance(q_dl, list) and isinstance(q_tr, list):
-                    prefetched_queues = (q_dl, q_tr)
-            except Exception as q_err:
-                log.debug("预获取 MP 队列失败，回退按条校验: %s", q_err)
             try:
                 loaded_snap = await load_cd2_snapshot(db)
                 if isinstance(loaded_snap, dict):
@@ -774,12 +785,12 @@ async def batch_delete_subscriptions(
                 await db.commit()
                 unflushed_op_logs.clear()
             if cd2_snap_dirty and isinstance(shared_cd2_snap, dict):
-                await save_cd2_snapshot(db, shared_cd2_snap)
+                await save_cd2_snapshot(db, shared_cd2_snap, strict=True)
                 cd2_snap_dirty = False
             if unflushed_evict_ids:
                 evict_chunk = list(unflushed_evict_ids)
-                unflushed_evict_ids.clear()
                 await mutate_unified_snapshot_on_delete(db, evict_chunk)
+                del unflushed_evict_ids[:len(evict_chunk)]
 
         for idx, sid in enumerate(body.sub_ids):
             title = (
@@ -809,7 +820,7 @@ async def batch_delete_subscriptions(
                         if cur_diag.is_protected:
                             raise ValueError(f"订阅处于保护状态（{cur_diag.clean_rule_name}），已拦截退订")
                     if cleanup_source and not is_movie_sub(current_sub):
-                        await check_queues(mp, current_sub, prefetched_queues=prefetched_queues)
+                        await check_queues(mp, current_sub)
                     await mp.delete_subscription(sid)
                     mp_deleted = True
 
@@ -829,6 +840,7 @@ async def batch_delete_subscriptions(
                             )
 
                         try:
+                            await check_queues(mp, current_sub)
                             cleanup_info = await cleanup_subscription_source_season(
                                 db,
                                 disk,
@@ -861,9 +873,9 @@ async def batch_delete_subscriptions(
 
                     op_log = OperationLog(
                         action="unsubscribe_and_cleanup" if cleanup_source else "unsubscribe",
-                        status="completed",
+                        status="partial" if cleanup_info and cleanup_info.get("status") not in ("cleaned", "no_source") else "completed",
                         detail_json=json.dumps(
-                            {"sub_id": sid, "title": title, "cleanup_source": cleanup_source, "cleanup_info": cleanup_info},
+                            {"unsubscribe": "confirmed", "sub_id": sid, "title": title, "cleanup_source": cleanup_source, "cleanup_info": cleanup_info},
                             ensure_ascii=False,
                         ),
                     )
@@ -886,6 +898,7 @@ async def batch_delete_subscriptions(
                 try:
                     await _flush_batch_checkpoint()
                 except Exception as fl_err:
+                    await db.rollback()
                     log.warning("批量退订增量落盘快照失败（将在批次末尾重试）: %s", fl_err)
 
             extra_prog = f" · 已删源 {cleaned_seasons} 季" if cleanup_source else ""
@@ -898,7 +911,13 @@ async def batch_delete_subscriptions(
                 message=f"已完成 {idx + 1}/{total_count} 项：《{title}》 (退订成功 {success_count}{extra_prog}{gone_prog} · 失败 {fail_count})",
             )
 
-        await _flush_batch_checkpoint()
+        try:
+            await _flush_batch_checkpoint()
+        except Exception:
+            await db.rollback()
+            msg = f"MP 已确认退订 {success_count} 项，本地快照未同步。请刷新订阅和 CD2 盘点，勿重复退订。"
+            update_batch_action_progress(status="failed", message=msg)
+            return StatusResponse(ok=False, message=msg)
 
         if cleanup_source:
             msg = f"批量退订+删源完成：成功退订 {success_count} 项"

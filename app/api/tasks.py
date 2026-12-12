@@ -203,13 +203,17 @@ class ClearCleanupAuditsRequest(BaseModel):
 async def get_global_directory_ledger(
     scope_root: str = "",
     include_deleted: bool = False,
+    summary_only: bool = False,
+    audit_offset: int = 0,
+    audit_state: str = "",
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """读取独立于初检任务的实盘物理目录账本与清理审计回执（即使任务删除后仍可查阅，R5/R6/P2）."""
     from app.services.directory_ledger_service import query_directory_ledger_and_audits
 
     return await query_directory_ledger_and_audits(
-        db, scope_root=scope_root, include_deleted=include_deleted
+        db, scope_root=scope_root, include_deleted=include_deleted,
+        summary_only=summary_only, audit_offset=audit_offset, audit_state=audit_state
     )
 
 
@@ -232,11 +236,6 @@ async def refresh_global_directory_ledger_endpoint(
         try:
             return await refresh_all_known_directory_ledgers(db)
         except ValueError as exc:
-            if req_scope:
-                try:
-                    return await refresh_live_directory_ledger(db, scope_root=req_scope)
-                except ValueError as inner_exc:
-                    raise HTTPException(status_code=400, detail=str(inner_exc)) from inner_exc
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:

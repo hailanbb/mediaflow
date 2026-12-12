@@ -79,6 +79,7 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
         mp = AsyncMock()
         mp.search_resources.return_value = []
         mp.clear_transfer_history_for_episodes.return_value = {"cleared_count": 1}
+        mp.recognize_media.return_value = {"title": "测试剧集", "type": "电视剧"}
         body = dict(title="测试剧集 S01", show_title="测试剧集", download_url="mock", season=1)
         with patch.object(api, "MoviePilotClient", return_value=mp), patch.object(api, "_check_mp_configured"):
             await api.search_resources(api._SearchRequest(keyword="", tmdb_id=123, media_type="movie"))
@@ -93,7 +94,7 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
             mp.clear_transfer_history_for_episodes.assert_not_awaited()
             result = await api.download_resource(api._DownloadRequest(**body, episodes=[2], clean_transfer_history=True))
             self.assertTrue(result.ok)
-            mp.clear_transfer_history_for_episodes.assert_awaited_once_with(title="测试剧集", season=1, episodes={2})
+            mp.clear_transfer_history_for_episodes.assert_awaited_once_with(title="测试剧集", season=1, episodes={2}, tmdb_id=None)
 
     async def test_paused_sites_or_unreadable_queue_are_not_negative_results(self):
         from app.services import subscription_governance_service as service
@@ -1325,7 +1326,7 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
                     "season": 1,
                     "audit_status": "downloadable",
                     "_selected_payloads": [
-                        {"media_info": {"title": "测试补缺剧A"}, "torrent_info": {"title": "Test.A.S01.1080p"}}
+                        {"media_info": {"title": "测试补缺剧A"}, "torrent_info": {"title": "Test.A.S01E02.1080p"}}
                     ],
                 },
                 {
@@ -1369,10 +1370,11 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res["pushed_count"], 1)
             self.assertEqual(res["skipped_active_count"], 1)
             self.assertEqual(res["cleared_transfer_count"], 3)
-            self.assertIn("同步清理 MP 媒体整理中 3 条历史转移记录", res["message"])
-            self.assertIn("跳过 1 部已在活跃下载队列中", res["message"])
+            self.assertIn("按已接收集号清理冲突整理记录 3 条", res["message"])
+            self.assertIn("已在队列跳过 1 部", res["message"])
             mp_mock.submit_download.assert_awaited_once()
             mp_mock.clear_transfer_history_for_episodes.assert_awaited_once()
+            self.assertEqual(mp_mock.clear_transfer_history_for_episodes.await_args.kwargs["episodes"], [2])
             # 确认进度百分比无 5%/8% 虚高：第 1 部推送前为 0%，完成后为 50%，全部完成为 100%
             pcts = [p[2] for p in progress_trace]
             self.assertEqual(pcts[0], 0)
@@ -1491,12 +1493,14 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
                         db, audit_id=fake_audit_id, sub_ids=[9301, 9302]
                     )
 
-            self.assertTrue(res["ok"])
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["partial_success"])
             self.assertEqual(res["pushed_count"], 1)
             self.assertEqual(res["retried_success_count"], 1)
             self.assertEqual(res["failed_count"], 1)
-            self.assertEqual(res["cleared_transfer_count"], 2)
-            self.assertIn("缓存失效已自动重搜换种成功", res["message"])
+            self.assertEqual(res["cleared_transfer_count"], 0)  # 仅有季号，没有可清理的明确集号
+            mp_mock.clear_transfer_history_for_episodes.assert_not_awaited()
+            self.assertIn("换种重试成功 1 部", res["message"])
 
             by_id = {d["sub_id"]: d for d in res["details"]}
             self.assertTrue(by_id[9301]["ok"])
@@ -1509,7 +1513,7 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
             # 前端报错透出函数守卫
             html = (Path(__file__).resolve().parent.parent / "frontend" / "index.html").read_text(encoding="utf-8")
             self.assertIn("_formatGapFillPushAlert", html)
-            self.assertIn("失败明细：", html)
+            self.assertIn("逐项回执明细：", html)
         finally:
             sgs._audit_jobs.pop(fake_audit_id, None)
 

@@ -25,6 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.moviepilot import (
+    subscription_season as _subscription_season,
     MoviePilotClient,
     is_valid_download_payload,
 )
@@ -157,11 +158,6 @@ def _prune_old_audits() -> None:
         if t is None or t.done():
             _audit_jobs.pop(aid, None)
             _audit_tasks.pop(aid, None)
-
-
-def _subscription_season(value: Any) -> int | None:
-    raw = str(value).strip()
-    return int(raw) if raw.isdecimal() and len(raw) < 8 else None
 
 
 def _resource_cache_keys_for_sub(
@@ -376,7 +372,7 @@ async def load_unified_snapshot(db: AsyncSession) -> dict[str, Any] | None:
     return None
 
 
-async def save_unified_snapshot(db: AsyncSession, snapshot: dict[str, Any]) -> None:
+async def save_unified_snapshot(db: AsyncSession, snapshot: dict[str, Any], *, strict: bool = False) -> None:
     """保存统一查询生成的完整订阅快照至 SQLite。"""
     global _memory_unified_snapshot
     _memory_unified_snapshot = snapshot
@@ -408,6 +404,9 @@ async def save_unified_snapshot(db: AsyncSession, snapshot: dict[str, Any]) -> N
     except Exception as exc:
         await db.rollback()
         log.warning("保存统一订阅快照失败: %s", exc)
+        _memory_unified_snapshot = None
+        if strict:
+            raise
 
 
 def _recalculate_snapshot_stats(items: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
@@ -726,7 +725,7 @@ async def mutate_unified_snapshot_on_delete(db: AsyncSession, deleted_ids: list[
     snap["medium_confidence_count"] = overall["medium"]
     snap["protected_count"] = overall["protected"]
     snap["clean_eligible_total"] = overall["clean_eligible"]
-    await save_unified_snapshot(db, snap)
+    await save_unified_snapshot(db, snap, strict=True)
 
 
 async def mutate_unified_snapshot_on_state_change(
@@ -742,7 +741,7 @@ async def mutate_unified_snapshot_on_state_change(
     for item in snap["subscriptions"]:
         if int(item.get("id") or 0) in id_set:
             item["state"] = new_state
-    await save_unified_snapshot(db, snap)
+    await save_unified_snapshot(db, snap, strict=True)
 
 
 def _is_anime_subscription(sub: dict[str, Any]) -> bool:
@@ -1074,7 +1073,10 @@ async def _audit_single_subscription_item(
                 base_item["_selected_payloads"] = [{"media_info": m_info, "torrent_info": t_info}]
                 return base_item
             else:
-                sn = season or 1
+                sn = _subscription_season(season)
+                if sn is None:
+                    base_item.update(audit_status="unchecked", reason="缺少明确季号，请重新核实订阅")
+                    return base_item
                 if _is_tv_season_in_active_downloads(active_downloads, tid_str, name, sn):
                     base_item["audit_status"] = "already_queued"
                     base_item["reason"] = f"该剧 S{sn:02d} 当前已在 MoviePilot 活跃下载队列中，已自动跳过防重复推送"
@@ -2086,6 +2088,20 @@ async def audit_single_subscription_live(
         await tmdb.close()
 
 
+def _release_episodes(title: str) -> set[int]:
+    # 结构化字段接受裸数字，发布名则只认可明确的集号标记。
+    from app.clients.moviepilot import parse_episode_str
+    episodes = set()
+    for m in re.finditer(r"(?i)(?:S\d{1,3}[ ._-]*|(?<![a-z]))(?:EP?|第)\s*(\d{1,4})(?:\s*[-~～至到]\s*(?:EP?)?(\d{1,4}))?(?!\d)", title):
+        episodes.update(parse_episode_str(m.group(1) + ("-" + m.group(2) if m.group(2) else "")))
+    # 动画常用「作品 - 10 [WebRip ...]」，不接收分辨率或年份。
+    if not episodes:
+        m = re.search(r"\s+-\s+(\d{1,3})(?:v\d+)?(?=\s*\[|$)", title, re.I)
+        if m and int(m[1]) not in {360, 480, 576, 720}:
+            episodes.add(int(m[1]))
+    return episodes
+
+
 def _extract_payload_covered_episodes(
     payload: dict[str, Any],
     idx: int,
@@ -2119,7 +2135,7 @@ def _extract_payload_covered_episodes(
     if not parsed_set:
         parsed_set = {
             int(x)
-            for x in parse_episode_str(str(t_info.get("episodes") or t_info.get("title") or ""))
+            for x in (parse_episode_str(t_info["episodes"]) if t_info.get("episodes") else _release_episodes(str(t_info.get("title") or "")))
             if int(x) > 0
         }
 
@@ -2128,7 +2144,7 @@ def _extract_payload_covered_episodes(
     }
     if parsed_set:
         hit = sorted(parsed_set & missing_set) if missing_set else sorted(parsed_set)
-        return hit or sorted(parsed_set)
+        return hit
 
     all_payloads = item.get("_selected_payloads") or []
     if isinstance(all_payloads, list) and len(all_payloads) == 1:
@@ -2291,7 +2307,7 @@ def _is_payload_in_mp_queue_or_history(
         if p_title_cf and len(p_title_cf) >= 4 and r_title_cf and p_title_cf == r_title_cf:
             return True
 
-        r_eps = set(parse_episode_str(str(rec.get("episodes") or ""))) or set(parse_episode_str(r_title))
+        r_eps = set(parse_episode_str(str(rec.get("episodes") or ""))) or set(_release_episodes(r_title))
         r_norm_full = _normalize_release_stem(r_title, strip_episode=False)
         if p_norm_full and len(p_norm_full) >= 8 and p_norm_full == r_norm_full:
             # 防止单集种子在下载器中目录名不含集号时（如 Red.Light.Elegy.S01...）误把 E02 当成 E03
@@ -2352,7 +2368,7 @@ def _is_payload_in_mp_queue_or_history(
             if not r_eps and bool(payload.get("is_season_pack")) and p_norm_full and r_norm_full and (p_norm_full in r_norm_full or r_norm_full in p_norm_full):
                 return True
             # 若队列中已有覆盖整季的同季整季包（无单集号且标题明确含 Sxx），亦视为已在下载
-            if not r_eps and dl_season is not None and dl_season == (item_season or 1) and not parse_episode_str(r_title):
+            if not r_eps and dl_season is not None and dl_season == item_season:
                 p_stem = _normalize_release_stem(p_title, strip_episode=True)
                 r_stem = _normalize_release_stem(r_title, strip_episode=True)
                 if p_stem and r_stem and (p_stem == r_stem or any(alias in r_stem for alias in p_aliases)):
@@ -2424,7 +2440,9 @@ def reconcile_resource_cache_with_active_downloads(
         item_is_movie = str(item.get("media_type") or "").lower() == "movie"
         item_tid = str(item.get("tmdb_id") or item.get("tmdbid") or "").strip()
         item_name = str(item.get("name") or "")
-        item_season = int(item.get("season") or 1) if not item_is_movie else None
+        item_season = _subscription_season(item.get("season")) if not item_is_movie else None
+        if not item_is_movie and item_season is None:
+            continue
 
         all_pending = unv_list + sel_list
         # 统计该剧本次记录中各压制词干对应的总期望种子数（含之前已成功接收的分集）
@@ -2907,7 +2925,12 @@ async def execute_batch_subscription_gap_fill(
             item_name = str(item.get("name") or f"#{item.get('id')}")
             item_is_movie = str(item.get("media_type") or "").lower() == "movie"
             item_tid = str(item.get("tmdb_id") or item.get("tmdbid") or "").strip()
-            item_season = int(item.get("season") or 1) if not item_is_movie else None
+            item_season = _subscription_season(item.get("season")) if not item_is_movie else None
+            if not item_is_movie and item_season is None:
+                failed_count += 1
+                details.append({"sub_id": item["id"], "name": item_name, "ok": False,
+                                "status": "rejected", "error": "未确认季号，未推送"})
+                continue
 
             update_batch_action_progress(
                 processed=idx,
@@ -2965,12 +2988,12 @@ async def execute_batch_subscription_gap_fill(
                 not item_is_movie
                 and not prev_unverified
                 and len(combined_payloads) <= 1
-                and _is_tv_season_in_active_downloads(active_downloads, item_tid, item_name, item_season or 1)
+                and _is_tv_season_in_active_downloads(active_downloads, item_tid, item_name, item_season)
                 and not _extract_payload_covered_episodes(combined_payloads[0], 0, item)
             ):
                 skipped_active_count += 1
                 item["audit_status"] = "already_queued"
-                item["reason"] = f"该剧 S{(item_season or 1):02d} 当前已在 MoviePilot 活跃下载队列中，已跳过重复推送"
+                item["reason"] = f"该剧 S{(item_season):02d} 当前已在 MoviePilot 活跃下载队列中，已跳过重复推送"
                 _store_item_in_resource_cache(res_cache, item)
                 cache_dirty = True
                 details.append({
@@ -3069,7 +3092,7 @@ async def execute_batch_subscription_gap_fill(
                     retry_sub["tmdbid"] = int(item_tid)
                     retry_sub["tmdb_id"] = int(item_tid)
                     if not item_is_movie:
-                        retry_sub["season"] = item_season or 1
+                        retry_sub["season"] = item_season
                         if item.get("total_episodes"):
                             retry_sub["total_episode"] = item["total_episodes"]
                         if item.get("cd2_verified") is not None:
@@ -3163,7 +3186,7 @@ async def execute_batch_subscription_gap_fill(
                     try:
                         clean_res = await mp.clear_transfer_history_for_episodes(
                             title=item_name,
-                            season=item_season or 1,
+                            season=item_season,
                             episodes=sorted_accepted_eps,
                             explicit_only=True,
                             tmdb_id=item_tid or None,
@@ -3172,7 +3195,7 @@ async def execute_batch_subscription_gap_fill(
                     except TypeError:
                         clean_res = await mp.clear_transfer_history_for_episodes(
                             title=item_name,
-                            season=item_season or 1,
+                            season=item_season,
                             episodes=sorted_accepted_eps,
                             explicit_only=True,
                         )
@@ -3183,7 +3206,7 @@ async def execute_batch_subscription_gap_fill(
                             log.info(
                                 "[订阅补缺 %s S%02d] 仅针对已接收集号 %s 清理了 %d 条冲突转移记录（保护同季其他集）",
                                 item_name,
-                                item_season or 1,
+                                item_season,
                                 sorted_accepted_eps,
                                 item_cleared_transfer,
                             )
@@ -3350,7 +3373,8 @@ async def execute_batch_subscription_gap_fill(
             message=msg,
         )
         return {
-            "ok": (pushed_count > 0 or skipped_active_count > 0) and failed_count == 0 and unverified_count == 0,
+            "ok": (pushed_count > 0 or skipped_active_count > 0) and not (failed_count or unverified_count or partial_count),
+            "partial_success": bool((pushed_count or skipped_active_count) and (failed_count or unverified_count or partial_count)),
             "pushed_count": pushed_count,
             "partial_count": partial_count,
             "unverified_count": unverified_count,

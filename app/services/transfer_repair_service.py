@@ -36,6 +36,7 @@ from app.core.transfer_repair import (
 )
 from app.models.transfer_repair import (
     TransferRepairBaseline,
+    DismissedRepairHistory,
     TransferRepairItem,
     TransferRepairRule,
 )
@@ -1436,6 +1437,10 @@ async def scan_new_failures(
 
     # 构建跨重启历史 ID 去重集（合并 config_json 游标记录 + 数据库已建项关联的所有历史 ID）
     known_seen_ids: set[int] = set(cursor["seen_history_ids"])
+    known_seen_ids.update((await db.scalars(select(DismissedRepairHistory.history_id).where(
+        DismissedRepairHistory.origin == (baseline.mp_origin or baseline.instance_id),
+        DismissedRepairHistory.history_id > floor_base,
+    ))).all())
     existing_id_rows = (await db.execute(select(TransferRepairItem.mp_history_ids_json))).scalars().all()
     for raw_json in existing_id_rows:
         try:
@@ -3507,6 +3512,11 @@ async def delete_repair_items_batch(
 
     baseline = (await db.execute(select(TransferRepairBaseline).limit(1))).scalar_one_or_none()
     if baseline is not None and deleted_history_ids:
+        from sqlalchemy.dialects.sqlite import insert
+        await db.execute(insert(DismissedRepairHistory).on_conflict_do_nothing(), [
+            {"origin": baseline.mp_origin or baseline.instance_id, "history_id": hid}
+            for hid in deleted_history_ids
+        ])
         cursor = _load_scan_cursor(baseline)
         merged_seen = set(cursor.get("seen_history_ids") or []) | deleted_history_ids
         max_deleted_hid = max(deleted_history_ids)
@@ -3940,6 +3950,10 @@ async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient
         if hasattr(mp_client, "scrape_media_path"):
             recent_cutoff = _utc_now() - timedelta(hours=24)
             resolved_when = func.coalesce(TransferRepairItem.resolved_at, TransferRepairItem.updated_at)
+            meta = case((func.json_valid(TransferRepairItem.verification_json) == 1,
+                         TransferRepairItem.verification_json), else_="{}")
+            status = func.coalesce(func.json_extract(meta, "$.auto_scrape_status"), "")
+            attempts = func.coalesce(func.json_extract(meta, "$.auto_scrape_attempts"), 0)
             recent_rows = (
                 await db.execute(
                     select(TransferRepairItem)
@@ -3949,20 +3963,16 @@ async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient
                             ["repaired", "already_present_verified", "superseded_by_success"]
                         ),
                         resolved_when >= recent_cutoff,
+                        func.coalesce(func.json_extract(meta, "$.scraped_at"), "") == "",
+                        status.notin_(("completed", "already_complete", "skipped_by_config", "skipped_archived", "unsupported")),
+                        (status != "failed") | (attempts < 2),
+                        (TransferRepairItem.verification_json.is_(None) | (func.json_valid(TransferRepairItem.verification_json) == 1)),
                     )
-                    .order_by(resolved_when.desc())
+                    .order_by(resolved_when, TransferRepairItem.id)
                     .limit(30)
                 )
             ).scalars().all()
-            pending_scrape_rows: list[TransferRepairItem] = []
-            for row in recent_rows:
-                ver = json.loads(row.verification_json or "{}")
-                st_scrape = str(ver.get("auto_scrape_status") or "")
-                if ver.get("scraped_at") or st_scrape in ("completed", "already_complete", "skipped_by_config", "skipped_archived", "unsupported"):
-                    continue
-                if st_scrape == "failed" and int(ver.get("auto_scrape_attempts") or 0) >= 2:
-                    continue
-                pending_scrape_rows.append(row)
+            pending_scrape_rows = list(recent_rows)
             if pending_scrape_rows:
                 fallback_scrape = await _auto_scrape_resolved_items(
                     db, mp_client, pending_scrape_rows, probe_cache=probe_cache, max_targets=3

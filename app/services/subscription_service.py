@@ -19,7 +19,7 @@ from fastapi import HTTPException
 from sqlalchemy import select, update
 
 from app.clients.clouddrive2 import CloudDrive2Client, GrpcError
-from app.clients.moviepilot import MoviePilotClient, parse_season_str
+from app.clients.moviepilot import MoviePilotClient, parse_season_str, subscription_season, checked_transfer_queue
 from app.config import get_settings
 from app.core.directory_governance import (
     extract_dir_tmdb_id,
@@ -161,11 +161,11 @@ def is_movie_sub(sub: dict[str, Any]) -> bool:
 
 
 def identity(sub: dict[str, Any]) -> tuple[str, int | None]:
-    """提取作品 TMDB ID 与季号（电影季号为 None，剧集默认 1）。"""
+    """提取作品 TMDB ID 与季号（电影季号为 None，剧集季号缺失时保留未知）。"""
     tid = str(sub.get("tmdbid") or sub.get("tmdb_id") or "")
     if is_movie_sub(sub):
         return tid, None
-    return tid, int(sub.get("season") or 1)
+    return tid, subscription_season(sub.get("season"))
 
 
 def stamp(sub: dict[str, Any]) -> dict[str, Any]:
@@ -266,6 +266,10 @@ async def check_queues(
     else:
         active_downloads, transfer_queue = await asyncio.gather(mp.get_active_downloads(), mp.get_transfer_queue())
 
+    try:
+        transfer_queue = checked_transfer_queue(transfer_queue)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     for queue, q_name in ((active_downloads, "下载"), (transfer_queue, "整理")):
         if not isinstance(queue, list):
             raise HTTPException(409, f"{q_name}队列状态未知，请稍后重试")
@@ -300,9 +304,10 @@ async def check_queues(
                     # 电视剧：核对季号，不同季的下载不误阻塞当前季
                     if season is not None:
                         item_seasons = parse_season_str(
-                            item.get("seasons")
-                            or item.get("season")
-                            or (item.get("meta_info") or {}).get("season")
+                            item.get("seasons") or (
+                                item["season"] if item.get("season") is not None
+                                else (item.get("meta_info") or {}).get("season")
+                            )
                         )
                         if item_seasons and season not in item_seasons:
                             # 属于同部剧的其他季度，不阻塞本季
@@ -676,8 +681,8 @@ async def preview(
 
     if cleanup and not is_movie:
         tid, season = identity(sub)
-        if not tid.isdigit():
-            raise HTTPException(409, "作品 ID 未确认")
+        if not tid.isdigit() or season is None:
+            raise HTTPException(409, "作品 ID 或季号未确认，请保留源文件")
         records = list(await db.scalars(select(SeasonRecord).where(
             SeasonRecord.tmdb_id == tid, SeasonRecord.season_number == season
         )))
@@ -949,6 +954,9 @@ async def execute(db, mp, disk, operation_id):
 
         if data["cleanup"] and data.get("media_type") != "movie":
             path = source_path(data["path"])
+            _, planned_season = identity(data["subscription"])
+            if planned_season is None or _parse_season_dirname(posixpath.basename(path)) != planned_season:
+                raise HTTPException(409, "季号与预览路径不一致，请保留源文件并重新预览")
             check_recs = list(await db.scalars(select(SeasonRecord).where(SeasonRecord.season_path == path)))
             if check_recs:
                 sub_tid, _ = identity(data.get("subscription") or {})
@@ -992,6 +1000,7 @@ async def execute(db, mp, disk, operation_id):
         show_dir_deleted = False
         season_dir_deleted = False
         if data["cleanup"] and data.get("media_type") != "movie":
+            await check_queues(mp, current or data["subscription"])
             deleted_set = set(data["deleted"])
             live_to_delete: list[dict[str, Any]] = []
             already_absent_changed = False

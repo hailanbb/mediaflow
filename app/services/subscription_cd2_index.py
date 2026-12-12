@@ -25,7 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.clouddrive2 import CloudDrive2Client, GrpcError
-from app.clients.moviepilot import MoviePilotClient
+from app.clients.moviepilot import MoviePilotClient, subscription_season
 from app.config import get_settings
 from app.core.episode_parser import is_slot_eligible_derivative, is_video_file, parse_episode
 from app.core.identity_resolver import normalize_title_token
@@ -124,7 +124,7 @@ async def load_cd2_snapshot(db: AsyncSession) -> dict[str, Any] | None:
     return None
 
 
-async def save_cd2_snapshot(db: AsyncSession, snapshot: dict[str, Any]) -> None:
+async def save_cd2_snapshot(db: AsyncSession, snapshot: dict[str, Any], *, strict: bool = False) -> None:
     """持久化 CD2 实盘库存快照到 metadata_cache 表。"""
     global _memory_snapshot
     _memory_snapshot = snapshot
@@ -152,6 +152,9 @@ async def save_cd2_snapshot(db: AsyncSession, snapshot: dict[str, Any]) -> None:
     except Exception as exc:
         await db.rollback()
         log.warning("保存 CD2 订阅索引快照失败: %s", exc)
+        _memory_snapshot = None
+        if strict:
+            raise
 
 
 def get_cd2_sync_status() -> dict[str, Any]:
@@ -358,7 +361,9 @@ async def build_cd2_subscription_inventory(
             if tk0:
                 movie_sub_titles.add(tk0)
         else:
-            sn = int(s.get("season") or 1)
+            sn = subscription_season(s.get("season"))
+            if sn is None:
+                continue
             if tid.isdigit():
                 tv_sub_targets.setdefault(tid, set()).add(sn)
             nt = normalize_title_token(name)
@@ -669,7 +674,9 @@ async def check_single_subscription_cd2(
     tid = str(sub.get("tmdbid") or sub.get("tmdb_id") or "").strip()
     name = str(sub.get("name") or sub.get("title") or "").strip()
     year = str(sub.get("year") or "").strip()
-    season = int(sub.get("season") or 1)
+    season = subscription_season(sub.get("season"))
+    if season is None:
+        return {"ok": False, "checked": False, "message": "未确认剧集季号"}
     norm_name = normalize_title_token(name)
 
     if not roots:
@@ -858,7 +865,9 @@ async def enrich_subscriptions_with_cd2_and_cache(
             if not tid_s.isdigit():
                 continue
             cache_keys.add(f"tmdb_tv:{tid_s}")
-            sn_s = int(s.get("season") or 1)
+            sn_s = subscription_season(s.get("season"))
+            if sn_s is None:
+                continue
             cache_keys.add(f"tmdb_tv_season:{tid_s}:{sn_s}")
             cache_keys.add(f"tmdb:{tid_s}:S{sn_s}")
         if cache_keys:
@@ -929,7 +938,9 @@ async def enrich_subscriptions_with_cd2_and_cache(
                 s["cd2_in_library"] = False
                 s["cd2_paths"] = []
         else:
-            sn = int(s.get("season") or 1)
+            sn = subscription_season(s.get("season"))
+            if sn is None:
+                continue
             key = f"{tid}:{sn}" if tid else ""
             nt_key = f"{normalize_title_token(name)}:{sn}" if name else ""
             hit = tv_by_key.get(key) if key else None

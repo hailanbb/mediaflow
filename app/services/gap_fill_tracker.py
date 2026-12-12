@@ -184,6 +184,7 @@ async def record_submit_intent(
             existing.search_season_number = search_season_number
             existing.numbering_mode = numbering_mode
             existing.batch_run_id = batch_run_id
+            existing.submitted_at = now_dt
             existing.state = "intent_submitting"
             existing.outcome_code = "submitting"
             existing.reason = "正在向 MoviePilot 提交下载请求..."
@@ -212,6 +213,7 @@ async def record_submit_intent(
                 identity_key=identity_key,
                 episode_number=int(ep_num),
                 batch_run_id=batch_run_id,
+                submitted_at=now_dt,
                 state="intent_submitting",
                 outcome_code="submitting",
                 reason="正在向 MoviePilot 提交下载请求...",
@@ -769,7 +771,7 @@ def _match_torrent_in_items(
     for it in items:
         if not isinstance(it, dict):
             continue
-        it_hash = str(it.get("hash") or it.get("info_hash") or "").strip().casefold()
+        it_hash = str(it.get("hash") or it.get("download_hash") or it.get("info_hash") or "").strip().casefold()
         it_id = str(it.get("download_id") or it.get("id") or "").strip().casefold()
         if r_hash and it_hash and r_hash == it_hash:
             return it
@@ -784,10 +786,9 @@ def _match_torrent_in_items(
         if st_tid and it_tid == st_tid:
             it_sn = it.get("season")
             if it_sn is None and it.get("seasons"):
-                parsed_sns = parse_season_str(it.get("seasons"))
-                it_sn = next(iter(parsed_sns), None)
+                it_sn = it.get("seasons")
             target_sn = row.search_season_number or row.season_number
-            if it_sn is None or int(it_sn) == int(target_sn):
+            if it_sn is None or int(target_sn) in parse_season_str(it_sn):
                 ep_str = str(it.get("episodes") or it.get("episode") or "")
                 if ep_str:
                     nums = parse_episode_str(ep_str)
@@ -919,15 +920,12 @@ async def reconcile_gap_fill_records(
                 active_downloads = dl_res
                 mp_query_ok = True
 
-            if not isinstance(tq_res, Exception):
-                if isinstance(tq_res, list):
-                    transfer_queue = tq_res
-                    transfer_query_ok = True
-                elif isinstance(tq_res, dict):
-                    payload = tq_res.get("data", tq_res.get("items"))
-                    if isinstance(payload, list):
-                        transfer_queue = payload
-                        transfer_query_ok = True
+            from app.clients.moviepilot import checked_transfer_queue
+            try:
+                transfer_queue = checked_transfer_queue(tq_res)
+                transfer_query_ok = True
+            except (TypeError, ValueError, AttributeError):
+                summary["warnings"].append("MP 整理队列不可用，保持在途并暂停释放")
 
             if isinstance(dh_res, list):
                 download_history = dh_res
@@ -1179,6 +1177,9 @@ async def reconcile_gap_fill_records(
 
             # 2. 对每条在途集做队列 / 历史 / 实物状态裁决
             for row in in_flight_rows:
+                if row.submitted_at is None:
+                    # 老库缺少固定提交时间，首次对账时冻结最近一次已知更新时间。
+                    row.submitted_at = row.updated_at or row.created_at or now_dt
                 row.last_reconciled_at = now_dt
                 if row.episode_number in present_eps:
                     row.state = "in_library"
@@ -1187,7 +1188,11 @@ async def reconcile_gap_fill_records(
                     summary["reconciled_in_library"] += 1
                     continue
 
-                if not allow_release or not mp_query_ok:
+                if not allow_release or not mp_query_ok or not transfer_query_ok:
+                    diag = _parse_json_safe(row.search_diag_json, {})
+                    if isinstance(diag, dict) and diag.pop("reconcile_miss_count", None):
+                        row.search_diag_json = json.dumps(diag, ensure_ascii=False)
+                    row.reason = "队列或双库状态未知，保持在途等待复核"
                     summary["still_pending"] += 1
                     continue
 
@@ -1249,7 +1254,7 @@ async def reconcile_gap_fill_records(
                 row_diag["reconcile_miss_count"] = miss_count
                 row.search_diag_json = json.dumps(row_diag, ensure_ascii=False)
 
-                row_age = now_dt.timestamp() - _dt_ts(row.updated_at or row.created_at)
+                row_age = now_dt.timestamp() - _dt_ts(row.submitted_at)
                 in_observation_window = row.state in ("submitted_unverified", "intent_submitting") and row_age < 300
                 if not force_release_missing and (in_observation_window or miss_count < 2):
                     if in_observation_window:

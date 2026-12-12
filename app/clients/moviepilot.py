@@ -53,9 +53,15 @@ def is_valid_download_payload(media_info: Any, torrent_info: Any) -> bool:
     return has_valid_media_info(media_info) and has_valid_torrent_info(torrent_info)
 
 
+def subscription_season(value: Any) -> int | None:
+    """保留 S00，缺失或格式不明时禁止用默认季号执行写操作。"""
+    raw = str(value).strip()
+    return int(raw) if raw.isdecimal() and len(raw) < 8 else None
+
+
 def parse_season_str(s_str: Any) -> set[int]:
     """解析 MoviePilot 转移历史或元数据中的季度字符串（如 'S01', 'S01,S02', '1'）."""
-    if not s_str:
+    if s_str is None or s_str == "":
         return set()
     nums: set[int] = set()
     for m in re.finditer(r"S?(\d+)", str(s_str), re.IGNORECASE):
@@ -303,7 +309,9 @@ class MoviePilotClient:
             )
             res.raise_for_status()
             return res.json()
-        except Exception:
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (404, 405):
+                raise
             # 降级端点：PUT /api/v1/subscribe/ 提交字典更新
             res = await self._client.put(
                 f"{self.origin}/api/v1/subscribe/",
@@ -338,7 +346,9 @@ class MoviePilotClient:
                     flat.append({
                         "title": media.get("title") or t.get("title") or fi.get("name") or "",
                         "tmdb_id": media.get("tmdb_id") or media.get("tmdbid") or t.get("tmdb_id") or t.get("tmdbid"),
-                        "season": season,
+                        "season": season if season is not None else t.get("season"),
+                        "episodes": t.get("episodes") or t.get("episode"),
+                        "download_id": t.get("download_id"),
                         "state": t.get("state") or group.get("state") or "running",
                         "source_path": fi.get("path") or t.get("source_path") or t.get("src") or "",
                         "storage": fi.get("storage") or "local",
@@ -1066,3 +1076,23 @@ class MoviePilotClient:
 
 
 sanitize_site_data = MoviePilotClient.sanitize_site_data
+
+def checked_transfer_queue(raw: Any) -> list[dict[str, Any]]:
+    """检查 MP 队列形状，保留子任务，无法解释的响应不得当成空队列。"""
+    if isinstance(raw, dict):
+        raw = raw.get("data", raw.get("items"))
+    if not isinstance(raw, list):
+        raise ValueError("整理队列状态未知")
+    for group in raw:
+        if not isinstance(group, dict) or not group:
+            raise ValueError("整理队列条目无法识别")
+        if "tasks" in group:
+            tasks = group["tasks"]
+            if not isinstance(tasks, list) or not all(isinstance(t, dict) and t for t in tasks):
+                raise ValueError("整理子任务状态未知")
+    rows = MoviePilotClient.flatten_transfer_queue(raw)
+    for row in rows:
+        if not any(row.get(k) for k in ("tmdbid", "tmdb_id", "title", "name", "hash",
+                                        "download_hash", "download_id", "media_info", "torrent_name", "info_hash")):
+            raise ValueError("整理队列缺少作品标识")
+    return rows

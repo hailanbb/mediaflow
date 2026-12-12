@@ -19,6 +19,20 @@ _CACHE_TTL = 30.0  # 30 秒缓存
 _PT_SIGNIN_TTL = 60.0  # PT 站点签到矩阵 60 秒缓存（force_refresh 可即时跳过）
 
 
+@router.get("/ready")
+async def readiness():
+    """容器就绪探测，不访问任何外部服务。"""
+    from app.database import async_session
+    from sqlalchemy import text
+    try:
+        async with async_session() as db:
+            await db.execute(text("SELECT submitted_at FROM gap_fill_episodes LIMIT 0"))
+            await db.execute(text("SELECT history_id FROM dismissed_repair_history LIMIT 0"))
+    except Exception:
+        raise HTTPException(503, "本地数据库尚未就绪")
+    return {"ok": True, "version": VERSION}
+
+
 @router.get("/version")
 async def app_version():
     """不依赖外部健康探测的运行版本；首页与本接口共用唯一版本源（附带脱敏 CD2 Web 根地址供目录直达）。"""
@@ -67,9 +81,11 @@ async def health_check(
             try:
                 from app.clients.clouddrive2 import CloudDrive2Client
                 cd2 = CloudDrive2Client()
-                files = await cd2.list_files("/", force_refresh=True)
-                status = "online" if isinstance(files, list) else "error"
-                await cd2.close()
+                try:
+                    files = await cd2.list_files("/", force_refresh=True)
+                    status = "online" if isinstance(files, list) else "error"
+                finally:
+                    await cd2.close()
             except Exception as e:
                 status = f"error: {str(e)[:80]}"
             _HEALTH_CACHE["cd2"] = (status, now + _CACHE_TTL)
@@ -84,11 +100,13 @@ async def health_check(
             try:
                 from app.clients.moviepilot import MoviePilotClient
                 mp = MoviePilotClient()
-                info = await mp.get_system_info()
-                version = info.get("version", "?")
-                online = bool(info.get("online"))
-                status = f"online (v{version})" if online else "error"
-                await mp.close()
+                try:
+                    info = await mp.get_system_info()
+                    version = info.get("version", "?")
+                    online = bool(info.get("online"))
+                    status = f"online (v{version})" if online else "error"
+                finally:
+                    await mp.close()
             except Exception as e:
                 status = f"error: {str(e)[:80]}"
                 online = False
@@ -107,8 +125,10 @@ async def health_check(
             try:
                 from app.clients.tmdb import TMDBClient
                 t_client = TMDBClient()
-                probe_ok = await t_client.verify_connectivity()
-                await t_client.close()
+                try:
+                    probe_ok = await t_client.verify_connectivity()
+                finally:
+                    await t_client.close()
                 status = "online" if probe_ok else "error: TMDB API响应异常"
             except Exception as te:
                 status = f"error: {str(te)[:50]}"
@@ -118,8 +138,10 @@ async def health_check(
             try:
                 from app.clients.moviepilot import MoviePilotClient
                 mp = MoviePilotClient()
-                seasons = await mp.get_tmdb_seasons(263311)
-                await mp.close()
+                try:
+                    seasons = await mp.get_tmdb_seasons(263311)
+                finally:
+                    await mp.close()
                 status = "online" if isinstance(seasons, list) and len(seasons) > 0 else "error"
             except Exception:
                 status = "error"
