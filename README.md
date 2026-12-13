@@ -1,6 +1,6 @@
 # MediaFlow
 
-**当前版本 v2.6.31** · 2026-12-12 · [版本记录](VERSIONING.md) · [按版本恢复](RECOVERY.md) · [历史源码索引](VERSIONS.md)
+**当前版本 v2.6.32** · 2026-12-13 · [版本记录](VERSIONING.md) · [按版本恢复](RECOVERY.md) · [历史源码索引](VERSIONS.md)
 
 MediaFlow 连接 CloudDrive2（CD2）和 MoviePilot（MP），把源库与归档库中同一作品的不同季分开核对。你可以从初检开始，决定哪些文件留在源端、哪些移入归档库、哪些缺集需要补齐。归档目录可供 Emby 或 Jellyfin 扫描。
 
@@ -14,6 +14,11 @@ MediaFlow 连接 CloudDrive2（CD2）和 MoviePilot（MP），把源库与归档
 
 **仓库与个人数据分开保管。** 主仓 [hailanbb/mediaflow](https://github.com/hailanbb/mediaflow) 的 `master` 维护一套 Windows 和 Docker 共用源码。镜像 [hailanbb/media-tools](https://github.com/hailanbb/media-tools) 的 `main` 分为 `mediaflow-win` 和 `mediaflow-docker` 两个目录。下方命令以主仓为准。Git 只能取回已提交的程序、模板和文档。要恢复某天的任务、人工确认和操作记录，还需要你保存的对应数据快照、私有配置与相同挂载关系。
 
+## v2.6.32 更新要点
+
+- **CD2 读接口指数退避与连接池安全重置**：`GetSubFiles` 与 `FindFileByPath` 遇到建连失败（`All connection attempts failed`）、超时或 `429/502/503/504` 时按 `1s → 2s → 4s → 8s` 退避重试，并在连接/协议异常时并发安全切换新连接池，写操作与业务 gRPC 错误不盲目重试。
+- **初检末尾网络瞬断目录自动冷却串行补扫**：并发初检完成后，对仍残留的可恢复网络/超时失败目录（含阶段 1 根目录或单季 `Season X` 失败）自动冷却 2 秒并串行补扫 1 轮，同剧仅补扫失败季且去重合并，大幅降低短暂抖动造成的队尾大面积读取失败。
+
 ## v2.6.31 更新要点
 
 - 订阅清理保留第 0 季，缺失季号不猜第一季。MP 嵌套整理队列也参与检查。批量改状态仅写回已核实的条目。
@@ -26,7 +31,7 @@ MediaFlow 连接 CloudDrive2（CD2）和 MoviePilot（MP），把源库与归档
 先取得仓库源码。下面两种部署方式都从仓库根目录执行，已有工作副本可直接进入该目录。
 
 ```sh
-git clone --branch v2.6.31 https://github.com/hailanbb/mediaflow.git
+git clone --branch v2.6.32 https://github.com/hailanbb/mediaflow.git
 cd mediaflow
 ```
 
@@ -91,7 +96,7 @@ docker compose logs --tail=50 mediaflow
 | 在工作台看到 | 为什么会进入这里 | 可以怎样处理 |
 | --- | --- | --- |
 | **待复核清理** | 同内容存在多个副本，同一作品分散在多个目录，或归档完成后源端仍有残留。 | 核对归并范围、保留和删除清单，分别处理目录归并与副本清理。[需求与交互方案](MediaFlow待复核清理模块需求与交互方案-v2.6.31.md) |
-| **异常剧集** | 作品身份、季号、集数口径或文件读取证据存在冲突。 | 先重新核对资料与文件，根据证据修正归属或选择后续操作。[需求与交互方案](MediaFlow异常剧集模块需求与交互方案-v2.6.31.md) |
+| **异常剧集** | 作品身份、季号、集数口径或文件读取证据存在冲突。 | 先重新核对资料与文件，根据证据修正归属或选择后续操作。[需求与交互方案](MediaFlow异常剧集模块需求与交互方案-v2.6.32.md) |
 | **缺集待补** | 核对已知正片、分段及现有文件后，仍有缺口。 | 查看待补缺、本轮无合格资源和已推送待入库的条目，按所缺集选择搜索或推送。[需求与交互方案](MediaFlow缺集待补模块需求与交互方案-v2.6.31.md) |
 | **齐全可归档** | 已完结，且现有文件覆盖归档所需的集数。 | 预览将移入的目标路径、已存在的文件及保留项，确认后查看逐季回执。[需求与交互方案](MediaFlow齐全可归档模块需求与交互方案-v2.6.31.md) |
 | **连载留源** | 已确认仍在连载，或处于待播阶段。 | 保留源目录并跟踪播期和库存变化，在后续巡检中重新判定。[需求与交互方案](MediaFlow连载留源模块需求与交互方案-v2.6.31.md) |

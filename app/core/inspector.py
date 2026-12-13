@@ -150,6 +150,35 @@ class InspectionResult:
         self.already_archived_count = sum(1 for s in self.seasons if s.status == "already_archived")
 
 
+_TRANSIENT_RETRY_COOLDOWN_SEC = 2.0
+_RECOVERABLE_DIR_ERROR_TOKENS = (
+    "all connection attempts failed",
+    "connecterror",
+    "connecttimeout",
+    "connection refused",
+    "connection reset",
+    "connection aborted",
+    "remoteprotocolerror",
+    "server disconnected",
+    "pooltimeout",
+    "readerror",
+    "writeerror",
+    "timeout",
+    "timed out",
+    "deadline exceeded",
+    "超时",
+    "http 错误 [429]",
+    "http 错误 [502]",
+    "http 错误 [503]",
+    "http 错误 [504]",
+    "响应帧不完整",
+    "缺少有效终态",
+    "temporary failure",
+    "name or service not known",
+    "getaddrinfo failed",
+)
+
+
 def _classify_dir_read_error(exc: BaseException) -> str:
     cls_name = type(exc).__name__.lower()
     msg = str(exc).lower()
@@ -163,6 +192,32 @@ def _classify_dir_read_error(exc: BaseException) -> str:
     ):
         return "timeout"
     return "read_error"
+
+
+def _is_recoverable_dir_read_error(exc_or_msg: BaseException | str, err_kind: str = "") -> bool:
+    """判定目录读取失败是否属于疑似网络/连接/超时瞬断，适合初检末尾冷却后自动补扫 1 轮。"""
+    if err_kind == "timeout":
+        return True
+    if isinstance(exc_or_msg, BaseException):
+        if isinstance(
+            exc_or_msg,
+            (
+                TimeoutError,
+                asyncio.TimeoutError,
+                httpx.TimeoutException,
+                httpx.ConnectError,
+                httpx.RemoteProtocolError,
+                httpx.ReadError,
+                httpx.WriteError,
+                httpx.PoolTimeout,
+                ConnectionError,
+            ),
+        ):
+            return True
+        msg = f"{type(exc_or_msg).__name__}: {exc_or_msg}".lower()
+    else:
+        msg = str(exc_or_msg or "").lower()
+    return any(tok in msg for tok in _RECOVERABLE_DIR_ERROR_TOKENS)
 
 
 def compute_archive_target(show_path: str, season_path: str, archive_root: str, global_source_root: str = "") -> str:
@@ -1034,7 +1089,11 @@ async def run_inspection(
                 "is_root": rec_state["is_root"],
             })
 
-    async def _inspect_single_show(show_item: dict) -> list[SeasonDiagnosis]:
+    async def _inspect_single_show(
+        show_item: dict,
+        *,
+        target_season_paths: set[str] | None = None,
+    ) -> list[SeasonDiagnosis]:
         nested_info = show_item.get("nested_hierarchy") if isinstance(show_item.get("nested_hierarchy"), dict) else None
         inner_show_name = show_item["name"]
         inner_show_path = show_item["path"]
@@ -1159,6 +1218,12 @@ async def run_inspection(
 
         if only_season_path is not None:
             season_dirs = [(sn, item) for sn, item in season_dirs if item["path"] == only_season_path]
+        if target_season_paths is not None:
+            season_dirs = [
+                (sn, item)
+                for sn, item in season_dirs
+                if normalize_dir_path(item["path"]) in target_season_paths
+            ]
         if not season_dirs:
             return []
 
@@ -2894,6 +2959,230 @@ async def run_inspection(
         tasks = [asyncio.create_task(_worker(item)) for item in show_list]
         await asyncio.gather(*tasks)
 
+    # ── 2.5 初检末尾自动冷却 + 串行补扫 1 轮（针对疑似网络/连接/超时瞬断目录）──
+    def _is_inspection_cancelled() -> bool:
+        return bool(
+            (cancelled_tasks and task_id and task_id in cancelled_tasks)
+            or (stop_event is not None and stop_event.is_set())
+        )
+
+    recoverable_fds = [
+        dict(fd)
+        for fd in result.failed_directories
+        if isinstance(fd, dict)
+        and _is_recoverable_dir_read_error(str(fd.get("error") or ""), str(fd.get("error_kind") or ""))
+    ]
+    if recoverable_fds and not _is_inspection_cancelled():
+        cooldown_sec = max(0.0, float(_TRANSIENT_RETRY_COOLDOWN_SEC))
+        log.info(
+            "初检末尾检测到 %d 个疑似网络瞬断失败目录，冷却 %.1fs 后自动串行补扫 1 轮...",
+            len(recoverable_fds),
+            cooldown_sec,
+        )
+        if progress_callback:
+            try:
+                await progress_callback(
+                    completed_shows,
+                    total_shows,
+                    "",
+                    f"检测到 {len(recoverable_fds)} 个目录瞬断失败，冷却后自动补扫中...",
+                )
+            except Exception:
+                pass
+        if cooldown_sec > 0:
+            if stop_event is not None:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=cooldown_sec)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(cooldown_sec)
+
+        if control_event and not control_event.is_set() and not _is_inspection_cancelled():
+            await control_event.wait()
+
+        if not _is_inspection_cancelled():
+            show_by_norm: dict[str, dict] = {}
+            for s_item in show_list:
+                n_sp = normalize_dir_path(s_item.get("path") or "")
+                if n_sp:
+                    show_by_norm[n_sp] = s_item
+                nested = s_item.get("nested_hierarchy") if isinstance(s_item.get("nested_hierarchy"), dict) else None
+                if nested and not nested.get("has_sibling_other_dirs") and nested.get("outer_show_path"):
+                    n_outer = normalize_dir_path(str(nested.get("outer_show_path") or ""))
+                    if n_outer:
+                        show_by_norm[n_outer] = s_item
+
+            # 将可恢复失败目录归类为：已有剧集的剧根/季补扫 vs 阶段 1 发现失败目录重扫
+            show_retry_targets: dict[str, set[str] | None] = {}  # norm_show_key -> None(整剧) or {norm_season_path}
+            show_retry_items: dict[str, dict] = {}
+            show_retry_fd_paths: dict[str, set[str]] = {}
+            discover_retry_fds: list[dict] = []
+
+            for fd in recoverable_fds:
+                fd_path = normalize_dir_path(fd.get("path") or "")
+                if not fd_path:
+                    continue
+                if fd_path in show_by_norm:
+                    show_retry_items[fd_path] = show_by_norm[fd_path]
+                    show_retry_targets[fd_path] = None
+                    show_retry_fd_paths.setdefault(fd_path, set()).add(fd_path)
+                    continue
+                matched_show_key: str | None = None
+                for sk in show_by_norm:
+                    if fd_path.startswith(sk + "/"):
+                        matched_show_key = sk
+                        break
+                if matched_show_key is not None:
+                    show_retry_items[matched_show_key] = show_by_norm[matched_show_key]
+                    if matched_show_key not in show_retry_targets:
+                        show_retry_targets[matched_show_key] = {fd_path}
+                    elif show_retry_targets[matched_show_key] is not None:
+                        show_retry_targets[matched_show_key].add(fd_path)
+                    show_retry_fd_paths.setdefault(matched_show_key, set()).add(fd_path)
+                else:
+                    discover_retry_fds.append(fd)
+
+            def _merge_seasons_dedup(new_seasons: list[SeasonDiagnosis]) -> None:
+                if not new_seasons:
+                    return
+                idx_by_path = {
+                    normalize_dir_path(s.season_path): i
+                    for i, s in enumerate(result.seasons)
+                    if s.season_path
+                }
+                for ns in new_seasons:
+                    np = normalize_dir_path(ns.season_path)
+                    if np and np in idx_by_path:
+                        result.seasons[idx_by_path[np]] = ns
+                    else:
+                        if np:
+                            idx_by_path[np] = len(result.seasons)
+                        result.seasons.append(ns)
+
+            recovered_paths: set[str] = set()
+            recovered_error_tokens: set[str] = set()
+
+            # A. 串行补扫已有剧集的失败剧根 / 失败季目录
+            for sk, s_item in show_retry_items.items():
+                if _is_inspection_cancelled():
+                    break
+                if control_event and not control_event.is_set():
+                    await control_event.wait()
+                if _is_inspection_cancelled():
+                    break
+                retry_item = {k: v for k, v in s_item.items() if k != "entries"}
+                t_paths = show_retry_targets.get(sk)
+                expected_paths = show_retry_fd_paths.get(sk) or set()
+                if progress_callback:
+                    try:
+                        await progress_callback(
+                            completed_shows,
+                            total_shows,
+                            str(retry_item.get("name") or ""),
+                            f"正在自动补扫瞬断目录: {retry_item.get('name') or sk}",
+                        )
+                    except Exception:
+                        pass
+                # 补扫前临时清除待重扫路径的旧 read_failed，由本轮真实结果决定是否仍失败
+                for ep in expected_paths:
+                    old_st = result.directory_states.get(ep)
+                    if isinstance(old_st, dict) and old_st.get("state") == "read_failed":
+                        old_st["state"] = "retrying"
+                new_seasons = await _inspect_single_show(retry_item, target_season_paths=t_paths)
+                _merge_seasons_dedup(new_seasons)
+                for ep in expected_paths:
+                    st = result.directory_states.get(ep)
+                    if isinstance(st, dict) and st.get("state") in ("verified_non_empty", "verified_empty"):
+                        recovered_paths.add(ep)
+                        recovered_error_tokens.add(ep)
+                        s_nm = str(retry_item.get("name") or "")
+                        if s_nm:
+                            ep_base = posixpath.basename(ep)
+                            sn_parsed = _parse_season_number(ep_base)
+                            if sn_parsed is not None:
+                                recovered_error_tokens.add(f"扫描 {s_nm}/S{sn_parsed:02d} 失败:")
+                            else:
+                                recovered_error_tokens.add(f"扫描 {s_nm} 失败:")
+                    elif isinstance(st, dict) and st.get("state") == "retrying":
+                        # 若目录在补扫时未再触发 list_files（如剧根仍失败），恢复原失败态
+                        st["state"] = "read_failed"
+
+            # B. 串行补扫阶段 1 目录发现失败的目录（含根目录或子分类目录）
+            for fd in discover_retry_fds:
+                if _is_inspection_cancelled():
+                    break
+                if control_event and not control_event.is_set():
+                    await control_event.wait()
+                if _is_inspection_cancelled():
+                    break
+                fd_path = normalize_dir_path(fd.get("path") or "")
+                if not fd_path:
+                    continue
+                is_root_fd = bool(fd.get("is_root") or fd_path == norm_source_path)
+                depth_left = 4
+                if not is_root_fd and norm_source_path and fd_path.startswith(norm_source_path + "/"):
+                    rel_parts = [p for p in fd_path[len(norm_source_path) + 1:].split("/") if p]
+                    depth_left = max(1, 4 - len(rel_parts))
+                retry_shows: list[dict] = []
+                retry_failed: list[dict] = []
+                await _discover_shows(
+                    cd2_client,
+                    fd_path,
+                    retry_shows,
+                    max_depth=depth_left,
+                    log=log,
+                    progress_callback=progress_callback,
+                    cancelled_tasks=cancelled_tasks,
+                    task_id=task_id,
+                    is_root=is_root_fd,
+                    scan_stats=scan_stats,
+                    dir_states=result.directory_states,
+                    failed_dirs_out=retry_failed,
+                )
+                retry_failed_norm = {normalize_dir_path(x.get("path") or "") for x in retry_failed if isinstance(x, dict)}
+                if fd_path not in retry_failed_norm:
+                    recovered_paths.add(fd_path)
+                    recovered_error_tokens.add(f"扫描目录 {fd_path} 失败:")
+                for rfd in retry_failed:
+                    rfd_norm = normalize_dir_path(rfd.get("path") or "")
+                    if rfd_norm and not any(
+                        normalize_dir_path(x.get("path") or "") == rfd_norm for x in result.failed_directories
+                    ):
+                        result.failed_directories.append(rfd)
+                for rs in retry_shows:
+                    if _is_inspection_cancelled():
+                        break
+                    rs_norm = normalize_dir_path(rs.get("path") or "")
+                    if rs_norm and rs_norm not in show_by_norm:
+                        show_list.append(rs)
+                        show_by_norm[rs_norm] = rs
+                    new_seasons = await _inspect_single_show(rs)
+                    _merge_seasons_dedup(new_seasons)
+                    completed_shows += 1
+
+            if recovered_paths:
+                result.failed_directories = [
+                    fd for fd in result.failed_directories
+                    if normalize_dir_path(fd.get("path") or "") not in recovered_paths
+                ]
+                result.errors = [
+                    err for err in result.errors
+                    if not any(tok and tok in err for tok in recovered_error_tokens)
+                ]
+            # 清理可能因再次失败产生的重复报错行，保持错误信息简洁
+            if result.errors:
+                result.errors = list(dict.fromkeys(result.errors))
+            result.root_read_failed = any(bool(fd.get("is_root")) for fd in result.failed_directories)
+            result.discovered_show_dirs = len(show_list)
+            result.skipped_empty_dirs = int(scan_stats.get("skipped_empty_dirs", 0))
+            log.info(
+                "自动补扫完成: 恢复 %d 个目录，剩余失败 %d 个目录",
+                len(recovered_paths),
+                len(result.failed_directories),
+            )
+
+    if show_list or result.seasons:
         # 汇总同一分类、同一 TMDB ID 下的多目录 / 异名目录组级状态
         raw_groups: list[dict[str, Any]] = []
         for (_, tid_k), entries in sorted(physical_dir_entries_by_key.items()):

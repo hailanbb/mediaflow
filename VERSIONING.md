@@ -1,5 +1,11 @@
 # MediaFlow 版本管理
 
+## v2.6.32 CD2 读接口指数退避与连接池安全重置、初检末尾瞬断目录自动串行补扫（2026-12-13）
+
+- **CloudDrive2 读接口抗瞬断升级（`app/clients/clouddrive2.py`）**　定位初检大分类末尾连续出现 `All connection attempts failed`（`httpx.ConnectError`）时，原有只读 RPC 仅固定 `sleep(1.0)` 重试 3 次（总容忍窗口仅 3 秒）且不重置连接池、导致短暂抖动被 3 并发迅速放大为整批目录失败的根因。现将只读接口 `GetSubFiles` 与 `FindFileByPath` 升级为 **4 次指数退避重试（`1s → 2s → 4s → 8s`，共 5 次尝试、覆盖 15 秒+ 瞬断窗口）**，覆盖 `ConnectError` / `TimeoutException` / `RemoteProtocolError` / `ReadError` / `WriteError` / `PoolTimeout`、HTTP `429/502/503/504` 与帧截断；遇到连接/协议层异常时通过 `_reset_client_if_same` 加锁切换全新 `httpx.AsyncClient` 连接池（旧实例延后至 `close()` 统一关闭，避免打断其他并发协程正在飞行的请求）；`GrpcError`、非 gRPC 响应与全部写接口（`DeleteFile`/`MoveFile`/`RenameFile`/`CreateFolder`）仍立即抛出不盲目重试。
+- **初检末尾疑似网络瞬断目录自动冷却 + 串行补扫 1 轮（`app/core/inspector.py`）**　并发初检完成后，若 `failed_directories` 存在可恢复的网络/连接/超时瞬断目录且任务未被停止，自动冷却 2 秒后以串行方式补扫 1 轮（完整响应暂停/停止信号）：同剧部分季失败时通过 `target_season_paths` 仅补扫失败的季目录，不重读已成功季并按 `season_path` 与 `(side, norm_path)` 去重合并；阶段 1 根目录或分类子目录发现失败亦可自动补扫恢复并刷新 `root_read_failed` 与 `discovered_show_dirs`；确定性错误（如 `GrpcError NOT_FOUND`）不触发无谓补扫，补扫后仍失败则保留干净且不重复的失败记录与顶栏「重试此目录」入口。
+- **验证与文档**　新增 `tests/test_cd2_transient_retry.py`（5 项专项用例）并纳入 `tests/run_all_tests.py`，执行离线全量回归测试通过；升级《MediaFlow异常剧集模块需求与交互方案》至 `v2.6.32` 并同步全仓跨链。
+
 ## v2.6.31 订阅保护、账本校验与按版本恢复（2026-12-12）
 
 - **订阅和补缺**　保留 S00，拒绝不明季号的联动清源。校验嵌套队列和受理回执，按成功 ID 写回订阅。发布名与集数字段分别解析，未知队列保留在途。部分成功时结合 `partial_success` 与逐项明细处理。

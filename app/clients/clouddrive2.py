@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import struct
 import urllib.parse
 from datetime import datetime
@@ -16,6 +17,44 @@ from typing import Any
 import httpx
 
 from app.config import get_settings
+
+log = logging.getLogger("mediaflow.clouddrive2")
+
+_READ_RPC_METHODS = frozenset({"GetSubFiles", "FindFileByPath"})
+_READ_RPC_MAX_RETRIES = 4
+_READ_RPC_RETRY_BACKOFF_BASE = 1.0
+_READ_RPC_RETRY_BACKOFF_MAX = 16.0
+_RETRYABLE_HTTP_STATUS = frozenset({429, 502, 503, 504})
+_RESETTABLE_TRANSPORT_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+    httpx.PoolTimeout,
+    OSError,
+)
+_RETRYABLE_TRANSPORT_ERRORS = _RESETTABLE_TRANSPORT_ERRORS + (
+    httpx.TimeoutException,
+    TimeoutError,
+    asyncio.TimeoutError,
+)
+
+
+def _is_resettable_transport_error(exc: BaseException) -> bool:
+    return isinstance(exc, _RESETTABLE_TRANSPORT_ERRORS)
+
+
+def _is_retryable_rpc_error(exc: BaseException) -> bool:
+    if isinstance(exc, _RETRYABLE_TRANSPORT_ERRORS):
+        return True
+    msg = str(exc)
+    if "CloudDrive2 响应帧不完整" in msg or "CloudDrive2 响应缺少有效终态" in msg:
+        return True
+    for code in _RETRYABLE_HTTP_STATUS:
+        if f"CloudDrive2 HTTP 错误 [{code}]" in msg:
+            return True
+    return False
 
 
 # ──────────────────────────────────────────────────────────────────
@@ -132,11 +171,49 @@ class GrpcError(Exception):
 class CloudDrive2Client:
     """CloudDrive2 gRPC-Web 异步客户端。"""
 
+    @staticmethod
+    def _build_http_client() -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            timeout=30.0,
+            verify=False,
+            limits=httpx.Limits(
+                max_connections=20,
+                max_keepalive_connections=10,
+                keepalive_expiry=15.0,
+            ),
+        )
+
     def __init__(self) -> None:
         settings = get_settings()
         self.origin = settings.cd2_url.rstrip("/")
         self.token = settings.cd2_token
-        self._client = httpx.AsyncClient(timeout=30.0, verify=False)
+        self._client = self._build_http_client()
+        self._owned_client = self._client
+        self._client_gen = 0
+        self._client_lock = asyncio.Lock()
+        self._retired_clients: list[httpx.AsyncClient] = []
+
+    async def _reset_client_if_same(self, expected_gen: int) -> None:
+        """连接/协议层故障时安全切换全新连接池，不强行中断其他并发协程正在飞行的请求。"""
+        async with self._client_lock:
+            if self._client_gen != expected_gen:
+                return
+            # 若外部测试注入了自定义 _client / MockTransport，保持原实例不覆盖
+            if self._client is not self._owned_client:
+                return
+            old_client = self._client
+            new_client = self._build_http_client()
+            self._client = new_client
+            self._owned_client = new_client
+            self._client_gen += 1
+            self._retired_clients.append(old_client)
+            # 防止长时间运行堆积过多旧实例：只保留最近 4 个待 close() 统一回收，更早的温和关闭
+            while len(self._retired_clients) > 4:
+                stale = self._retired_clients.pop(0)
+                try:
+                    await stale.aclose()
+                except Exception:
+                    pass
 
     async def _call_rpc(self, method: str, req_pb: bytes, timeout: int = 30) -> list[bytes]:
         """调用 CD2 gRPC-Web RPC 方法。"""
@@ -149,17 +226,24 @@ class CloudDrive2Client:
             "Accept": "application/grpc-web+proto",
         }
 
-        max_retries = 3 if method in ("GetSubFiles", "FindFileByPath") else 0
+        max_retries = _READ_RPC_MAX_RETRIES if method in _READ_RPC_METHODS else 0
         last_error: Exception | None = None
 
         for attempt in range(max_retries + 1):
+            client = self._client
+            client_gen = self._client_gen
             try:
-                res = await self._client.post(url, content=frame, headers=headers, timeout=timeout)
+                res = await client.post(url, content=frame, headers=headers, timeout=timeout)
 
-                # 429 限流退避
-                if res.status_code == 429:
+                # 429 / 502 / 503 / 504 瞬态限流或网关错误退避重试
+                if res.status_code in _RETRYABLE_HTTP_STATUS:
                     if attempt < max_retries:
-                        await asyncio.sleep(min(1.0 * (2 ** attempt), 16.0))
+                        delay = min(_READ_RPC_RETRY_BACKOFF_BASE * (2 ** attempt), _READ_RPC_RETRY_BACKOFF_MAX)
+                        log.warning(
+                            "CloudDrive2 %s HTTP %s（第 %d/%d 次重试，%.1fs 后重试）",
+                            method, res.status_code, attempt + 1, max_retries, delay,
+                        )
+                        await asyncio.sleep(delay)
                         continue
 
                 if res.status_code != 200:
@@ -212,9 +296,16 @@ class CloudDrive2Client:
                 raise
             except Exception as e:
                 last_error = e
-                if attempt >= max_retries:
+                if attempt >= max_retries or not _is_retryable_rpc_error(e):
                     raise
-                await asyncio.sleep(1.0)
+                if _is_resettable_transport_error(e):
+                    await self._reset_client_if_same(client_gen)
+                delay = min(_READ_RPC_RETRY_BACKOFF_BASE * (2 ** attempt), _READ_RPC_RETRY_BACKOFF_MAX)
+                log.warning(
+                    "CloudDrive2 %s 调用异常（第 %d/%d 次重试，%.1fs 后重试）: %s",
+                    method, attempt + 1, max_retries, delay, e,
+                )
+                await asyncio.sleep(delay)
 
         if last_error:
             raise last_error
@@ -392,4 +483,14 @@ class CloudDrive2Client:
         }
 
     async def close(self) -> None:
-        await self._client.aclose()
+        clients_to_close = [self._client, *self._retired_clients]
+        self._retired_clients.clear()
+        seen: set[int] = set()
+        for cli in clients_to_close:
+            if cli is None or id(cli) in seen:
+                continue
+            seen.add(id(cli))
+            try:
+                await cli.aclose()
+            except Exception:
+                pass
