@@ -14,9 +14,12 @@ _VERSION = VERSION
 # 连通性探测缓存 (状态, 过期时间戳)
 _HEALTH_CACHE: dict[str, tuple[str, float]] = {}
 _DOUBAN_DETAIL_CACHE: tuple[dict, float] | None = None
+_NEODB_DETAIL_CACHE: tuple[dict, float] | None = None
 _PT_SIGNIN_DETAIL_CACHE: tuple[dict, float] | None = None
 _CACHE_TTL = 30.0  # 30 秒缓存
+_NEODB_TTL = 60.0  # NeoDB 公开索引探测 60 秒缓存（force_refresh 可即时跳过）
 _PT_SIGNIN_TTL = 60.0  # PT 站点签到矩阵 60 秒缓存（force_refresh 可即时跳过）
+_ERROR_RETRY_TTL = 5.0  # 瞬态离线/失败短缓存，便于服务恢复后快速自愈
 
 
 @router.get("/ready")
@@ -47,27 +50,32 @@ async def app_version():
 @router.get("/health")
 async def health_check(
     force_refresh: bool = Query(default=False, description="强制跳过 30s 缓存重新探测"),
-    scope: str = Query(default="all", description="探测范围：all | douban | pt_signin"),
+    scope: str = Query(default="all", description="探测范围：all | douban | neodb | pt_signin"),
 ) -> dict:
     """健康检查，含各外部服务连通性状态与 PT 站点自动签到 3 日健康核验（支持 scope 专项极速重探）。"""
-    global _DOUBAN_DETAIL_CACHE, _PT_SIGNIN_DETAIL_CACHE
+    global _DOUBAN_DETAIL_CACHE, _NEODB_DETAIL_CACHE, _PT_SIGNIN_DETAIL_CACHE
     settings = get_settings()
     services: dict[str, str] = {}
     now = time.time()
     norm_scope = str(scope or "all").strip().lower()
     douban_only = norm_scope == "douban"
+    neodb_only = norm_scope == "neodb"
     pt_signin_only = norm_scope == "pt_signin"
-    partial_only = douban_only or pt_signin_only
+    partial_only = douban_only or neodb_only or pt_signin_only
     if force_refresh:
         if douban_only:
             _HEALTH_CACHE.pop("douban", None)
             _DOUBAN_DETAIL_CACHE = None
+        elif neodb_only:
+            _HEALTH_CACHE.pop("neodb", None)
+            _NEODB_DETAIL_CACHE = None
         elif pt_signin_only:
             _HEALTH_CACHE.pop("pt_signin", None)
             _PT_SIGNIN_DETAIL_CACHE = None
         else:
             _HEALTH_CACHE.clear()
             _DOUBAN_DETAIL_CACHE = None
+            _NEODB_DETAIL_CACHE = None
             _PT_SIGNIN_DETAIL_CACHE = None
 
     async def _check_cd2() -> str:
@@ -93,9 +101,12 @@ async def health_check(
         return "not_configured"
 
     async def _check_mp() -> tuple[str, bool]:
-        if "moviepilot" in _HEALTH_CACHE and (douban_only or _HEALTH_CACHE["moviepilot"][1] > now):
+        if "moviepilot" in _HEALTH_CACHE and (douban_only or neodb_only or _HEALTH_CACHE["moviepilot"][1] > now):
             st = _HEALTH_CACHE["moviepilot"][0]
             return st, st.startswith("online")
+        if neodb_only:
+            configured = bool(settings.mp_url and settings.mp_token)
+            return ("online" if configured else "not_configured"), configured
         if settings.mp_url and settings.mp_token:
             try:
                 from app.clients.moviepilot import MoviePilotClient
@@ -110,7 +121,7 @@ async def health_check(
             except Exception as e:
                 status = f"error: {str(e)[:80]}"
                 online = False
-            _HEALTH_CACHE["moviepilot"] = (status, now + _CACHE_TTL)
+            _HEALTH_CACHE["moviepilot"] = (status, now + (_CACHE_TTL if online else _ERROR_RETRY_TTL))
             return status, online
         return "not_configured", False
 
@@ -149,37 +160,81 @@ async def health_check(
             return status
         return "not_configured"
 
+    neodb_status: dict = {}
+
+    async def _check_neodb() -> str:
+        global _NEODB_DETAIL_CACHE
+        nonlocal neodb_status
+        need_probe = neodb_only or (
+            not partial_only
+            and (
+                force_refresh
+                or "neodb" not in _HEALTH_CACHE
+                or _HEALTH_CACHE["neodb"][1] <= now
+                or not _NEODB_DETAIL_CACHE
+                or _NEODB_DETAIL_CACHE[1] <= now
+            )
+        )
+        if not need_probe:
+            if _NEODB_DETAIL_CACHE:
+                neodb_status = _NEODB_DETAIL_CACHE[0]
+            if "neodb" in _HEALTH_CACHE:
+                return _HEALTH_CACHE["neodb"][0]
+            return "online" if settings.neodb_enabled else "disabled"
+
+        from app.clients.neodb import NeoDBClient
+        nd_client = NeoDBClient()
+        try:
+            neodb_status = await nd_client.check_health(force=force_refresh)
+        finally:
+            await nd_client.close()
+        st_val = str(neodb_status.get("status") or "error")
+        ttl = _NEODB_TTL if (neodb_status.get("ok") or st_val in ("disabled", "rate_limited")) else _ERROR_RETRY_TTL
+        _HEALTH_CACHE["neodb"] = (st_val, now + ttl)
+        _NEODB_DETAIL_CACHE = (neodb_status, now + ttl)
+        return st_val
+
     if partial_only:
         services["cd2"] = await _check_cd2()
         mp_status, mp_online = await _check_mp()
         services["moviepilot"] = mp_status
         services["tmdb"] = await _check_tmdb(mp_online)
+        services["neodb"] = await _check_neodb()
     else:
-        # 并发探测 CD2、MoviePilot 与独立 TMDB，消除旧版全串行等待
+        # 并发探测 CD2、MoviePilot、独立 TMDB 与 NeoDB，消除全串行等待
         if settings.tmdb_api_key:
-            cd2_st, (mp_status, mp_online), tmdb_st = await asyncio.gather(
-                _check_cd2(), _check_mp(), _check_tmdb(None)
+            cd2_st, (mp_status, mp_online), tmdb_st, neodb_st = await asyncio.gather(
+                _check_cd2(), _check_mp(), _check_tmdb(None), _check_neodb()
             )
         else:
-            cd2_st, (mp_status, mp_online) = await asyncio.gather(_check_cd2(), _check_mp())
+            cd2_st, (mp_status, mp_online), neodb_st = await asyncio.gather(
+                _check_cd2(), _check_mp(), _check_neodb()
+            )
             tmdb_st = await _check_tmdb(mp_online)
         services["cd2"] = cd2_st
         services["moviepilot"] = mp_status
         services["tmdb"] = tmdb_st
+        services["neodb"] = neodb_st
 
     # 4 & 5. 豆瓣通道连通性 + PT 站点自动签到连续 3 日健康核验（共用同一 MoviePilotClient 并发探测）
     douban_status: dict = {}
     pt_signin_status: dict = {}
 
-    need_douban = not pt_signin_only and (
+    need_douban = not (pt_signin_only or neodb_only) and (
         force_refresh
         or "douban" not in _HEALTH_CACHE
         or _HEALTH_CACHE["douban"][1] <= now
         or not _DOUBAN_DETAIL_CACHE
         or _DOUBAN_DETAIL_CACHE[1] <= now
     )
-    need_pt_signin = not douban_only and (
+    cached_pt_was_mp_offline = bool(
+        mp_online
+        and _PT_SIGNIN_DETAIL_CACHE
+        and str((_PT_SIGNIN_DETAIL_CACHE[0] or {}).get("status") or "") == "mp_offline"
+    )
+    need_pt_signin = not (douban_only or neodb_only) and (
         force_refresh
+        or cached_pt_was_mp_offline
         or "pt_signin" not in _HEALTH_CACHE
         or _HEALTH_CACHE["pt_signin"][1] <= now
         or not _PT_SIGNIN_DETAIL_CACHE
@@ -189,14 +244,14 @@ async def health_check(
     if not need_douban and _DOUBAN_DETAIL_CACHE:
         services["douban"] = _HEALTH_CACHE.get("douban", ("online", 0.0))[0]
         douban_status = _DOUBAN_DETAIL_CACHE[0]
-    elif pt_signin_only:
+    elif pt_signin_only or neodb_only:
         services["douban"] = _HEALTH_CACHE.get("douban", ("online", 0.0))[0]
         douban_status = _DOUBAN_DETAIL_CACHE[0] if _DOUBAN_DETAIL_CACHE else {}
 
     if not need_pt_signin and _PT_SIGNIN_DETAIL_CACHE:
         services["pt_signin"] = _HEALTH_CACHE.get("pt_signin", ("unknown", 0.0))[0]
         pt_signin_status = _PT_SIGNIN_DETAIL_CACHE[0]
-    elif douban_only:
+    elif douban_only or neodb_only:
         if "pt_signin" in _HEALTH_CACHE:
             services["pt_signin"] = _HEALTH_CACHE["pt_signin"][0]
         pt_signin_status = _PT_SIGNIN_DETAIL_CACHE[0] if _PT_SIGNIN_DETAIL_CACHE else {}
@@ -247,8 +302,13 @@ async def health_check(
                 else:
                     pt_svc_val = "error"
                 services["pt_signin"] = pt_svc_val
-                _HEALTH_CACHE["pt_signin"] = (pt_svc_val, now + _PT_SIGNIN_TTL)
-                _PT_SIGNIN_DETAIL_CACHE = (pt_signin_status, now + _PT_SIGNIN_TTL)
+                pt_ttl = (
+                    _PT_SIGNIN_TTL
+                    if (pt_signin_status.get("ok") or pt_st in ("not_installed", "plugin_disabled", "empty"))
+                    else _ERROR_RETRY_TTL
+                )
+                _HEALTH_CACHE["pt_signin"] = (pt_svc_val, now + pt_ttl)
+                _PT_SIGNIN_DETAIL_CACHE = (pt_signin_status, now + pt_ttl)
         finally:
             if mp_client is not None:
                 await mp_client.close()
@@ -258,6 +318,7 @@ async def health_check(
         "version": _VERSION,
         "services": services,
         "douban_status": douban_status,
+        "neodb_status": neodb_status,
         "pt_signin_status": pt_signin_status,
     }
 

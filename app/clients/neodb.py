@@ -331,6 +331,110 @@ class NeoDBClient:
         except Exception as exc:
             return [], "failed", f"NeoDB 搜索异常: {type(exc).__name__}"
 
+    async def check_health(self, *, force: bool = False) -> dict[str, Any]:
+        """轻量探测 NeoDB 公开外链索引接口连通性（不跟随重定向，响应仅数十字节）。"""
+        if not self.enabled:
+            return {
+                "ok": False,
+                "status": "disabled",
+                "enabled": False,
+                "base_url": self.base_url,
+                "latency_ms": 0,
+                "reason": "NeoDB 补充源已禁用",
+            }
+        if force:
+            _RATE_LIMIT_UNTIL.pop(self.base_url, None)
+        elif self.is_rate_limited():
+            rem = max(1, int(round(_RATE_LIMIT_UNTIL.get(self.base_url, 0.0) - time.monotonic())))
+            return {
+                "ok": False,
+                "status": "rate_limited",
+                "enabled": True,
+                "base_url": self.base_url,
+                "latency_ms": 0,
+                "reason": f"触发限流冷却退避中（约 {rem}s 后恢复）",
+            }
+
+        probe_timeout = min(self.timeout, 5.0)
+        t0 = time.perf_counter()
+        try:
+            resp = await self._get_client().get(
+                f"{self.base_url}/api/catalog/fetch",
+                params={"url": "https://www.themoviedb.org/tv/94664/season/1"},
+                follow_redirects=False,
+                timeout=probe_timeout,
+            )
+            latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+            if resp.status_code == 302:
+                loc = resp.headers.get("location") or ""
+                if self._resolve_same_origin_api_path(loc):
+                    return {
+                        "ok": True,
+                        "status": "online",
+                        "enabled": True,
+                        "base_url": self.base_url,
+                        "latency_ms": latency_ms,
+                        "reason": "公开元数据通道在线",
+                    }
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    return {
+                        "ok": True,
+                        "status": "online",
+                        "enabled": True,
+                        "base_url": self.base_url,
+                        "latency_ms": latency_ms,
+                        "reason": "公开元数据通道在线",
+                    }
+            if resp.status_code == 202 and "application/json" in str(resp.headers.get("content-type") or "").lower():
+                return {
+                    "ok": True,
+                    "status": "online",
+                    "enabled": True,
+                    "base_url": self.base_url,
+                    "latency_ms": latency_ms,
+                    "reason": "公开元数据通道在线",
+                }
+            if resp.status_code == 429:
+                self._record_rate_limit()
+                return {
+                    "ok": False,
+                    "status": "rate_limited",
+                    "enabled": True,
+                    "base_url": self.base_url,
+                    "latency_ms": latency_ms,
+                    "reason": "NeoDB 触发限流 (HTTP 429)，已自动冷却退避",
+                }
+            return {
+                "ok": False,
+                "status": "error",
+                "enabled": True,
+                "base_url": self.base_url,
+                "latency_ms": latency_ms,
+                "reason": f"NeoDB HTTP {resp.status_code}",
+            }
+        except httpx.TimeoutException:
+            latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+            return {
+                "ok": False,
+                "status": "error",
+                "enabled": True,
+                "base_url": self.base_url,
+                "latency_ms": latency_ms,
+                "reason": "NeoDB 请求超时",
+            }
+        except Exception as exc:
+            latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
+            return {
+                "ok": False,
+                "status": "error",
+                "enabled": True,
+                "base_url": self.base_url,
+                "latency_ms": latency_ms,
+                "reason": f"NeoDB 连接失败 ({type(exc).__name__})",
+            }
+
     async def close(self) -> None:
         if self._owned_client and self._client is not None:
             try:

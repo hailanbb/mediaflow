@@ -308,7 +308,7 @@ flowchart TD
 | 1 · `observe` | 新建 `app/clients/neodb.py` 负责匿名查询、响应解析和限流，`app/core/neodb_evidence.py` 负责无网络的匹配与冲突判定。修改 [inspector.py](app/core/inspector.py) 只采集上下文 | 命中快照、发现 ID、展示差异。默认不开外链抓取，不回读豆瓣，所有正式结论与基线一致 |
 | 1 · 调度与展示 | 新建 `app/services/neodb_lookup_service.py` 负责任务、预算和缓存。在 [task_service.py](app/services/task_service.py) 提交后调度，[main.py](app/main.py#L60) 管理关闭，[tasks.py](app/api/tasks.py) 提供本地查询和主动补查，[index.html](frontend/index.html) 展示 | 不阻塞主链。刷新和多次点击不重复出网。任务重跑、取消、应用退出均无迟到覆盖 |
 | 2 · `bridge` | 提取 [inspector.py](app/core/inspector.py#L4326) 中可复用的详情获取能力，与 [douban_lookup.py](app/core/douban_lookup.py)、[douban_gateway.py](app/clients/douban_gateway.py) 衔接。外链反查仍单独关闭 | 仅唯一候选可以有限回读，已有 Pass 3 的行为和请求顺序不变。读不到时仍能查看合法链接 |
-| 3 · 独立评估 | 按 6.4 试算，对照[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.31.md)、[异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.32.md)、[缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.31.md)、[齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.31.md)与[连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.31.md)规则 | 先审核所有会改变业务动作的差异，建立可撤销、可追溯的正式采纳流程。未通过前无自动采纳开关 |
+| 3 · 独立评估 | 按 6.4 试算，对照[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.31.md)、[异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.32.md)、[缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.31.md)、[齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.34.md)与[连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.31.md)规则 | 先审核所有会改变业务动作的差异，建立可撤销、可追溯的正式采纳流程。未通过前无自动采纳开关 |
 
 **拟新增本地接口**　沿用 [任务路由](app/api/router.py#L9) 和现有访问控制，服务端检查记录属于对应任务。以下路径在 v2.6.32 尚不存在。
 

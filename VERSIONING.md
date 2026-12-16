@@ -1,5 +1,11 @@
 # MediaFlow 版本管理
 
+## v2.6.34 顶部栏豆瓣后 NeoDB 连接状态、PT 签到全天窗口顺延修复与仅展示连续 3 日异常站点（2026-12-16）
+
+- **修复午后至晚间定时签到触发前 PT 看板全员误报红灯与数据失真（`app/services/pt_signin_service.py`、`app/api/system.py`）**　定位 MoviePilot `AutoSignIn` 默认随机调度落在午后/晚间（如 `23:14`）时，`v2.6.31` 引入的 `clock.hour < 12` 硬截断导致每天 `12:00` 至定时执行前不再顺延核验窗口、进而把全站误标为红灯且以「今日未记录」掩盖真实登录/签到报错的根因。现改为：当首列对应今日且全站均为 `none` 时，只要次列（昨日）已有实际执行记录（证明每日定时调度活跃、今日批次待执行）或处于午前，全天自动顺延取最近已执行的连续 3 日窗口（同时若今日与昨日连续两日全站无记录且已过午后，则不顺延以如实暴露调度停摆）；同步加固 `check_pt_signin_health` 对空配置字典兼容与瞬态单项失败快速补拉，并将失败/离线状态缓存缩短为 5 秒（MP 恢复在线后即时重探）。
+- **精简 PT 签到展示为「仅展示连续 3 日状态异常站点」（`app/services/pt_signin_service.py`、`frontend/index.html`）**　升级异常判定与看板降噪策略：仅当纳管私有 PT 站点在连续 3 日核验窗口内**连续 3 日均处于异常状态**（登录失败、签到失败、签到未确认或连续无记录）时判定为红灯异常站点并对外返回与展示，提取连续异常总天数（`abnormal_streak_days`）并优先透出明确错误/未确认详情；运行正常站点与单日/双日偶发波动站点不触发告警、不在顶部栏铺开胶囊，也不在 `<dialog id="ptSigninDetailDialog">` 看板列表中罗列（零异常时顶部仅保留绿底 `签到 N/N` 汇总胶囊，看板内展示零异常确认提示）。
+- **顶部全局状态栏「豆瓣」后新增同款「NeoDB」连接状态与一键重探（`app/clients/neodb.py`、`app/api/system.py`、`frontend/index.html`）**　在 `NeoDBClient` 新增轻量 `check_health()`（探测 `/api/catalog/fetch` 外链索引，`follow_redirects=False`，响应仅数十字节，60 秒缓存），在 `GET /api/system/health` 并发接入 `services.neodb`、`neodb_status` 与 `scope=neodb` 专项极速重探；前端顶部状态栏紧接「豆瓣」右侧以同款圆点按钮样式渲染「NeoDB」（绿灯在线、琥珀色限流退避、灰灯已禁用、红灯异常），悬停展示延迟与通道状态，点击即时重探并弹出状态提示。扩充 `tests/test_pt_signin_health.py` 与 `tests/test_pt_signin_ui.js`，升级《MediaFlow齐全可归档模块需求与交互方案》至 `v2.6.34`。
+
 ## v2.6.33 NeoDB 按需元数据桥接与季集快照兜底（2026-12-16）
 
 - **新增 NeoDB 公开只读客户端与配置项（`app/clients/neodb.py`、`app/config.py`）**　新增 `MF_NEODB_ENABLED`（默认开启）、`MF_NEODB_BASE_URL`（默认 `https://neodb.social`）与 `MF_NEODB_TIMEOUT_SECONDS`（默认 `6.0`）三项免 Token 配置。`NeoDBClient` 严格执行外链快取红线：`GET /api/catalog/fetch` 强制 `follow_redirects=False` 与 `<=5s` 短超时，仅消费已收录的 `302 Found`（校验指向本站 `/api/tv/...`）或 `200`，遇到 `202 Accepted`（异步现抓）、`404`/`422`、`429` 或超时立即跳过不阻塞；`search_tv` 禁止 URL 形式关键词；内置进程内 TTL 缓存与 HTTP 429 冷却退避（默认 120 秒），任何网络或客户端异常均完全隔离降级。

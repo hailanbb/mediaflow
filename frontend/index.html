@@ -852,6 +852,11 @@
             <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
             <span>豆瓣</span>
           </div>
+          <span class="text-slate-300 dark:text-slate-700">•</span>
+          <div class="flex items-center space-x-1.5" title="NeoDB 正常">
+            <span class="w-2 h-2 rounded-full bg-emerald-500"></span>
+            <span>NeoDB</span>
+          </div>
         </div>
       </div>
 
@@ -3046,6 +3051,7 @@
         }
         if (typeof window !== 'undefined') {
           window._lastDoubanStatus = data.douban_status || null;
+          window._lastNeodbStatus = data.neodb_status || null;
           if (data.pt_signin_status) {
             window._lastPtSigninStatus = data.pt_signin_status;
           }
@@ -3060,15 +3066,17 @@
           : (s) => String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;');
         const services = data.services || {};
         const doubanDetail = data.douban_status || {};
+        const neodbDetail = data.neodb_status || {};
         const ptSignin = data.pt_signin_status || null;
         const items = [
           { key: 'cd2', label: 'CD2 云盘' },
           { key: 'moviepilot', label: 'MP' },
           { key: 'tmdb', label: 'TMDB' },
           { key: 'douban', label: '豆瓣' },
+          { key: 'neodb', label: 'NeoDB' },
         ];
         const coreHtml = items.map(s => {
-          const val = services[s.key] || 'unknown';
+          const val = services[s.key] || (s.key === 'neodb' ? 'online' : 'unknown');
           if (s.key === 'douban') {
             const isOnline = val.startsWith('online');
             const isFallback = val.startsWith('fallback');
@@ -3096,6 +3104,32 @@
                 <span>${textLabel}</span>
               </button>`;
           }
+          if (s.key === 'neodb') {
+            const isOnline = val.startsWith('online');
+            const isRateLimited = val === 'rate_limited';
+            const isDisabled = val === 'disabled' || val === 'not_configured';
+            const color = isOnline
+              ? 'bg-emerald-500'
+              : (isRateLimited ? 'bg-amber-500' : (isDisabled ? 'bg-slate-400' : 'bg-red-500'));
+            const lat = Number(neodbDetail.latency_ms || 0);
+            const baseHost = neodbDetail.base_url || 'https://neodb.social';
+            let titleText = `NeoDB: ${val}`;
+            if (isOnline) {
+              titleText = `NeoDB: 公开元数据通道在线${lat > 0 ? ` (${lat}ms)` : ''} · ${baseHost}（点击立即重探）`;
+            } else if (isRateLimited) {
+              titleText = `NeoDB: ${neodbDetail.reason || '触发限流冷却退避中'}（点击强制重探）`;
+            } else if (isDisabled) {
+              titleText = 'NeoDB: 补充源已禁用（MF_NEODB_ENABLED=false）';
+            } else {
+              const errHint = neodbDetail.reason || val;
+              titleText = `NeoDB异常: ${errHint}（点击立即重探连通性）`;
+            }
+            return `
+              <button type="button" id="topNeodbStatusBtn" onclick="refreshNeodbHealthNow()" class="flex items-center space-x-1.5 hover:opacity-80 transition cursor-pointer" title="${safeEsc(titleText)}">
+                <span class="w-2 h-2 rounded-full ${color}"></span>
+                <span>NeoDB</span>
+              </button>`;
+          }
           const online = val.startsWith('online') || val === 'configured';
           const color = online ? 'bg-emerald-500' : (val === 'not_configured' ? 'bg-slate-400' : 'bg-red-500');
           let shortLabel = '';
@@ -3111,31 +3145,31 @@
         }).join('<span class="text-slate-300 dark:text-slate-700">•</span>');
 
         const ptSites = (ptSignin && Array.isArray(ptSignin.sites)) ? ptSignin.sites : [];
+        const abnormalPtSites = ptSites.filter(st => st && st.lamp === 'red');
+        const totalPtCnt = Number((ptSignin && ptSignin.total_pt_sites) || ptSites.length || 0);
         if (ptSignin && ['plugin_disabled','partial','error'].includes(ptSignin.status)) {
           const note = ptSignin.status === 'plugin_disabled' ? '签到已停用' : '签到数据不完整';
-          container.innerHTML = `${coreHtml}<button type="button" class="pt-summary-tag pt-summary-tag--warn" onclick="openPtSigninDetailModal('')">${note}</button>`;
-        } else if (ptSites.length > 0) {
-          const greenCnt = Number(ptSignin.green_count || 0);
-          const redCnt = Number(ptSignin.red_count || 0);
-          const totalCnt = Number(ptSignin.total_pt_sites || ptSites.length);
+          container.innerHTML = `<div class="mf-core-services">${coreHtml}</div><span class="mf-status-divider" aria-hidden="true"></span><div class="mf-pt-strip" role="group" aria-label="PT 站点连续 3 日登录签到状态"><button type="button" class="pt-summary-tag pt-summary-tag--warn" onclick="openPtSigninDetailModal('')">${note}</button></div>`;
+        } else if (ptSignin && totalPtCnt > 0) {
+          const redCnt = Number(ptSignin.red_count ?? abnormalPtSites.length);
+          const greenCnt = Number(ptSignin.green_count ?? Math.max(0, totalPtCnt - redCnt));
           const winDesc = Array.isArray(ptSignin.window_dates) && ptSignin.window_dates.length
             ? `（核验窗口：${ptSignin.window_dates.join('、')}）`
             : '';
           const sumCls = redCnt > 0 ? 'pt-summary-tag pt-summary-tag--warn' : 'pt-summary-tag pt-summary-tag--ok';
-          const sumTip = `PT 站点自动签到连续 3 日核验${winDesc}：绿灯 ${greenCnt} 个 / 红灯 ${redCnt} 个（点击查看 7 日登录签到矩阵详情）`;
-          const summaryBtn = `<button type="button" onclick="openPtSigninDetailModal('')" class="${sumCls}" title="${safeEsc(sumTip)}"><i class="fa-solid fa-calendar-check text-[9.5px]" aria-hidden="true"></i><span>签到 ${greenCnt}/${totalCnt}</span></button>`;
-          const siteBtns = ptSites.map(st => {
-            const isGreen = st.lamp === 'green';
-            const pillCls = isGreen ? 'pt-lamp-pill pt-lamp-pill--green' : 'pt-lamp-pill pt-lamp-pill--red';
-            const dotCls = isGreen ? 'pt-lamp-dot pt-lamp-dot--green' : 'pt-lamp-dot pt-lamp-dot--red';
-            const stateWord = isGreen ? '绿灯 · 连续3日正常' : '红灯 · 需处理';
+          const sumTip = redCnt > 0
+            ? `PT 站点自动签到核验${winDesc}：共纳管 ${totalPtCnt} 站，连续 3 日状态异常 ${redCnt} 站（仅展示连续 3 日异常站点，点击查看看板）`
+            : `PT 站点自动签到核验${winDesc}：共纳管 ${totalPtCnt} 站，当前无连续 3 日状态异常站点（点击查看看板）`;
+          const summaryBtn = `<button type="button" onclick="openPtSigninDetailModal('')" class="${sumCls}" title="${safeEsc(sumTip)}"><i class="fa-solid fa-calendar-check text-[9.5px]" aria-hidden="true"></i><span>签到 ${greenCnt}/${totalPtCnt}</span></button>`;
+          const siteBtns = abnormalPtSites.map(st => {
+            const streakDays = Number(st.abnormal_streak_days || 3);
+            const stateWord = `红灯 · 连续${streakDays}日异常`;
             const tip = `${st.name} [${stateWord}]：${st.reason || ''}（点击查看详情）`;
-            const bang = isGreen ? '' : '<span class="pt-lamp-bang" aria-hidden="true">!</span>';
-            return `<button type="button" onclick="openPtSigninDetailModal('${safeJs(st.name)}')" class="${pillCls}" aria-label="${safeEsc(st.name)}：${safeEsc(stateWord)}" title="${safeEsc(tip)}"><span class="${dotCls}" aria-hidden="true"></span><span>${safeEsc(st.name)}</span>${bang}</button>`;
+            return `<button type="button" onclick="openPtSigninDetailModal('${safeJs(st.name)}')" class="pt-lamp-pill pt-lamp-pill--red" aria-label="${safeEsc(st.name)}：${safeEsc(stateWord)}" title="${safeEsc(tip)}"><span class="pt-lamp-dot pt-lamp-dot--red" aria-hidden="true"></span><span>${safeEsc(st.name)}</span><span class="pt-lamp-bang" aria-hidden="true">!</span></button>`;
           }).join('');
           container.innerHTML = `<div class="mf-core-services">${coreHtml}</div><span class="mf-status-divider" aria-hidden="true"></span><div class="mf-pt-strip" role="group" aria-label="PT 站点连续 3 日登录签到状态">${summaryBtn}${siteBtns}</div>`;
         } else {
-          container.innerHTML = coreHtml;
+          container.innerHTML = `<div class="mf-core-services">${coreHtml}</div>`;
         }
       } catch (e) {
         console.warn('Health check failed:', e);
@@ -16921,7 +16955,8 @@
       const subEl = document.getElementById('ptSigninDetailSubtitle');
       if (!bodyEl) return;
       const d = (typeof window !== 'undefined' && window._lastPtSigninStatus) || null;
-      if (!d || !Array.isArray(d.sites) || d.sites.length === 0) {
+      const totalCnt = Number((d && d.total_pt_sites) || (d && Array.isArray(d.sites) ? d.sites.length : 0));
+      if (!d || (!d.ok && (!Array.isArray(d.sites) || d.sites.length === 0)) || totalCnt === 0) {
         const errMsg = (d && d.error) ? d.error : '暂未读取到 MoviePilot「站点自动签到」插件中的私有 PT 站点数据';
         bodyEl.innerHTML = `<div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs text-slate-500 dark:text-slate-400 text-center">${escapeHtml(errMsg)}</div>`;
         return;
@@ -16935,9 +16970,9 @@
         subEl.textContent = `${winText}${pubText}`;
       }
 
-      const greenCnt = Number(d.green_count || 0);
-      const redCnt = Number(d.red_count || 0);
-      const totalCnt = Number(d.total_pt_sites || d.sites.length);
+      const abnormalSites = (Array.isArray(d.sites) ? d.sites : []).filter(st => st && st.lamp === 'red');
+      const redCnt = Number(d.red_count ?? abnormalSites.length);
+      const greenCnt = Number(d.green_count ?? Math.max(0, totalCnt - redCnt));
 
       const summaryHtml = `
         <div class="grid grid-cols-3 gap-2.5 text-xs">
@@ -16946,57 +16981,55 @@
             <div class="text-lg font-bold text-slate-900 dark:text-white mt-0.5">${totalCnt} <span class="text-[11px] font-normal text-slate-400">站</span></div>
           </div>
           <div class="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800/70">
-            <div class="text-emerald-700 dark:text-emerald-300 text-[11px] font-medium">绿灯 · 连续 3 日正常</div>
+            <div class="text-emerald-700 dark:text-emerald-300 text-[11px] font-medium">运行正常 · 未连续 3 日异常</div>
             <div class="text-lg font-bold text-emerald-700 dark:text-emerald-300 mt-0.5">${greenCnt} <span class="text-[11px] font-normal">站</span></div>
           </div>
           <div class="p-3 rounded-xl ${redCnt > 0 ? 'bg-rose-50/90 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800' : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700'} border">
-            <div class="${redCnt > 0 ? 'text-rose-700 dark:text-rose-300 font-medium' : 'text-slate-500 dark:text-slate-400'} text-[11px]">红灯 · 未满 3 日或异常</div>
+            <div class="${redCnt > 0 ? 'text-rose-700 dark:text-rose-300 font-medium' : 'text-slate-500 dark:text-slate-400'} text-[11px]">红灯 · 连续 3 日状态异常</div>
             <div class="text-lg font-bold ${redCnt > 0 ? 'text-rose-700 dark:text-rose-300' : 'text-slate-700 dark:text-slate-300'} mt-0.5">${redCnt} <span class="text-[11px] font-normal">站</span></div>
           </div>
         </div>
       `;
 
-      const rowsHtml = d.sites.map(st => {
-        const isGreen = st.lamp === 'green';
-        const isFocused = focusSiteName && st.name === focusSiteName;
-        const cardBorder = isGreen
-          ? 'border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900/60'
-          : 'border-rose-300 dark:border-rose-800/90 bg-rose-50/45 dark:bg-rose-950/25';
-        const focusCls = isFocused ? 'pt-site-focus-ring' : '';
-        const lampBadge = isGreen
-          ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 dark:bg-emerald-950/80 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800"><span class="pt-lamp-dot pt-lamp-dot--green" aria-hidden="true"></span><span>绿灯 · 连续${st.streak_days || 3}日正常</span></span>`
-          : `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 dark:bg-rose-950/80 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800"><span class="pt-lamp-dot pt-lamp-dot--red" aria-hidden="true"></span><span>红灯 · 需关注</span></span>`;
-        const linkHtml = st.web_url
-          ? `<a href="${escapeHtml(st.web_url)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[11px] text-slate-600 dark:text-slate-300 no-underline" title="在新标签页打开 ${escapeHtml(st.name)} 站点首页"><span>访问站点</span><i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-75" aria-hidden="true"></i></a>`
-          : '';
-        const days = Array.isArray(st.days) ? st.days.slice(0, 7) : [];
-        const matrixHtml = days.map(dy => {
-          const winCls = dy.in_window ? 'is-window' : '';
-          const signChip = st.has_sign ? _renderPtTrackChip('签', dy.sign_state, dy.sign_detail) : '';
-          const loginChip = st.has_login ? _renderPtTrackChip('登', dy.login_state, dy.login_detail) : '';
-          return `<div class="pt-matrix-cell ${winCls}" title="${escapeHtml(dy.in_window ? '纳入连续 3 日核验窗口' : '历史参考')}"><span class="text-[10px] font-mono ${dy.in_window ? 'font-bold text-indigo-700 dark:text-indigo-300' : 'text-slate-400'}">${escapeHtml(dy.date)}</span>${signChip}${loginChip}</div>`;
-        }).join('');
+      const rowsHtml = abnormalSites.length === 0
+        ? `<div class="p-4 rounded-xl bg-emerald-50/75 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 text-xs text-emerald-700 dark:text-emerald-300 text-center font-medium"><i class="fa-solid fa-circle-check mr-1.5" aria-hidden="true"></i>当前无连续 3 日状态异常的 PT 站点（全部 ${totalCnt} 个纳管站点正常）</div>`
+        : abnormalSites.map(st => {
+          const isFocused = focusSiteName && st.name === focusSiteName;
+          const cardBorder = 'border-rose-300 dark:border-rose-800/90 bg-rose-50/45 dark:bg-rose-950/25';
+          const focusCls = isFocused ? 'pt-site-focus-ring' : '';
+          const streakDays = Number(st.abnormal_streak_days || 3);
+          const lampBadge = `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 dark:bg-rose-950/80 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800"><span class="pt-lamp-dot pt-lamp-dot--red" aria-hidden="true"></span><span>红灯 · 连续${streakDays}日异常</span></span>`;
+          const linkHtml = st.web_url
+            ? `<a href="${escapeHtml(st.web_url)}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-[11px] text-slate-600 dark:text-slate-300 no-underline" title="在新标签页打开 ${escapeHtml(st.name)} 站点首页"><span>访问站点</span><i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-75" aria-hidden="true"></i></a>`
+            : '';
+          const days = Array.isArray(st.days) ? st.days.slice(0, 7) : [];
+          const matrixHtml = days.map(dy => {
+            const winCls = dy.in_window ? 'is-window' : '';
+            const signChip = st.has_sign ? _renderPtTrackChip('签', dy.sign_state, dy.sign_detail) : '';
+            const loginChip = st.has_login ? _renderPtTrackChip('登', dy.login_state, dy.login_detail) : '';
+            return `<div class="pt-matrix-cell ${winCls}" title="${escapeHtml(dy.in_window ? '纳入连续 3 日核验窗口' : '历史参考')}"><span class="text-[10px] font-mono ${dy.in_window ? 'font-bold text-indigo-700 dark:text-indigo-300' : 'text-slate-400'}">${escapeHtml(dy.date)}</span>${signChip}${loginChip}</div>`;
+          }).join('');
 
-        return `
-          <div class="p-3 rounded-xl border ${cardBorder} ${focusCls} flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div class="min-w-0 space-y-1">
-              <div class="flex items-center gap-2 flex-wrap">
-                <span class="font-bold text-sm text-slate-900 dark:text-white">${escapeHtml(st.name)}</span>
-                ${lampBadge}
-                ${st.domain ? `<span class="text-[11px] font-mono text-slate-400">${escapeHtml(st.domain)}</span>` : ''}
-                ${linkHtml}
+          return `
+            <div class="p-3 rounded-xl border ${cardBorder} ${focusCls} flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div class="min-w-0 space-y-1">
+                <div class="flex items-center gap-2 flex-wrap">
+                  <span class="font-bold text-sm text-slate-900 dark:text-white">${escapeHtml(st.name)}</span>
+                  ${lampBadge}
+                  ${st.domain ? `<span class="text-[11px] font-mono text-slate-400">${escapeHtml(st.domain)}</span>` : ''}
+                  ${linkHtml}
+                </div>
+                <div class="text-xs text-rose-700 dark:text-rose-300 font-medium break-all">${escapeHtml(st.reason || '')}</div>
               </div>
-              <div class="text-xs ${isGreen ? 'text-slate-500 dark:text-slate-400' : 'text-rose-700 dark:text-rose-300 font-medium'} break-all">${escapeHtml(st.reason || '')}</div>
+              <div class="flex items-center gap-1 overflow-x-auto shrink-0 pb-0.5">${matrixHtml}</div>
             </div>
-            <div class="flex items-center gap-1 overflow-x-auto shrink-0 pb-0.5">${matrixHtml}</div>
-          </div>
-        `;
-      }).join('');
+          `;
+        }).join('');
 
       bodyEl.innerHTML = `
         ${summaryHtml}
         <div class="text-[11px] text-slate-500 dark:text-slate-400 flex items-center justify-between flex-wrap gap-2 px-0.5">
-          <span>判定规则：蓝框标注的<b>连续 3 日窗口</b>内，启用的「签（签到）」与「登（模拟登录）」全部成功为<b>绿灯</b>；任一日失败、未确认或未满 3 日均为<b>红灯</b>。</span>
+          <span>展示规则：仅展示蓝框标注的<b>连续 3 日核验窗口</b>内「签（签到）」或「登（模拟登录）」<b>连续 3 日状态异常</b>的站点；正常或单日偶发波动站点自动隐藏。</span>
         </div>
         <div class="space-y-2">${rowsHtml}</div>
       `;
@@ -17039,6 +17072,39 @@
           btn.disabled = false;
           btn.innerHTML = '<i class="fa-solid fa-rotate text-xs" aria-hidden="true"></i><span>立即同步</span>';
         }
+      }
+    }
+
+    let _neodbHealthProbing = false;
+    async function refreshNeodbHealthNow() {
+      if (_neodbHealthProbing) return;
+      _neodbHealthProbing = true;
+      const btn = document.getElementById('topNeodbStatusBtn');
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api('/api/system/health?force_refresh=true&scope=neodb');
+        const nd = (res && res.neodb_status) || {};
+        const val = (res && res.services && res.services.neodb) || nd.status || 'error';
+        if (typeof window !== 'undefined') window._lastNeodbStatus = nd;
+        await checkHealth(false);
+        if (typeof showToast === 'function') {
+          if (val === 'online') {
+            const latText = nd.latency_ms ? ` · ${nd.latency_ms}ms` : '';
+            showToast(`NeoDB 公开元数据通道在线 (${nd.base_url || 'https://neodb.social'}${latText})`, 'success');
+          } else if (val === 'disabled') {
+            showToast('NeoDB 补充源已在配置中禁用', 'warning');
+          } else {
+            showToast(`NeoDB 连通性异常：${nd.reason || val}`, 'error', 5000);
+          }
+        }
+      } catch (err) {
+        if (typeof showToast === 'function') {
+          showToast(`探测 NeoDB 状态失败：${err.message || String(err)}`, 'error', 5000);
+        }
+      } finally {
+        _neodbHealthProbing = false;
+        const latestBtn = document.getElementById('topNeodbStatusBtn');
+        if (latestBtn) latestBtn.disabled = false;
       }
     }
   </script>

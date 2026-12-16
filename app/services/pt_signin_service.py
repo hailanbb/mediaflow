@@ -3,10 +3,10 @@
 核心职责：
 1. 从 MoviePilot 读取 AutoSignIn 插件配置、Vuetify 状态矩阵页面及脱敏站点目录；
 2. 自动过滤排除公开 BT 站点（public=True，如 Nyaa、动漫花园），仅保留私有 PT 站点；
-3. 对每个纳管 PT 站点的「签到状态」与「登录状态」双轨近 3 个连续周期逐日核验：
-   - 连续 3 日所有启用轨道均为 success -> 绿灯 (lamp="green")
-   - 任一日存在失败 (error)、签到未确认 (warning) 或未满 3 日 (none) -> 红灯 (lamp="red")
-   - 若当日定时任务尚未触发（全部站点首列均为 none），自动顺延取最近已执行的连续 3 日窗口，避免凌晨误报全红。
+3. 对每个纳管 PT 站点的「签到状态」与「登录状态」双轨近 3 个已执行连续周期逐日核验：
+   - 仅当连续 3 日均处于异常状态（失败 error、签到未确认 warning 或无记录 none）时判定为异常红灯 (lamp="red") 并对外展示；
+   - 正常站点及单日/双日偶发波动站点判定为绿灯 (lamp="green") 并自动隐藏，避免刷屏干扰；
+   - 若当日定时任务尚未触发（如排在晚间 23:14 执行，首列今日全站为 none 且昨日已有执行记录），全天自动顺延取最近已执行的连续 3 日窗口，避免午后至晚间定时执行前误报全红。
 """
 
 from __future__ import annotations
@@ -312,11 +312,14 @@ def evaluate_autosignin_pt_health(
             continue
         pt_candidates.append((sname, meta))
 
-    # 判断首列（今日）是否所有 PT 站点均尚未执行（全为 none），避免凌晨定时任务运行前误报全红
+    # 判断首列（今日）是否所有 PT 站点均尚未执行（全为 none）：
+    # MoviePilot AutoSignIn 默认随机定时可落在全天任意时刻（如 23:14），只要首列对应今日且全站未记录，
+    # 同时次列（昨日）已有实际执行记录（或当前处于午前），即说明今日定时批次尚未触发，自动顺延取最近已执行的连续 3 日窗口。
     today_pending = False
     window_start = 0
     if all_dates and pt_candidates:
         first_date = all_dates[0]
+        first_day = _matrix_day(first_date, clock.date())
         any_recorded_today = False
         for sname, _ in pt_candidates:
             sr = sign_rows.get(sname)
@@ -327,15 +330,35 @@ def evaluate_autosignin_pt_health(
             if lr and (lr["days"].get(first_date) or {}).get("state", "none") != "none":
                 any_recorded_today = True
                 break
-        if not any_recorded_today and clock.hour < 12 and len(all_dates) >= required_days + 1:
-            today_pending = True
-            window_start = 1
+        if not any_recorded_today and first_day == clock.date() and len(all_dates) >= required_days + 1:
+            second_date = all_dates[1]
+            second_day = _matrix_day(second_date, clock.date())
+            any_recorded_yesterday = False
+            if second_day == clock.date() - timedelta(days=1):
+                for sname, _ in pt_candidates:
+                    sr = sign_rows.get(sname)
+                    lr = login_rows.get(sname)
+                    if sr and (sr["days"].get(second_date) or {}).get("state", "none") != "none":
+                        any_recorded_yesterday = True
+                        break
+                    if lr and (lr["days"].get(second_date) or {}).get("state", "none") != "none":
+                        any_recorded_yesterday = True
+                        break
+            if any_recorded_yesterday or clock.hour < 12:
+                today_pending = True
+                window_start = 1
 
     window_dates = all_dates[window_start : window_start + required_days]
-
-    dates_ok = valid_headers and all(
-        _matrix_day(label, clock.date()) == clock.date() - timedelta(days=i)
-        for i, label in enumerate(all_dates[:window_start + required_days])
+    window_day_objs = [_matrix_day(label, clock.date()) for label in window_dates]
+    latest_window_day = window_day_objs[0] if window_day_objs else None
+    dates_ok = (
+        valid_headers
+        and len(window_day_objs) >= required_days
+        and latest_window_day in (clock.date(), clock.date() - timedelta(days=1))
+        and all(
+            d_obj == latest_window_day - timedelta(days=i)
+            for i, d_obj in enumerate(window_day_objs)
+        )
     )
     evaluated_sites: list[dict[str, Any]] = []
     for sname, meta in pt_candidates:
@@ -382,17 +405,36 @@ def evaluate_autosignin_pt_health(
             else:
                 break
 
+        abnormal_streak_days = 0
+        for d in merged_days[window_start:]:
+            if not d["day_ok"]:
+                abnormal_streak_days += 1
+            else:
+                break
+
+        if not plugin_enabled or not dates_ok:
+            consecutive_abnormal = True
+        elif len(window_slice) >= required_days and (
+            not (has_sign or has_login) or all(not d["day_ok"] for d in window_slice)
+        ):
+            consecutive_abnormal = True
+        else:
+            consecutive_abnormal = False
+
         today_sign_text = str((sr or {}).get("today_text") or "").strip()
         today_login_text = str((lr or {}).get("today_text") or "").strip()
 
-        if consecutive_ok:
+        if not consecutive_abnormal:
             lamp = "green"
             track_desc = (
                 "登录与签到"
                 if (has_sign and has_login)
                 else ("签到" if has_sign else "模拟登录")
             )
-            reason = f"连续 {streak_days} 日{track_desc}正常（核验窗口：{'、'.join(window_dates)}）"
+            if consecutive_ok:
+                reason = f"连续 {streak_days} 日{track_desc}正常（核验窗口：{'、'.join(window_dates)}）"
+            else:
+                reason = f"近 {required_days} 日未达连续 {required_days} 日异常（核验窗口：{'、'.join(window_dates)}）"
         else:
             lamp = "red"
             reason = ""
@@ -400,23 +442,26 @@ def evaluate_autosignin_pt_health(
                 reason = "插件已停用"
             elif not dates_ok:
                 reason = "日期不连续、重复或未更新，无法核实"
-            elif not window_slice or len(window_slice) < required_days:
-                reason = f"插件历史不足 {required_days} 日，暂无法确认连续 {required_days} 日正常"
             else:
-                # 优先提取核验窗口内首个异常日的明确报错/未确认提示
+                streak_tag = f"连续 {max(abnormal_streak_days, required_days)} 日状态异常"
+                # 优先提取核验窗口内明确报错/未确认提示，避免被未记录覆盖
+                detail_msg = ""
                 for wd in window_slice:
                     if has_login and wd["login_state"] in ("error", "warning"):
-                        reason = f"{wd['date']} 登录异常：{_strip_date_prefix(wd['login_detail'])}"
+                        detail_msg = f"{wd['date']} 登录异常：{_strip_date_prefix(wd['login_detail'])}"
                         break
                     if has_sign and wd["sign_state"] in ("error", "warning"):
                         tag = "签到未确认" if wd["sign_state"] == "warning" else "签到失败"
-                        reason = f"{wd['date']} {tag}：{_strip_date_prefix(wd['sign_detail'])}"
+                        detail_msg = f"{wd['date']} {tag}：{_strip_date_prefix(wd['sign_detail'])}"
                         break
-                    if (has_login and wd["login_state"] == "none") or (has_sign and wd["sign_state"] == "none"):
-                        reason = f"近 {required_days} 日记录不满（{wd['date']} 未记录，未满连续 {required_days} 日）"
-                        break
-                if not reason:
-                    reason = today_sign_text or today_login_text or f"未满连续 {required_days} 日正常登录签到"
+                if not detail_msg:
+                    for wd in window_slice:
+                        if (has_login and wd["login_state"] == "none") or (has_sign and wd["sign_state"] == "none"):
+                            detail_msg = f"核验窗口（{'、'.join(window_dates)}）连续 {required_days} 日未记录"
+                            break
+                if not detail_msg:
+                    detail_msg = today_sign_text or today_login_text or f"连续 {required_days} 日登录或签到异常"
+                reason = f"{streak_tag} · {detail_msg}"
 
         pri_val = meta.get("pri") if meta else None
         pri_sort = int(pri_val) if isinstance(pri_val, int) or (isinstance(pri_val, str) and str(pri_val).isdigit()) else 999
@@ -433,7 +478,9 @@ def evaluate_autosignin_pt_health(
                 "pri": pri_sort,
                 "lamp": lamp,
                 "consecutive_ok": consecutive_ok,
+                "consecutive_abnormal": consecutive_abnormal,
                 "streak_days": streak_days,
+                "abnormal_streak_days": abnormal_streak_days,
                 "has_sign": has_sign,
                 "has_login": has_login,
                 "today_sign_text": today_sign_text,
@@ -444,11 +491,11 @@ def evaluate_autosignin_pt_health(
             }
         )
 
-    # 排序：红灯站点优先置顶（便于顶部栏第一眼发现异常），同灯色内按站点优先级与名称稳定排序
-    evaluated_sites.sort(key=lambda x: (0 if x["lamp"] == "red" else 1, x["pri"], x["name"]))
-
+    # 仅保留连续 3 日状态异常的站点对外展示，按站点优先级与名称稳定排序
     green_count = sum(1 for s in evaluated_sites if s["lamp"] == "green")
-    red_count = sum(1 for s in evaluated_sites if s["lamp"] == "red")
+    abnormal_sites = [s for s in evaluated_sites if s["lamp"] == "red"]
+    abnormal_sites.sort(key=lambda x: (x["pri"], x["name"]))
+    red_count = len(abnormal_sites)
     total_pt = len(evaluated_sites)
 
     if not plugin_enabled:
@@ -474,7 +521,7 @@ def evaluate_autosignin_pt_health(
         "red_count": red_count,
         "filtered_public_count": filtered_public_count,
         "checked_at": now_iso,
-        "sites": evaluated_sites,
+        "sites": abnormal_sites,
     }
 
 
@@ -506,12 +553,24 @@ async def check_pt_signin_health(
         }
 
     try:
-        cfg_res, page_res, sites_res = await asyncio.gather(
-            mp_client.get_plugin_config(AUTOSIGNIN_PLUGIN_ID),
-            mp_client.get_plugin_page(AUTOSIGNIN_PLUGIN_ID),
-            mp_client.get_sites(sanitize=True),
-            return_exceptions=True,
-        )
+        async def _fetch_once() -> tuple[Any, Any, Any]:
+            return await asyncio.gather(
+                mp_client.get_plugin_config(AUTOSIGNIN_PLUGIN_ID),
+                mp_client.get_plugin_page(AUTOSIGNIN_PLUGIN_ID),
+                mp_client.get_sites(sanitize=True),
+                return_exceptions=True,
+            )
+
+        cfg_res, page_res, sites_res = await _fetch_once()
+        if any(isinstance(r, Exception) and "404" not in str(r) for r in (cfg_res, page_res, sites_res)):
+            await asyncio.sleep(0.35)
+            r_cfg, r_page, r_sites = await _fetch_once()
+            if isinstance(cfg_res, Exception):
+                cfg_res = r_cfg
+            if isinstance(page_res, Exception):
+                page_res = r_page
+            if isinstance(sites_res, Exception):
+                sites_res = r_sites
 
         if isinstance(cfg_res, Exception) and isinstance(page_res, Exception):
             err_msg = str(page_res or cfg_res)[:160]
@@ -538,7 +597,7 @@ async def check_pt_signin_health(
         page_obj = None if isinstance(page_res, Exception) else page_res
         sites_list = sites_res if isinstance(sites_res, list) else []
 
-        if not cfg_dict or not isinstance(page_obj, (list, dict)) or not isinstance(sites_res, list):
+        if isinstance(cfg_res, Exception) or not isinstance(cfg_res, dict) or not isinstance(page_obj, (list, dict)) or not isinstance(sites_res, list):
             return {"ok": False, "status": "partial", "sites": [], "checked_at": now_iso,
                     "error": "插件配置、状态页或站点目录不完整，无法核实签到"}
         return evaluate_autosignin_pt_health(
