@@ -21,6 +21,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.33 NeoDB 按需跨源 ID 桥接与季集快照兜底验收 (N01-N06)", "cmd": [sys.executable, "tests/test_neodb_fallback.py"], "type": "python"},
     {"name": "CD2 读接口指数退避/连接池重置与初检末尾瞬断目录自动串行补扫回归", "cmd": [sys.executable, "tests/test_cd2_transient_retry.py"], "type": "python"},
     {"name": "v2.6.31 订阅、补缺、清理、状态与恢复回归", "cmd": [sys.executable, "tests/test_v2631.py"], "type": "python"},
     {"name": "v2.6.30 PT 站点自动签到连续3日健康过滤、红绿灯判定与凌晨窗口顺延验收", "cmd": [sys.executable, "tests/test_pt_signin_health.py"], "type": "python"},

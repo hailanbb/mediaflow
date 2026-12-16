@@ -1,6 +1,6 @@
 # MediaFlow
 
-**当前版本 v2.6.32** · 2026-12-13 · [版本记录](VERSIONING.md) · [按版本恢复](RECOVERY.md) · [历史源码索引](VERSIONS.md)
+**当前版本 v2.6.33** · 2026-12-16 · [版本记录](VERSIONING.md) · [按版本恢复](RECOVERY.md) · [历史源码索引](VERSIONS.md)
 
 MediaFlow 连接 CloudDrive2（CD2）和 MoviePilot（MP），把源库与归档库中同一作品的不同季分开核对。你可以从初检开始，决定哪些文件留在源端、哪些移入归档库、哪些缺集需要补齐。归档目录可供 Emby 或 Jellyfin 扫描。
 
@@ -13,6 +13,10 @@ MediaFlow 连接 CloudDrive2（CD2）和 MoviePilot（MP），把源库与归档
 | 排查失联、错季、误报、未收尾 | [操作说明](OPERATIONS.md) |
 
 **仓库与个人数据分开保管。** 主仓 [hailanbb/mediaflow](https://github.com/hailanbb/mediaflow) 的 `master` 维护一套 Windows 和 Docker 共用源码。镜像 [hailanbb/media-tools](https://github.com/hailanbb/media-tools) 的 `main` 分为 `mediaflow-win` 和 `mediaflow-docker` 两个目录。下方命令以主仓为准。Git 只能取回已提交的程序、模板和文档。要恢复某天的任务、人工确认和操作记录，还需要你保存的对应数据快照、私有配置与相同挂载关系。
+
+## v2.6.33 更新要点
+
+- **NeoDB 按需元数据桥接与季集快照兜底**：新增免 Token 的 `NeoDBClient` 与 Pass 3.5 补充层，仅在 TMDB 404/缺季、播期 `evidence_pending` 且豆瓣未命中或本地集数超出 TMDB 残缺集数时介入（常规剧季 0 额外请求）；支持原名检索破解跨译名分裂条目、反查 `douban_id` 直读豆瓣详情、恢复被删 TMDB 历史分季快照，并内置 `202` 异步抓取秒级跳过、`>=1.5x` 口径冲突保护与播期审慎判定；剧季详情页按需展示「NeoDB 补充资料」与外链。
 
 ## v2.6.32 更新要点
 
@@ -31,7 +35,7 @@ MediaFlow 连接 CloudDrive2（CD2）和 MoviePilot（MP），把源库与归档
 先取得仓库源码。下面两种部署方式都从仓库根目录执行，已有工作副本可直接进入该目录。
 
 ```sh
-git clone --branch v2.6.32 https://github.com/hailanbb/mediaflow.git
+git clone --branch v2.6.33 https://github.com/hailanbb/mediaflow.git
 cd mediaflow
 ```
 

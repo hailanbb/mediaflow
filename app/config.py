@@ -8,7 +8,7 @@ import os
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.6.32"
+VERSION = "2.6.33"
 
 
 
@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     douban_proxy_token: str = ""
     douban_cookie: str = ""
     douban_failover_cooldown_seconds: int = 300
+
+    # ── NeoDB 按需元数据桥接与兜底 ──────────────────────────
+    neodb_enabled: bool = True
+    neodb_base_url: str = "https://neodb.social"
+    neodb_timeout_seconds: float = 6.0
 
     # ── 路径映射 ──────────────────────────────────────────
     source_root: str = ""       # 源目录根路径，如 /115/Library_incs/nas

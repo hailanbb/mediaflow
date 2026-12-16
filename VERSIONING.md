@@ -1,5 +1,11 @@
 # MediaFlow 版本管理
 
+## v2.6.33 NeoDB 按需元数据桥接与季集快照兜底（2026-12-16）
+
+- **新增 NeoDB 公开只读客户端与配置项（`app/clients/neodb.py`、`app/config.py`）**　新增 `MF_NEODB_ENABLED`（默认开启）、`MF_NEODB_BASE_URL`（默认 `https://neodb.social`）与 `MF_NEODB_TIMEOUT_SECONDS`（默认 `6.0`）三项免 Token 配置。`NeoDBClient` 严格执行外链快取红线：`GET /api/catalog/fetch` 强制 `follow_redirects=False` 与 `<=5s` 短超时，仅消费已收录的 `302 Found`（校验指向本站 `/api/tv/...`）或 `200`，遇到 `202 Accepted`（异步现抓）、`404`/`422`、`429` 或超时立即跳过不阻塞；`search_tv` 禁止 URL 形式关键词；内置进程内 TTL 缓存与 HTTP 429 冷却退避（默认 120 秒），任何网络或客户端异常均完全隔离降级。
+- **元数据解析 Pass 3.5 与自愈校准接入（`app/core/inspector.py`）**　在 `_resolve_show_metadata` 的豆瓣检索（Pass 3）与 MoviePilot 整季包探针（Pass 5）之间按需插入 Pass 3.5，常规 TMDB 与豆瓣已核实剧季零请求，仅在季集数缺失（`total` 为空/0）、豆瓣未采纳且播期 `evidence_pending`、或本地最大正片集号超出 TMDB `total` 时介入；优先以 TMDB `original_name` 联合主标题检索破解分裂条目与跨译名断层，执行 4 道严格身份/季号/年份核验（绑定不同 `tmdb_id` 100% 拒绝）与三级采信策略：① **策略 A** 反查 `douban_id` 免搜索直读豆瓣详情并标准融合；② **策略 B1/B2** 对 TMDB 404 历史快照或残缺词条补齐集数，播期严格按首播日/年末 >180 天审慎判定，近期新剧绝不盲判完结；③ **策略 C** 对无同 TMDB 绑定且集数差距 `>=1.5x` 的拆分/短剧口径仅记为 `reference_only` 严禁覆写主源；同步在 `auto_recalibrate_season` 末尾补齐同源兜底，结果写入 `source_fusion.neodb_lookup` 并持久化。
+- **前端详情按需展示与 N01–N06 离线验收（`frontend/index.html`、`tests/test_neodb_fallback.py`）**　在剧季详情弹窗「豆瓣资料」下方新增 `renderNeodbLookup`：未触发 NeoDB 时不渲染任何元素，触发时按状态简洁展示接通豆瓣、季集快照、无集数反查豆瓣 ID、口径差异参考或折叠诊断及直达外链；新增 `tests/test_neodb_fallback.py`（覆盖 N01–N06 全场景）并纳入 `tests/run_all_tests.py`，全量离线回归通过。
+
 ## v2.6.32 CD2 读接口指数退避与连接池安全重置、初检末尾瞬断目录自动串行补扫（2026-12-13）
 
 - **CloudDrive2 读接口抗瞬断升级（`app/clients/clouddrive2.py`）**　定位初检大分类末尾连续出现 `All connection attempts failed`（`httpx.ConnectError`）时，原有只读 RPC 仅固定 `sleep(1.0)` 重试 3 次（总容忍窗口仅 3 秒）且不重置连接池、导致短暂抖动被 3 并发迅速放大为整批目录失败的根因。现将只读接口 `GetSubFiles` 与 `FindFileByPath` 升级为 **4 次指数退避重试（`1s → 2s → 4s → 8s`，共 5 次尝试、覆盖 15 秒+ 瞬断窗口）**，覆盖 `ConnectError` / `TimeoutException` / `RemoteProtocolError` / `ReadError` / `WriteError` / `PoolTimeout`、HTTP `429/502/503/504` 与帧截断；遇到连接/协议层异常时通过 `_reset_client_if_same` 加锁切换全新 `httpx.AsyncClient` 连接池（旧实例延后至 `close()` 统一关闭，避免打断其他并发协程正在飞行的请求）；`GrpcError`、非 gRPC 响应与全部写接口（`DeleteFile`/`MoveFile`/`RenameFile`/`CreateFolder`）仍立即抛出不盲目重试。

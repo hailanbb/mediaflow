@@ -1,6 +1,6 @@
 # MediaFlow 主仓历史源码索引
 
-适用主仓 [hailanbb/mediaflow](https://github.com/hailanbb/mediaflow) · 2026-12-13 更新 · [恢复手册](RECOVERY.md) · [更新内容](VERSIONING.md)
+适用主仓 [hailanbb/mediaflow](https://github.com/hailanbb/mediaflow) · 2026-12-16 更新 · [恢复手册](RECOVERY.md) · [更新内容](VERSIONING.md)
 
 **先找版本，再确认源码布局，最后选择相同版本的个人数据快照。** 下表的历史版本号按提交中的 `app/config.py` 核对。根目录版直接在仓库根目录运行。旧版双目录应先进入 `mediaflow-win` 或 `mediaflow-docker`。表格记录文件与提交对应关系，未逐版构建历史镜像或验证所有外部服务兼容性。
 
@@ -11,6 +11,7 @@
 
 | 版本 | 取回依据 | 主仓定位 | 源码位置 | Docker 文件 |
 |---|---|---|---|---|
+| v2.6.33 | 标签 | [v2.6.33](https://github.com/hailanbb/mediaflow/tree/v2.6.33) | 根目录 | 有 |
 | v2.6.32 | 标签 | [v2.6.32](https://github.com/hailanbb/mediaflow/tree/v2.6.32) | 根目录 | 有 |
 | v2.6.31 | 标签 | [`77cd6f89a2b5`](https://github.com/hailanbb/mediaflow/commit/77cd6f89a2b5a3c1fbd182532b6d861873ebe2fa) | 根目录 | 有 |
 | v2.6.30 | 标签 | [`057ca1be19b4`](https://github.com/hailanbb/mediaflow/commit/057ca1be19b46347f985cd1c088dcda56e384aaf) | 根目录 | 有 |

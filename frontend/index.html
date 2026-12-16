@@ -9342,6 +9342,53 @@
           ${attempts.map(a=>`<div class="mt-2 border-t pt-1"><b>${escapeHtml(channels[a.source] || '资料渠道')}</b>${a.title ? ' · '+escapeHtml(a.title) : ''}${a.subject_id ? ' · 豆瓣 '+escapeHtml(a.subject_id) : ''}${a.query ? ' · '+escapeHtml(a.query) : ''}<div>${escapeHtml(readableLookupReason(a))}</div></div>`).join('')}</details></details>` : ''}`;
     }
 
+    function renderNeodbLookup(neodbLookup) {
+      if (!neodbLookup || typeof neodbLookup !== 'object' || !neodbLookup.status) return '';
+      const st = String(neodbLookup.status || '');
+      const attempts = Array.isArray(neodbLookup.attempts) ? neodbLookup.attempts : [];
+      const epCount = Number(neodbLookup.episode_count || 0);
+      const doubanId = /^\d+$/.test(String(neodbLookup.discovered_douban_id || '')) ? String(neodbLookup.discovered_douban_id) : '';
+      const rawUrl = String(neodbLookup.neodb_url || '').trim();
+      const safeNeodbUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : '';
+      const neodbLinkHtml = safeNeodbUrl
+        ? ` · <a href="${escapeHtml(safeNeodbUrl)}" target="_blank" rel="noopener noreferrer" class="text-indigo-600 dark:text-indigo-400 underline font-medium">查看 NeoDB 条目 <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i></a>`
+        : '';
+      const doubanRefLinkHtml = (st === 'matched_no_count' && doubanId)
+        ? ` · <a href="https://movie.douban.com/subject/${doubanId}/" target="_blank" rel="noopener noreferrer" class="text-indigo-600 dark:text-indigo-400 underline font-medium">豆瓣 ${doubanId}</a>`
+        : '';
+      const channels = {
+        neodb_fetch: 'NeoDB 外链索引',
+        neodb_search: 'NeoDB 剧集搜索',
+        neodb_verify: 'NeoDB 身份核验',
+      };
+      const diagHtml = attempts.length
+        ? `<details class="text-xs"><summary class="cursor-pointer text-slate-500">NeoDB 查询诊断（${attempts.length} 条）</summary>
+            ${attempts.map(a => `<div class="mt-1.5 border-t pt-1"><b>${escapeHtml(channels[a.source] || 'NeoDB 渠道')}</b>${a.title ? ' · ' + escapeHtml(a.title) : ''}${a.query ? ' · ' + escapeHtml(a.query) : ''}${a.douban_id ? ' · 豆瓣 ' + escapeHtml(a.douban_id) : ''}<div>${escapeHtml(readableLookupReason(a))}</div></div>`).join('')}
+          </details>`
+        : '';
+      if (st === 'not_found' || st === 'failed') {
+        const summaryText = st === 'failed' ? 'NeoDB 补充查询未完成（已自动降级）' : 'NeoDB 未命中本季条目';
+        return `<details class="text-xs text-slate-500 dark:text-slate-400"><summary class="cursor-pointer"><b>NeoDB 补充资料：</b>${escapeHtml(summaryText)}</summary>${neodbLookup.reason ? `<div class="my-1">${escapeHtml(neodbLookup.reason)}</div>` : ''}${diagHtml}</details>`;
+      }
+      let headline = '';
+      if (st === 'bridged_douban') {
+        headline = '已反查并接通豆瓣条目';
+      } else if (st === 'adopted') {
+        headline = epCount > 0 ? `已采用 NeoDB 季集快照（${epCount} 集）` : '已采用 NeoDB 季集快照';
+      } else if (st === 'matched_no_count') {
+        headline = doubanId
+          ? `已命中条目（NeoDB 未录集数，已提取豆瓣 ${doubanId} 供参考）`
+          : '已命中条目（NeoDB 未录集数）';
+      } else if (st === 'reference_only') {
+        headline = epCount > 0
+          ? `收录 ${epCount} 集（与当前主源口径存在差异，仅供参考）`
+          : '已命中条目（仅供参考）';
+      } else {
+        headline = String(neodbLookup.reason || '已完成 NeoDB 补充查询');
+      }
+      return `<div class="text-xs space-y-1"><div><b>NeoDB 补充资料：</b>${escapeHtml(headline)}${neodbLinkHtml}${doubanRefLinkHtml}</div>${diagHtml}</div>`;
+    }
+
     function seasonDecisionSummary(item, ev, conf) {
       const category = item.raw?.main_category || item.mainCategory || '';
       if (ev.meta_status === 'not_listed') return `当前作品资料未收录 ${item.season}，需要核实季号与作品归属。`;
@@ -9811,6 +9858,7 @@
         <div class="text-xs break-all"><b>源端：</b>${escapeHtml(srcDisplayPath)}${typeof renderCd2DirJumpBtn === 'function' ? renderCd2DirJumpBtn(cd2Targets.srcPath, cd2Targets.srcLabel, cd2Targets.srcHint) : ''}</div>
         <div class="text-xs break-all"><b>归档目标：</b>${escapeHtml(arcDisplayPath)}（目标路径不代表已经归档）${typeof renderCd2DirJumpBtn === 'function' ? renderCd2DirJumpBtn(cd2Targets.arcPath, cd2Targets.arcLabel, cd2Targets.arcHint) : ''}</div>
         ${renderDoubanLookup(lookup, fusion.douban_id, tmdbVerified)}
+        ${typeof renderNeodbLookup === 'function' ? renderNeodbLookup(fusion.neodb_lookup) : ''}
         ${extrasSmartHtml}
         ${detailForceActionHtml}
       </div>`;

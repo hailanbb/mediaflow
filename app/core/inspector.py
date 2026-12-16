@@ -922,6 +922,7 @@ async def run_inspection(
     db=None,
     stop_event=None,
     persist_metadata: bool = True,
+    neodb_client=None,
 ) -> InspectionResult:
     """执行初检流程 — 扫描 CD2 目录、解析集号、查询 TMDB、生成诊断。
 
@@ -966,6 +967,17 @@ async def run_inspection(
         except Exception:
             local_tmdb_client = None
     active_tmdb = tmdb_client or local_tmdb_client
+
+    local_neodb_client = None
+    if neodb_client is None:
+        try:
+            from app.clients.neodb import NeoDBClient
+            from app.config import get_settings as _get_mf_settings
+            if _get_mf_settings().neodb_enabled:
+                local_neodb_client = NeoDBClient()
+        except Exception:
+            local_neodb_client = None
+    active_neodb = neodb_client or local_neodb_client
 
     # ── 1. 递归发现剧集目录 ──────────────────────────────
     # 目录结构可能是多级分类：源根/电视剧/国产剧/XXX (2024)/Season 1/
@@ -1263,17 +1275,30 @@ async def run_inspection(
                     log=log,
                     evidence_out=meta_evidence,
                     known_douban_bindings=known_douban_bindings,
+                    neodb_client=active_neodb,
                 )
             except TypeError:
-                # 兼容测试环境中对 _resolve_show_metadata 的 5/6 参 Patch
-                return await _resolve_show_metadata(
-                    show_name=show_name,
-                    needed_seasons=needed_seasons,
-                    tmdb_id_num=tmdb_id_num,
-                    mp_client=mp_client,
-                    tmdb_client=active_tmdb,
-                    log=log,
-                )
+                # 兼容测试环境中对 _resolve_show_metadata 的 5/6/8 参 Patch
+                try:
+                    return await _resolve_show_metadata(
+                        show_name=show_name,
+                        needed_seasons=needed_seasons,
+                        tmdb_id_num=tmdb_id_num,
+                        mp_client=mp_client,
+                        tmdb_client=active_tmdb,
+                        log=log,
+                        evidence_out=meta_evidence,
+                        known_douban_bindings=known_douban_bindings,
+                    )
+                except TypeError:
+                    return await _resolve_show_metadata(
+                        show_name=show_name,
+                        needed_seasons=needed_seasons,
+                        tmdb_id_num=tmdb_id_num,
+                        mp_client=mp_client,
+                        tmdb_client=active_tmdb,
+                        log=log,
+                    )
 
         if stop_event is None:
             resolved_tmdb_id, tmdb_seasons_data = await resolve_metadata()
@@ -1558,6 +1583,50 @@ async def run_inspection(
                     mp_client, show_name, log, [season_num], tmdb_id=tmdb_id_num,
                     season_years={season_num: info.get("season_year")})
                 info = _merge_season_sources(info, secondary.get(season_num))
+            # 本地最大集号超出 TMDB total 且豆瓣未覆盖时，按需触发/复评 NeoDB Pass 3.5（策略 B2 残缺词条补全）
+            _local_max_ep = max(all_ep_nums, default=0)
+            if (
+                not active_mapping
+                and not info.get("candidate_id")
+                and not meta_evidence.get("fetch_failed")
+                and info.get("total")
+                and _local_max_ep > int(info.get("total") or 0)
+                and int(info.get("douban_total") or 0) < _local_max_ep
+                and active_neodb is not None
+            ):
+                _existing_nb = (info.get("source_fusion") or {}).get("neodb_lookup") if isinstance(info.get("source_fusion"), dict) else None
+                if not _existing_nb or _existing_nb.get("status") == "reference_only":
+                    _sn_map = {season_num: dict(info)}
+                    await _fetch_seasons_via_neodb(
+                        show_name=show_name,
+                        needed_seasons=[season_num],
+                        seasons_data=_sn_map,
+                        tmdb_id=tmdb_id_num,
+                        work_info=primary_work_info,
+                        mp_client=mp_client,
+                        neodb_client=active_neodb,
+                        douban_diagnostics=meta_evidence.get("rejected_douban"),
+                        evidence_out=meta_evidence,
+                        local_max_by_season={season_num: _local_max_ep},
+                        log=log,
+                    )
+                    if season_num in _sn_map:
+                        info = _sn_map[season_num]
+                        tmdb_seasons_data[season_num] = dict(info)
+                        if db is not None and tmdb_id_num and not info.get("candidate_id"):
+                            async with db_lock:
+                                if info.get("douban_id"):
+                                    await save_inspection_snapshot(
+                                        db, f"douban_binding:{int(tmdb_id_num)}:S{season_num}",
+                                        "douban_binding", str(int(tmdb_id_num)), season_num,
+                                        {"douban_id": info["douban_id"], "title": show_name, "season_number": season_num,
+                                         "identity_checked": True, "checked_at": datetime.now().isoformat()},
+                                    )
+                                if info.get("total"):
+                                    await save_inspection_snapshot(
+                                        db, f"tmdb:{int(tmdb_id_num)}:S{season_num}",
+                                        "tmdb_season", str(int(tmdb_id_num)), season_num, info,
+                                    )
             raw_tmdb_tot = 0
             mp_pack_tot = 0
             mp_pack_ev: dict[str, Any] = {}
@@ -1778,6 +1847,7 @@ async def run_inspection(
                     tmdb_client=active_tmdb,
                     mp_client=mp_client,
                     log=log,
+                    neodb_client=active_neodb,
                 )
                 if calib_total and calib_total >= max(recognized):
                     if log:
@@ -2712,15 +2782,20 @@ async def run_inspection(
             if review_resolution:
                 review_resolution["fingerprint"] = asset_fp
 
+            _source_fusion_payload = dict(info.get("source_fusion") or ({"douban_lookup": {
+                "status": "failed" if any(d.get("status") == "failed" for d in meta_evidence.get("rejected_douban", [])) else "not_adopted",
+                "attempts": meta_evidence.get("rejected_douban", [])[-32:],
+            }} if meta_evidence.get("rejected_douban") else {}))
+            _ev_neodb_lookup = (meta_evidence.get("neodb_lookups") or {}).get(season_num)
+            if isinstance(_ev_neodb_lookup, dict) and "neodb_lookup" not in _source_fusion_payload:
+                _source_fusion_payload["neodb_lookup"] = _ev_neodb_lookup
+
             evidence_payload = {
                 "meta_status": meta_status,
                 "metadata_binding_verified": bool(active_mapping or (info.get("total") and not info.get("candidate_id"))),
                 "asset_fingerprint": asset_fp,
                 "source_total_conflict": source_total_conflict_info,
-                "source_fusion": info.get("source_fusion") or ({"douban_lookup": {
-                    "status": "failed" if any(d.get("status") == "failed" for d in meta_evidence.get("rejected_douban", [])) else "not_adopted",
-                    "attempts": meta_evidence.get("rejected_douban", [])[-32:],
-                }} if meta_evidence.get("rejected_douban") else {}),
+                "source_fusion": _source_fusion_payload,
                 "review_plan_preview": review_plan_preview,
                 "review_resolution": review_resolution,
                 "segment_integrity": seg_integrity if seg_integrity.get("has_any_segment_tag") else {},
@@ -3297,6 +3372,11 @@ async def run_inspection(
     if local_tmdb_client:
         try:
             await local_tmdb_client.close()
+        except Exception:
+            pass
+    if local_neodb_client:
+        try:
+            await local_neodb_client.close()
         except Exception:
             pass
     return result
@@ -4308,7 +4388,8 @@ def _douban_lookup_status(attempts, adopted=False):
 
 
 async def _fetch_seasons_via_douban(mp_client, show_name, log=None, needed_seasons=None,
-                                  extra_queries=None, tmdb_id=None, season_years=None, diagnostics=None, known_bindings=None):
+                                  extra_queries=None, tmdb_id=None, season_years=None, diagnostics=None,
+                                  known_bindings=None, direct_bindings_only: bool = False):
     from app.clients import douban_gateway
     from app.core.douban_lookup import search_items, normalize_detail, search_page_candidates, subject_page_detail, lookup_error_reason
     diagnostics = diagnostics if diagnostics is not None else []
@@ -4408,7 +4489,9 @@ async def _fetch_seasons_via_douban(mp_client, show_name, log=None, needed_seaso
             result.update(await read(did, "", sn))
     for sn, did in (known_bindings or {}).items():
         if int(sn) in wanted and int(sn) not in result:
-            result.update(await read(did, ""))
+            result.update(await read(did, "", int(sn) if direct_bindings_only else None))
+    if direct_bindings_only:
+        return next((i["douban_id"] for i in result.values()), None), result
     unbound = wanted - set(result)
     if not wanted or unbound:
         base_queries = _generate_search_queries(show_name)
@@ -4579,6 +4662,572 @@ async def _fetch_seasons_via_douban(mp_client, show_name, log=None, needed_seaso
     return next((i["douban_id"] for i in result.values()), None), result
 
 
+def _neodb_is_archive_finished(release_date: str | None, year: str | int | None) -> bool:
+    """NeoDB 播期审慎判定：仅当首播日（无日按年末折算）距今超过 180 天时判为已完结。"""
+    raw_date = str(release_date or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_date):
+        try:
+            dt = datetime.strptime(raw_date, "%Y-%m-%d")
+            return (datetime.now() - dt).days > 180
+        except ValueError:
+            pass
+    raw_year = str(year or "").strip()
+    if raw_year.isdigit() and len(raw_year) == 4:
+        try:
+            dt = datetime(int(raw_year), 12, 31)
+            return (datetime.now() - dt).days > 180
+        except ValueError:
+            pass
+    return False
+
+
+def _neodb_season_evidence(
+    item: dict[str, Any],
+    *,
+    wanted: set[int],
+    tmdb_id: int | str | None,
+    allowed_series: set[str],
+    season_years: dict[int, Any] | None = None,
+    show_year: int | None = None,
+    base_url: str = "https://neodb.social",
+) -> tuple[dict[str, Any] | None, str]:
+    """对单个 NeoDB 候选条目执行 4 道身份与季号严格核验护栏。"""
+    from app.clients.neodb import build_neodb_web_url, extract_external_ids
+
+    if not isinstance(item, dict) or not item:
+        return None, "候选为空"
+    item_type = str(item.get("type") or "").strip()
+    if item_type and item_type.casefold() in ("movie",):
+        return None, "候选为电影条目，未采纳"
+    if item_type and item_type != "TVSeason":
+        return None, f"候选类型 {item_type} 非剧季条目，未采纳"
+
+    ext_ids = extract_external_ids(item)
+    cand_tmdb = str(ext_ids.get("tmdb_id") or "").strip()
+    cand_tmdb_season = ext_ids.get("tmdb_season")
+    target_tmdb = str(tmdb_id or "").strip()
+
+    # 1. TMDB ID 排他校验（最高红线）
+    if target_tmdb and cand_tmdb and cand_tmdb != target_tmdb:
+        return None, f"绑定另一 TMDB 作品 ({cand_tmdb})，未采纳"
+    same_tmdb = bool(target_tmdb and cand_tmdb and cand_tmdb == target_tmdb)
+
+    # 收集候选全部标题（主标题、展示名、原名、多语言本地化标题）
+    raw_titles: list[str] = []
+    for k in ("display_title", "title", "orig_title"):
+        v = str(item.get(k) or "").strip()
+        if v and v not in raw_titles:
+            raw_titles.append(v)
+    for loc in item.get("localized_title") or []:
+        if isinstance(loc, dict):
+            lt = str(loc.get("text") or "").strip()
+            if lt and lt not in raw_titles:
+                raw_titles.append(lt)
+
+    # 2. 标题/原名语义匹配（未绑定同 TMDB ID 时必须精确命中）
+    cand_series_tokens = {_series_title(t) for t in raw_titles if _series_title(t)}
+    numbered_season: int | None = None
+    for sn in sorted(wanted):
+        if sn > 1:
+            numbered_tokens = {f"{s}{sn}" for s in allowed_series if s}
+            if cand_series_tokens & numbered_tokens:
+                numbered_season = sn
+                break
+    title_matched = bool(cand_series_tokens & allowed_series) or (numbered_season is not None)
+    if not same_tmdb and not title_matched:
+        return None, "标题与原名均未精确匹配，未采纳"
+
+    # 3. 季号归属校验
+    raw_sn = item.get("season_number")
+    field_sn: int | None = int(raw_sn) if (isinstance(raw_sn, int) or str(raw_sn or "").isdigit()) else None
+    text_sn: int | None = None
+    for t in raw_titles:
+        parsed_sn = _parse_season_from_text(t)
+        if parsed_sn is not None:
+            text_sn = parsed_sn
+            break
+
+    if same_tmdb and cand_tmdb_season is not None and field_sn is not None and int(cand_tmdb_season) != field_sn:
+        return None, f"外链季号 (S{int(cand_tmdb_season):02d}) 与条目季号 (S{field_sn:02d}) 冲突，未采纳"
+    if field_sn is not None and text_sn is not None and field_sn not in (1, text_sn):
+        return None, f"标题季号 (S{text_sn:02d}) 与字段季号 (S{field_sn:02d}) 冲突，未采纳"
+
+    resolved_sn: int | None = None
+    if same_tmdb and cand_tmdb_season is not None:
+        resolved_sn = int(cand_tmdb_season)
+    elif field_sn is not None:
+        resolved_sn = field_sn
+    elif text_sn is not None:
+        resolved_sn = text_sn
+    elif numbered_season is not None:
+        resolved_sn = numbered_season
+    elif 1 in wanted:
+        resolved_sn = 1
+
+    if resolved_sn is None or (wanted and resolved_sn not in wanted):
+        return None, f"候选季号 ({resolved_sn}) 与目标待核验季不符，未采纳"
+
+    # 4. 年份兼容校验（未绑同 TMDB 时校验；S01 严格同年，S02+ 允许 ±1 年跨年偏差）
+    raw_release = str(item.get("release_date") or "").strip()
+    raw_year = item.get("year")
+    cand_year = str(raw_year).strip() if (isinstance(raw_year, int) or str(raw_year or "").isdigit()) else (raw_release[:4] if len(raw_release) >= 4 and raw_release[:4].isdigit() else "")
+    if not same_tmdb and cand_year:
+        ref_year = (season_years or {}).get(resolved_sn)
+        if not ref_year and resolved_sn == 1 and show_year:
+            ref_year = show_year
+        if ref_year and not _years_compatible(cand_year, ref_year, allow_adjacent=(resolved_sn >= 2)):
+            return None, f"条目年份 ({cand_year}) 与目标季年份 ({ref_year}) 不兼容，未采纳"
+
+    raw_ep = item.get("episode_count")
+    ep_count = int(raw_ep) if (isinstance(raw_ep, int) or str(raw_ep or "").isdigit()) and int(raw_ep) > 0 else None
+    return {
+        "season_number": resolved_sn,
+        "neodb_uuid": str(item.get("uuid") or "").strip(),
+        "neodb_url": build_neodb_web_url(item, base_url=base_url),
+        "display_title": str(item.get("display_title") or item.get("title") or "").strip(),
+        "orig_title": str(item.get("orig_title") or "").strip(),
+        "episode_count": ep_count,
+        "year": cand_year,
+        "release_date": raw_release,
+        "douban_id": str(ext_ids.get("douban_id") or "").strip(),
+        "tmdb_id": cand_tmdb,
+        "same_tmdb": same_tmdb,
+    }, "身份、季号与年份核验通过"
+
+
+async def _fetch_seasons_via_neodb(
+    *,
+    show_name: str,
+    needed_seasons: list[int],
+    seasons_data: dict[int, dict],
+    tmdb_id: int | str | None = None,
+    work_info: dict[str, Any] | None = None,
+    mp_client=None,
+    neodb_client=None,
+    douban_diagnostics: list[dict[str, Any]] | None = None,
+    evidence_out: dict[str, Any] | None = None,
+    local_max_by_season: dict[int, int] | None = None,
+    log=None,
+) -> dict[int, dict[str, Any]]:
+    """Pass 3.5：按需触发的 NeoDB 跨源 ID 桥接与季集快照兜底。
+
+    仅在待查季存在集数缺失（total 为空/0）、豆瓣未采纳且播期 evidence_pending，或本地最大集号
+    超出 TMDB total 时触发；常规剧季零请求。
+    """
+    from app.clients.neodb import NeoDBClient
+    from app.config import get_settings as _get_mf_settings
+
+    settings = _get_mf_settings()
+    if neodb_client is None and not settings.neodb_enabled:
+        return {}
+    if neodb_client is not None and getattr(neodb_client, "enabled", True) is False:
+        return {}
+
+    # 筛选真正存在元数据缺口的待查季（常规已核实季 0 次 NeoDB 请求）
+    gap_seasons: list[int] = []
+    for sn in needed_seasons:
+        s_info = seasons_data.get(sn) or {}
+        if s_info.get("candidate_id"):
+            continue
+        tot = int(s_info.get("total") or 0)
+        fusion = s_info.get("source_fusion") if isinstance(s_info.get("source_fusion"), dict) else {}
+        dl = fusion.get("douban_lookup") if isinstance(fusion.get("douban_lookup"), dict) else {}
+        douban_adopted = (dl.get("status") == "adopted") or bool(s_info.get("douban_id"))
+        b_ev = s_info.get("broadcast_evidence") if isinstance(s_info.get("broadcast_evidence"), dict) else {}
+        b_status = str(b_ev.get("status") or "")
+        local_max = int((local_max_by_season or {}).get(sn) or 0)
+        if tot <= 0 or (not douban_adopted and (b_status == "evidence_pending" or (local_max > 0 and local_max > tot))):
+            gap_seasons.append(sn)
+
+    if not gap_seasons:
+        return {}
+
+    owned_client = neodb_client is None
+    client = neodb_client or NeoDBClient()
+    base_url = str(getattr(client, "base_url", settings.neodb_base_url) or "https://neodb.social").rstrip("/")
+    attempts: list[dict[str, Any]] = []
+    raw_candidates: list[dict[str, Any]] = []
+    seen_cand_keys: set[str] = set()
+    had_network_failure = False
+
+    def _collect_item(it: dict[str, Any]) -> None:
+        if not isinstance(it, dict):
+            return
+        k = str(it.get("uuid") or it.get("url") or it.get("id") or "")
+        if k and k in seen_cand_keys:
+            return
+        if k:
+            seen_cand_keys.add(k)
+        raw_candidates.append(it)
+
+    clean_title = re.sub(r"\s*\[.*?\]\s*", " ", show_name)
+    m_year = re.search(r"[（(](\d{4})[)）]", clean_title)
+    show_year = int(m_year.group(1)) if m_year else None
+    clean_title = re.sub(r"\s*[（(]\d{4}[)）]\s*", " ", clean_title).strip()
+    clean_title = re.sub(r"\s+\d{4}$", "", clean_title).strip() or show_name
+    base_queries = _generate_search_queries(show_name)
+    main_title = base_queries[0] if base_queries else clean_title
+
+    winfo = work_info if isinstance(work_info, dict) else {}
+    orig_name = str(winfo.get("original_name") or "").strip()
+    work_name = str(winfo.get("name") or "").strip()
+    en_name = str(winfo.get("en_name") or "").strip()
+    work_aliases = [str(a).strip() for a in (winfo.get("aliases") or []) if isinstance(a, str) and str(a).strip()]
+
+    # 构建核验用可信标题集合
+    allowed_series = {
+        _series_title(t)
+        for t in [clean_title, main_title, *base_queries, work_name, orig_name, en_name, *work_aliases]
+        if isinstance(t, str) and _series_title(t)
+    }
+
+    try:
+        # Step 1: 外链 302 快取直查（最多前 2 个缺口季）
+        if tmdb_id and str(tmdb_id).isdigit():
+            for sn in gap_seasons[:2]:
+                ext_url = f"https://www.themoviedb.org/tv/{int(tmdb_id)}/season/{sn}"
+                item, st, reason = await client.fetch_by_external_url(ext_url)
+                att: dict[str, Any] = {
+                    "source": "neodb_fetch",
+                    "query": ext_url,
+                    "status": st,
+                    "reason": reason,
+                }
+                if isinstance(item, dict):
+                    att["neodb_uuid"] = str(item.get("uuid") or "")
+                    if item.get("episode_count") is not None:
+                        att["episode_count"] = item.get("episode_count")
+                    _collect_item(item)
+                elif st == "failed":
+                    had_network_failure = True
+                attempts.append(att)
+
+        # Step 2: 关键词检索（original_name 第一优先，上限 3 个去重词）
+        season_labels = {1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六", 7: "七", 8: "八", 9: "九", 10: "十", 11: "十一", 12: "十二"}
+        search_queries: list[str] = []
+
+        def _add_query(q_str: str) -> None:
+            q_clean = str(q_str or "").strip()
+            if not q_clean:
+                return
+            if all(q_clean.casefold() != x.casefold() for x in search_queries):
+                search_queries.append(q_clean)
+
+        if orig_name and _series_title(orig_name) != _series_title(main_title):
+            _add_query(orig_name)
+        _add_query(main_title)
+        chinese_title = bool(re.search(r"[\u4e00-\u9fff]", main_title))
+        for sn in gap_seasons:
+            if sn > 1:
+                if chinese_title:
+                    _add_query(f"{main_title} 第{season_labels.get(sn, sn)}季")
+                else:
+                    _add_query(f"{orig_name or main_title} Season {sn}")
+                break
+        if work_name:
+            _add_query(work_name)
+
+        for q in search_queries[:3]:
+            items, st, reason = await client.search_tv(q)
+            att = {
+                "source": "neodb_search",
+                "query": q,
+                "status": st,
+                "candidate_count": len(items),
+                "reason": reason,
+            }
+            if st == "failed":
+                had_network_failure = True
+            attempts.append(att)
+            for it in items:
+                _collect_item(it)
+    finally:
+        if owned_client:
+            await client.close()
+
+    # Step 3: 对候选执行 4 道严格核验，并按季聚合分裂条目
+    season_years = {sn: (seasons_data.get(sn) or {}).get("season_year") for sn in needed_seasons}
+    wanted_set = set(gap_seasons)
+    verified_by_season: dict[int, list[dict[str, Any]]] = {}
+    for cand in raw_candidates:
+        ev_item, v_reason = _neodb_season_evidence(
+            cand,
+            wanted=wanted_set,
+            tmdb_id=tmdb_id,
+            allowed_series=allowed_series,
+            season_years=season_years,
+            show_year=show_year,
+            base_url=base_url,
+        )
+        if ev_item is not None:
+            sn = int(ev_item["season_number"])
+            verified_by_season.setdefault(sn, []).append(ev_item)
+            att_m: dict[str, Any] = {
+                "source": "neodb_verify",
+                "status": "matched",
+                "neodb_uuid": ev_item["neodb_uuid"],
+                "title": ev_item["display_title"],
+                "season": sn,
+                "reason": v_reason,
+            }
+            if ev_item["episode_count"] is not None:
+                att_m["episode_count"] = ev_item["episode_count"]
+            if ev_item["douban_id"]:
+                att_m["douban_id"] = ev_item["douban_id"]
+            attempts.append(att_m)
+        else:
+            if len(attempts) < 28:
+                attempts.append({
+                    "source": "neodb_verify",
+                    "status": "rejected",
+                    "neodb_uuid": str(cand.get("uuid") or ""),
+                    "title": str(cand.get("display_title") or cand.get("title") or ""),
+                    "reason": v_reason,
+                })
+
+    tried_douban_ids = {
+        str(d.get("subject_id") or "").strip()
+        for d in (douban_diagnostics or [])
+        if isinstance(d, dict) and str(d.get("subject_id") or "").strip().isdigit()
+    }
+
+    lookups_out: dict[int, dict[str, Any]] = {}
+    checked_at = datetime.now().isoformat()
+
+    for sn in gap_seasons:
+        s_info = dict(seasons_data.get(sn) or {})
+        tmdb_total = int(s_info.get("total") or 0)
+        local_max = int((local_max_by_season or {}).get(sn) or 0)
+        hits = verified_by_season.get(sn) or []
+
+        if not hits:
+            lookup_rec: dict[str, Any] = {
+                "status": "failed" if had_network_failure else "not_found",
+                "checked_at": checked_at,
+                "neodb_uuid": "",
+                "neodb_url": "",
+                "display_title": "",
+                "episode_count": None,
+                "season_year": "",
+                "discovered_douban_id": "",
+                "adopted_basis": "none",
+                "reason": "NeoDB 请求失败或触发限流，已降级保留原状态" if had_network_failure else "NeoDB 未命中通过核验的本季条目",
+                "attempts": attempts[-16:],
+            }
+            lookups_out[sn] = lookup_rec
+            if sn in seasons_data:
+                fusion = dict(s_info.get("source_fusion") or {})
+                fusion["neodb_lookup"] = lookup_rec
+                s_info["source_fusion"] = fusion
+                seasons_data[sn] = s_info
+            continue
+
+        # 合并同季分裂条目：提取唯一豆瓣 ID，优先选择带豆瓣外链且含集数的条目为主展示项
+        douban_ids = list(dict.fromkeys(h["douban_id"] for h in hits if h.get("douban_id")))
+        discovered_douban_id = douban_ids[0] if len(douban_ids) == 1 else ""
+        # 按优先级挑代表条目：有豆瓣外链且有集数 > 有集数且更丰富 > 同 TMDB 强绑定 > 首个命中
+        ranked_hits = sorted(
+            hits,
+            key=lambda h: (
+                bool(h.get("douban_id") and h.get("episode_count")),
+                bool(h.get("episode_count")),
+                int(h.get("episode_count") or 0) if (tmdb_total == 0 or not h.get("same_tmdb") or int(h.get("episode_count") or 0) > tmdb_total) else 0,
+                bool(h.get("same_tmdb")),
+            ),
+            reverse=True,
+        )
+        primary_hit = ranked_hits[0]
+        neodb_ep = primary_hit.get("episode_count")
+        neodb_same_tmdb = bool(primary_hit.get("same_tmdb")) or any(h.get("same_tmdb") and h.get("episode_count") == neodb_ep for h in hits)
+        neodb_year = primary_hit.get("year") or next((h["year"] for h in hits if h.get("year")), "")
+        neodb_release = primary_hit.get("release_date") or next((h["release_date"] for h in hits if h.get("release_date")), "")
+
+        lookup_rec = {
+            "status": "not_found",
+            "checked_at": checked_at,
+            "neodb_uuid": primary_hit["neodb_uuid"],
+            "neodb_url": primary_hit["neodb_url"],
+            "display_title": primary_hit["display_title"],
+            "episode_count": neodb_ep,
+            "season_year": neodb_year,
+            "discovered_douban_id": discovered_douban_id,
+            "adopted_basis": "none",
+            "reason": "",
+            "attempts": attempts[-16:],
+        }
+
+        # ── 策略 A：反查豆瓣 ID 回喂豆瓣详情（最高优先级） ──
+        bridged_done = False
+        already_has_douban = bool(s_info.get("douban_id"))
+        if (
+            discovered_douban_id
+            and not already_has_douban
+            and discovered_douban_id not in tried_douban_ids
+            and _can_query_douban(mp_client)
+        ):
+            bridge_diags: list[dict[str, Any]] = []
+            try:
+                _, db_seasons = await _fetch_seasons_via_douban(
+                    mp_client=mp_client,
+                    show_name=show_name,
+                    log=log,
+                    needed_seasons=[sn],
+                    extra_queries=[primary_hit["display_title"], primary_hit["orig_title"]],
+                    tmdb_id=int(tmdb_id) if str(tmdb_id or "").isdigit() else None,
+                    season_years={sn: s_info.get("season_year") or neodb_year},
+                    diagnostics=bridge_diags,
+                    known_bindings={sn: discovered_douban_id},
+                    direct_bindings_only=True,
+                )
+            except Exception as exc:
+                db_seasons = {}
+                bridge_diags.append({
+                    "source": "douban_detail",
+                    "subject_id": discovered_douban_id,
+                    "status": "failed",
+                    "reason": f"NeoDB 桥接回读豆瓣异常: {type(exc).__name__}",
+                })
+            db_hit = db_seasons.get(sn)
+            if db_hit and int(db_hit.get("total") or 0) > 0:
+                merged = _merge_season_sources(s_info, db_hit)
+                db_tot_val = int(db_hit["total"])
+                # 若 TMDB 为残缺词条且本地集数匹配豆瓣核实集数（如 TMDB 2 集 vs 豆瓣 8 集），同步修正 total 避免误报越界
+                if (
+                    tmdb_total > 0
+                    and local_max > tmdb_total
+                    and db_tot_val > tmdb_total
+                    and (local_max == db_tot_val or local_max <= db_tot_val < 1.5 * max(local_max, tmdb_total))
+                ):
+                    merged["total"] = db_tot_val
+                fusion = dict(merged.get("source_fusion") or {})
+                fusion["douban_lookup"] = {
+                    "status": "adopted",
+                    "checked_at": checked_at,
+                    "attempts": (list(douban_diagnostics or []) + bridge_diags)[-32:],
+                }
+                lookup_rec["status"] = "bridged_douban"
+                lookup_rec["adopted_basis"] = "douban_bridge"
+                lookup_rec["episode_count"] = db_tot_val
+                lookup_rec["reason"] = f"通过 NeoDB 反查豆瓣 {discovered_douban_id} 并核验本季 {db_tot_val} 集资料"
+                fusion["neodb_lookup"] = lookup_rec
+                merged["source_fusion"] = fusion
+                seasons_data[sn] = merged
+                bridged_done = True
+                if log:
+                    log.info("NeoDB 桥接豆瓣成功 %s S%02d -> 豆瓣 %s (%d 集)", show_name, sn, discovered_douban_id, db_tot_val)
+
+        if bridged_done:
+            lookups_out[sn] = lookup_rec
+            continue
+
+        # ── 策略 B1：零集数兜底恢复（TMDB 404 / 未收录季） ──
+        if tmdb_total <= 0:
+            if neodb_ep and neodb_ep > 0:
+                is_archive_done = _neodb_is_archive_finished(neodb_release, neodb_year)
+                s_info["total"] = neodb_ep
+                s_info["neodb_total"] = neodb_ep
+                s_info["season_listed"] = True
+                s_info["episodes_tba"] = False
+                if neodb_year and not s_info.get("season_year"):
+                    s_info["season_year"] = neodb_year
+                s_info["finished"] = is_archive_done
+                if is_archive_done:
+                    s_info["broadcast_evidence"] = {
+                        "status": "finished",
+                        "schedule_verified": True,
+                        "source": "neodb_archive",
+                        "fetched_at": checked_at,
+                        "date_precision": "day" if re.fullmatch(r"\d{4}-\d{2}-\d{2}", neodb_release) else "year",
+                        "missing_evidence_reason": "",
+                    }
+                else:
+                    s_info["broadcast_evidence"] = {
+                        "status": "evidence_pending",
+                        "schedule_verified": False,
+                        "source": "neodb_snapshot",
+                        "fetched_at": checked_at,
+                        "date_precision": "day" if re.fullmatch(r"\d{4}-\d{2}-\d{2}", neodb_release) else ("year" if neodb_year else "none"),
+                        "missing_evidence_reason": f"NeoDB 收录 {neodb_ep} 集，缺少单集播期，待核实是否播毕",
+                    }
+                lookup_rec["status"] = "adopted"
+                lookup_rec["adopted_basis"] = "neodb_snapshot"
+                lookup_rec["reason"] = f"通过 NeoDB 季集快照恢复本季 {neodb_ep} 集" + ("（历史年份已超过 180 天）" if is_archive_done else "（播期待核实）")
+                fusion = dict(s_info.get("source_fusion") or {})
+                fusion["neodb_lookup"] = lookup_rec
+                s_info["source_fusion"] = fusion
+                seasons_data[sn] = s_info
+                if log:
+                    log.info("NeoDB 快照恢复 %s S%02d -> %d 集 (finished=%s)", show_name, sn, neodb_ep, is_archive_done)
+            else:
+                lookup_rec["status"] = "matched_no_count"
+                lookup_rec["adopted_basis"] = "none"
+                lookup_rec["reason"] = (
+                    f"命中 NeoDB 条目但未收录集数，已提取豆瓣 {discovered_douban_id} 供参考"
+                    if discovered_douban_id
+                    else "命中 NeoDB 条目但未收录集数"
+                )
+                if sn in seasons_data:
+                    fusion = dict(s_info.get("source_fusion") or {})
+                    fusion["neodb_lookup"] = lookup_rec
+                    s_info["source_fusion"] = fusion
+                    seasons_data[sn] = s_info
+            lookups_out[sn] = lookup_rec
+            continue
+
+        # ── 策略 B2（残缺词条补全）与 策略 C（口径冲突保护） ──
+        if neodb_ep and neodb_ep > 0:
+            b_ev = s_info.get("broadcast_evidence") if isinstance(s_info.get("broadcast_evidence"), dict) else {}
+            is_incomplete_patch = (
+                neodb_ep > tmdb_total
+                and local_max > tmdb_total
+                and (local_max == neodb_ep or local_max <= neodb_ep < 1.5 * max(local_max, tmdb_total))
+            )
+            is_split_conflict = (
+                not neodb_same_tmdb
+                and max(neodb_ep, tmdb_total) >= 1.5 * min(neodb_ep, tmdb_total)
+            )
+            if is_incomplete_patch:
+                s_info["total"] = neodb_ep
+                s_info["neodb_total"] = neodb_ep
+                if not s_info.get("finished"):
+                    new_b_ev = dict(b_ev)
+                    if new_b_ev.get("status") not in ("finished", "airing", "upcoming"):
+                        new_b_ev["status"] = "evidence_pending"
+                        new_b_ev["schedule_verified"] = False
+                        new_b_ev["missing_evidence_reason"] = f"已由 NeoDB 补齐残缺集数（{tmdb_total} -> {neodb_ep} 集），缺少单集播期，待核实是否播毕"
+                    s_info["broadcast_evidence"] = new_b_ev
+                lookup_rec["status"] = "adopted"
+                lookup_rec["adopted_basis"] = "neodb_incomplete_patch"
+                lookup_rec["reason"] = f"TMDB 仅收录 {tmdb_total} 集且本地已识别至第 {local_max} 集，采用 NeoDB {neodb_ep} 集补全"
+            elif is_split_conflict:
+                # 策略 C：严禁覆写主源 total，防动态漫/短剧拆分版制造假缺集
+                lookup_rec["status"] = "reference_only"
+                lookup_rec["adopted_basis"] = "none"
+                lookup_rec["reason"] = f"NeoDB 收录 {neodb_ep} 集，与 TMDB ({tmdb_total} 集) 存在 >=1.5x 口径差异，仅作参考不覆写"
+            else:
+                lookup_rec["status"] = "reference_only"
+                lookup_rec["adopted_basis"] = "none"
+                lookup_rec["reason"] = f"NeoDB 收录 {neodb_ep} 集，已留作补充参考"
+        else:
+            lookup_rec["status"] = "matched_no_count"
+            lookup_rec["adopted_basis"] = "none"
+            lookup_rec["reason"] = (
+                f"命中 NeoDB 条目但未收录集数，已提取豆瓣 {discovered_douban_id} 供参考"
+                if discovered_douban_id
+                else "命中 NeoDB 条目但未收录集数"
+            )
+
+        fusion = dict(s_info.get("source_fusion") or {})
+        fusion["neodb_lookup"] = lookup_rec
+        s_info["source_fusion"] = fusion
+        seasons_data[sn] = s_info
+        lookups_out[sn] = lookup_rec
+
+    if evidence_out is not None and lookups_out:
+        evidence_out.setdefault("neodb_lookups", {}).update(lookups_out)
+    return lookups_out
+
+
 async def auto_recalibrate_season(
     show_name: str,
     season_num: int,
@@ -4588,6 +5237,7 @@ async def auto_recalibrate_season(
     tmdb_client=None,
     mp_client=None,
     log=None,
+    neodb_client=None,
 ) -> tuple[int | None, bool, int | None, str | None]:
     """对存在超范围集数 (Overflow) 或缺失官方集数的季度进行自动自愈校准。
 
@@ -4721,6 +5371,34 @@ async def auto_recalibrate_season(
         if info and info["total"] >= target_count:
             return info["total"], info["finished"], current_tmdb_id, f"豆瓣条目 {info['douban_id']}"
 
+    # NeoDB 兜底校准（当 TMDB 与豆瓣均未能满足本地集数时）
+    neodb_seasons: dict[int, dict] = (
+        {season_num: {"total": current_total}} if current_total and current_total > 0 else {}
+    )
+    nb_lookups = await _fetch_seasons_via_neodb(
+        show_name=show_name,
+        needed_seasons=[season_num],
+        seasons_data=neodb_seasons,
+        tmdb_id=current_tmdb_id,
+        mp_client=mp_client,
+        neodb_client=neodb_client,
+        local_max_by_season={season_num: target_count},
+        log=log,
+    )
+    nb_info = neodb_seasons.get(season_num)
+    nb_lookup = nb_lookups.get(season_num) or {}
+    if (
+        nb_info
+        and int(nb_info.get("total") or 0) >= target_count
+        and nb_lookup.get("status") in ("bridged_douban", "adopted")
+    ):
+        src_desc = (
+            f"豆瓣条目 {nb_info['douban_id']}（NeoDB 桥接）"
+            if nb_lookup.get("status") == "bridged_douban" and nb_info.get("douban_id")
+            else f"NeoDB 条目 {nb_lookup.get('neodb_uuid') or 'snapshot'}"
+        )
+        return int(nb_info["total"]), bool(nb_info.get("finished", False)), current_tmdb_id, src_desc
+
     return current_total, False, current_tmdb_id, None
 
 
@@ -4841,6 +5519,8 @@ async def _resolve_show_metadata(
     log=None,
     evidence_out: dict[str, Any] | None = None,
     known_douban_bindings: dict[int, str] | None = None,
+    neodb_client=None,
+    local_max_by_season: dict[int, int] | None = None,
 ) -> tuple[int | None, dict[int, dict]]:
     """多层闭环媒体元数据解析引擎：
     Pass 1: 本地指定的 TMDB ID 查询 (若有效则保留；若主条目有效但仅缺部分季，绝不把外剧强行当成同剧)
@@ -5042,8 +5722,8 @@ async def _resolve_show_metadata(
                 break
 
     # 3. 豆瓣双轨深度检索与交叉核对
+    douban_diagnostics: list[dict[str, Any]] = []
     if _can_query_douban(mp_client):
-        douban_diagnostics = []
         db_id, db_seasons = await _fetch_seasons_via_douban(
             mp_client=mp_client,
             show_name=show_name,
@@ -5067,6 +5747,22 @@ async def _resolve_show_metadata(
         ev["rejected_douban"] = [d for d in douban_diagnostics if d["status"] != "matched"]
         if log and db_seasons:
             log.info("豆瓣季度核对 %s: %s", show_name, {sn: (v["douban_id"], v["total"]) for sn, v in db_seasons.items()})
+
+    # 3.5 NeoDB 按需跨源 ID 桥接与季集快照兜底（常规已核实剧季零请求）
+    if not ev.get("fetch_failed"):
+        await _fetch_seasons_via_neodb(
+            show_name=show_name,
+            needed_seasons=needed_seasons,
+            seasons_data=seasons_data,
+            tmdb_id=resolved_id or tmdb_id_num,
+            work_info=ev.get("work_info"),
+            mp_client=mp_client,
+            neodb_client=neodb_client,
+            douban_diagnostics=douban_diagnostics,
+            evidence_out=ev,
+            local_max_by_season=local_max_by_season,
+            log=log,
+        )
 
     # 4. 若依然无信息且未指定有效 tmdb_id，通过 MoviePilot 兜底检索
     if not is_complete() and not resolved_id and not ev.get("fetch_failed") and mp_client:
