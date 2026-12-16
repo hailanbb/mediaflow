@@ -564,6 +564,13 @@ async def _serialize_season_record(
         else await compute_season_gap_fill_view(db, r, prefetched=ledger)
     )
     gap_cat_info = await resolve_record_gap_category(db, r, preferences=preferences, task=task)
+    ev_obj = _safe_json(getattr(r, "evidence_json", None), {})
+    ev_dict = ev_obj if isinstance(ev_obj, dict) else {}
+    ev_prov = ev_dict.get("evidence_provenance") if isinstance(ev_dict.get("evidence_provenance"), dict) else {}
+    last_checked_iso = r.last_checked_at.isoformat() if getattr(r, "last_checked_at", None) else None
+    last_ok_iso = str(ev_prov.get("last_successful_read_at") or "") or (
+        last_checked_iso if r.status != "read_failed" else None
+    )
     return {
         "id": r.id,
         "show_name": r.show_name,
@@ -580,14 +587,19 @@ async def _serialize_season_record(
         "status_detail": r.status_detail,
         "archive_target_path": r.archive_target_path,
         "season_finished": r.season_finished,
-        "evidence": _safe_json(getattr(r, "evidence_json", None), {}),
+        "evidence": ev_dict,
         "conflict": _safe_json(getattr(r, "conflict_json", None), {}),
         "mapping": _safe_json(getattr(r, "mapping_json", None), {}),
         "gap_fill_state": gap_view,
         "gap_category": gap_cat_info.get("category") or "pending",
         "gap_category_source": gap_cat_info.get("source") or "pending",
         "gap_category_reason": gap_cat_info.get("reason") or "",
-        "last_checked_at": r.last_checked_at.isoformat() if getattr(r, "last_checked_at", None) else None,
+        "is_outer_root_followup": bool(
+            ev_dict.get("source_root_followup")
+            or (ev_dict.get("source_season_cleanup") or {}).get("verified")
+        ),
+        "last_checked_at": last_checked_iso,
+        "last_successful_checked_at": last_ok_iso,
     }
 
 

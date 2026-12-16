@@ -470,9 +470,9 @@ class TestV2618SubscriptionVarietyAndActiveGap(unittest.IsolatedAsyncioTestCase)
         self.assertIn("auditSingleSubGapFill", html)
         self.assertIn("openActiveGapAuditModal", html)
         self.assertIn("筛查已播缺集资源", html)
-        self.assertIn("取消订阅+删源", html)
-        # 保留全季完结与电影的单卡「取消订阅」安全提示契约
-        self.assertIn('title="取消此条订阅（绝不删除本地媒体文件）">取消订阅</button>', html)
+        self.assertIn("退订并清理源端", html)
+        # 保留全季完结与电影的单卡「仅退订，保留文件」安全提示契约
+        self.assertIn('title="仅取消此条订阅，保留所有本地媒体文件">仅退订，保留文件</button>', html)
 
 
 if __name__ == "__main__":

@@ -41,7 +41,7 @@ vm.runInContext('let cleanPreviewSequence=0, confirmedCleanPlan=null;',ctx);
 
 async function main() {
   await ctx.selectTask('t');
-  assert.match(getElementById('catCountAnomaly').innerHTML,/需你确认 0 季 · 待核实 1 季/);
+  assert.match(getElementById('catCountAnomaly').innerHTML,/0 季需你确认 · 1 季待核实/);
   ctx.taskList[0].categories.anomaly = [];
   await ctx.selectTask('t');
   assert.match(getElementById('catCountAnomaly').innerHTML,/^0 /);

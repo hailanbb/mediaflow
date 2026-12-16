@@ -572,6 +572,10 @@ async def compute_season_gap_fill_view(
     blocking_eps: list[int] = []
     queued_eps: list[int] = []
     unverified_eps: list[int] = []
+    submitting_eps: list[int] = []
+    receipt_unknown_eps: list[int] = []
+    in_queue_eps: list[int] = []
+    transfer_pending_eps: list[int] = []
     reconciled_in_lib_eps: list[int] = []
     cancelled_freed_eps: list[int] = []
     episodes_detail: list[dict[str, Any]] = []
@@ -596,8 +600,16 @@ async def compute_season_gap_fill_view(
                 blocking_eps.append(ep_num)
                 if eff_state in ("submitted_unverified", "intent_submitting"):
                     unverified_eps.append(ep_num)
+                    if eff_state == "intent_submitting":
+                        submitting_eps.append(ep_num)
+                    else:
+                        receipt_unknown_eps.append(ep_num)
                 else:
                     queued_eps.append(ep_num)
+                    if eff_state == "transfer_pending":
+                        transfer_pending_eps.append(ep_num)
+                    else:
+                        in_queue_eps.append(ep_num)
             elif eff_state == "in_library":
                 reconciled_in_lib_eps.append(ep_num)
             elif eff_code == "mp_cancelled_freed":
@@ -625,6 +637,7 @@ async def compute_season_gap_fill_view(
             item = legacy_inferred_eps[ep_num]
             blocking_eps.append(ep_num)
             unverified_eps.append(ep_num)
+            receipt_unknown_eps.append(ep_num)
             episodes_detail.append(item)
         elif ep_num in phys_set:
             f_entry = run_failed_map.get(str(ep_num)) or run_failed_map.get(ep_num)
@@ -732,15 +745,30 @@ async def compute_season_gap_fill_view(
     pushed_sorted = sorted(set(blocking_eps))
     queued_sorted = sorted(set(queued_eps))
     unverified_sorted = sorted(set(unverified_eps))
+    submitting_sorted = sorted(set(submitting_eps))
+    receipt_unknown_sorted = sorted(set(receipt_unknown_eps))
+    in_queue_sorted = sorted(set(in_queue_eps))
+    transfer_pending_sorted = sorted(set(transfer_pending_eps))
+    has_unsearched_new_gap = bool(
+        unsearched_eps
+        and run_row is not None
+        and run_row.outcome_status != "aborted_unstarted"
+        and bool(searched)
+    )
 
     return {
         "identity_key": identity_key,
         "physical_missing_episodes": physical_missing,
         "actionable_missing_episodes": actionable_missing,
         "unsearched_episodes": unsearched_eps,
+        "has_unsearched_new_gap": has_unsearched_new_gap,
         "pushed_episodes": pushed_sorted,
         "queued_episodes": queued_sorted,
         "unverified_episodes": unverified_sorted,
+        "submitting_episodes": submitting_sorted,
+        "receipt_unknown_episodes": receipt_unknown_sorted,
+        "in_queue_episodes": in_queue_sorted,
+        "transfer_pending_episodes": transfer_pending_sorted,
         "pushed_count": len(pushed_sorted),
         "queued_count": len(queued_sorted),
         "unverified_count": len(unverified_sorted),

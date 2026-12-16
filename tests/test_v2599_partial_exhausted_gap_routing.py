@@ -246,7 +246,7 @@ const ctx = {
   updateGapFillSitesToolbarBadge(){}, renderDirectoryGroupsPanel(){}, updateSelection(){},
 };
 vm.createContext(ctx);
-for (const name of ['getGapFillLists', 'renderEpisodesList']) {
+for (const name of ['isOuterRootFollowupItem', 'formatEpisodeRangeList', 'formatShortDiffPath', 'formatShortCardTime', 'getSeasonUnitWord', 'getSeasonCoverageBreakdown', 'buildSeasonCardView', 'getGapFillLists', 'renderEpisodesList']) {
   const m = html.match(new RegExp('(async )?function ' + name + '\\([^]*?\\n    \\}'));
   assert(m, 'missing ' + name);
   vm.runInContext(m[0], ctx);

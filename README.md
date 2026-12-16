@@ -1,6 +1,6 @@
 # MediaFlow
 
-**当前版本 v2.6.34** · 2026-12-16 · [版本记录](VERSIONING.md) · [按版本恢复](RECOVERY.md) · [历史源码索引](VERSIONS.md)
+**当前版本 v2.6.35** · 2026-12-16 · [版本记录](VERSIONING.md) · [按版本恢复](RECOVERY.md) · [历史源码索引](VERSIONS.md)
 
 MediaFlow 连接 CloudDrive2（CD2）和 MoviePilot（MP），把源库与归档库中同一作品的不同季分开核对。你可以从初检开始，决定哪些文件留在源端、哪些移入归档库、哪些缺集需要补齐。归档目录可供 Emby 或 Jellyfin 扫描。
 
@@ -13,6 +13,11 @@ MediaFlow 连接 CloudDrive2（CD2）和 MoviePilot（MP），把源库与归档
 | 排查失联、错季、误报、未收尾 | [操作说明](OPERATIONS.md) |
 
 **仓库与个人数据分开保管。** 主仓 [hailanbb/mediaflow](https://github.com/hailanbb/mediaflow) 的 `master` 维护一套 Windows 和 Docker 共用源码。镜像 [hailanbb/media-tools](https://github.com/hailanbb/media-tools) 的 `main` 分为 `mediaflow-win` 和 `mediaflow-docker` 两个目录。下方命令以主仓为准。Git 只能取回已提交的程序、模板和文档。要恢复某天的任务、人工确认和操作记录，还需要你保存的对应数据快照、私有配置与相同挂载关系。
+
+## v2.6.35 更新要点
+
+- **剧集卡片统一信息层级与容器查询自适应布局**：五大模块与详情抽屉统一收口为「结论优先 → 解释依据 → 精简事实 → 单一主动作与溢出菜单」，按卡片容器宽度（`760px`）自动切换堆叠/分栏，消除窄屏挤压、溢出菜单越界与暗色模式对比度隐患，并修复顶部栏 NeoDB 未检测状态展示。
+- **后端结构化证据零漂移补齐与全模块语义纠偏**：不改数据库结构与分流保护门禁，增量补齐精确增量/重叠集号、证据出处、补缺在途分阶段状态与归档部分/未核实分流；同步对齐剧集订阅 `R/P/S/N` 状态契约与操作范围、媒体整理修复状态回执、资源搜索防误判及实盘账本 8 态语义。
 
 ## v2.6.34 更新要点
 
@@ -40,7 +45,7 @@ MediaFlow 连接 CloudDrive2（CD2）和 MoviePilot（MP），把源库与归档
 先取得仓库源码。下面两种部署方式都从仓库根目录执行，已有工作副本可直接进入该目录。
 
 ```sh
-git clone --branch v2.6.34 https://github.com/hailanbb/mediaflow.git
+git clone --branch v2.6.35 https://github.com/hailanbb/mediaflow.git
 cd mediaflow
 ```
 

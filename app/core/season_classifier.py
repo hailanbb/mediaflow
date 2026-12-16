@@ -824,12 +824,20 @@ def materialize_work_season_group(
             review_actions.append("clean_duplicates")
         review_action_kind = review_actions[0]
         predicted_next_category = _predict_post_review_category(primary_rec, ev_b)
+        is_outer_root_followup_pred = bool(
+            ev_b.get("source_root_followup")
+            or (ev_b.get("source_season_cleanup") or {}).get("verified")
+        )
         pred_label_map = {
             "archive": "完成后进入齐全可归档",
             "download": "完成后进入缺集待补",
             "airing": "完成后返回连载留源",
             "anomaly": "完成后进入异常剧集继续核对",
-            "completed_source_cleaned": "源端已清理，归档已保留",
+            "completed_source_cleaned": (
+                "外层收尾核实后结案，归档保留"
+                if is_outer_root_followup_pred
+                else "源端核实清理后结案，归档保留"
+            ),
         }
         predicted_next_category_label = pred_label_map.get(predicted_next_category, "")
         base_dict["primary_action_kind"] = review_action_kind
@@ -894,6 +902,188 @@ def materialize_work_season_group(
     base_dict["anomaly_problem_kind"] = anomaly_problem_kind
     base_dict["anomaly_problem_label"] = anomaly_problem_label
     base_dict["primary_action_kind"] = primary_action_kind
+
+    is_outer_root_followup = bool(
+        ev_b.get("source_root_followup")
+        or (ev_b.get("source_season_cleanup") or {}).get("verified")
+    )
+    base_dict["is_outer_root_followup"] = is_outer_root_followup
+
+    period_ev_b = (ev_b.get("period_evidence") or {}) if isinstance(ev_b.get("period_evidence"), dict) else {}
+    explicit_unit = str(ev_b.get("unit_kind") or "")
+    if explicit_unit in ("period", "episode"):
+        unit_kind = explicit_unit
+    elif bool(period_ev_b.get("is_segmented")) or st_b in ("period_missing", "period_ready"):
+        unit_kind = "period"
+    else:
+        unit_kind = "episode"
+    base_dict["unit_kind"] = unit_kind
+
+    b_ev_cov = (ev_b.get("broadcast_evidence") or {}) if isinstance(ev_b.get("broadcast_evidence"), dict) else {}
+    dual_arc_cov = (ev_b.get("dual_archive_info") or {}) if isinstance(ev_b.get("dual_archive_info"), dict) else {}
+    ms_cov = (ev_b.get("mediaserver_check") or {}) if isinstance(ev_b.get("mediaserver_check"), dict) else {}
+    raw_src_list = ev_b.get("source_only_episodes")
+    if not isinstance(raw_src_list, list):
+        raw_src_list = b_ev_cov.get("source_episodes")
+    has_explicit_src_list = isinstance(raw_src_list, list)
+    src_set = sorted({int(x) for x in (raw_src_list if has_explicit_src_list else []) if str(x).isdigit() and int(x) > 0})
+    arc_set = sorted({int(x) for x in (dual_arc_cov.get("archived_episodes") or []) if str(x).isdigit() and int(x) > 0})
+    emby_set = sorted({
+        int(x)
+        for x in (ms_cov.get("season_episodes") or [])
+        if ms_cov.get("trusted_match") is not False and str(x).isdigit() and int(x) > 0
+    })
+    rec_pos_set = sorted(set(rec_eps_b))
+    union_cov = sorted(set(src_set if has_explicit_src_list else rec_pos_set) | set(arc_set) | set(emby_set))
+    source_list_complete = bool(has_explicit_src_list or (not arc_set and not emby_set))
+    eff_src_for_diff = src_set if has_explicit_src_list else (rec_pos_set if source_list_complete else [])
+    base_dict["coverage_breakdown"] = {
+        "source_episodes": eff_src_for_diff,
+        "archived_episodes": arc_set,
+        "emby_episodes": emby_set,
+        "union_episodes": union_cov,
+        "source_only_episodes": sorted(set(eff_src_for_diff) - set(arc_set)) if source_list_complete else [],
+        "overlap_episodes": sorted(set(eff_src_for_diff) & set(arc_set)) if source_list_complete else [],
+        "archive_only_episodes": sorted(set(arc_set) - set(eff_src_for_diff)) if source_list_complete else arc_set,
+        "source_list_complete": source_list_complete,
+    }
+
+    cross_dir_gap_diff: list[dict[str, Any]] = []
+    cross_dir_gap_conflict = False
+    if best_cat == "download" and len(active_items) > 1:
+        primary_bucket = str((gap_state or {}).get("view_bucket") or "")
+        primary_pushed = sorted(set((gap_state or {}).get("pushed_episodes") or []))
+        primary_actionable = sorted(set((gap_state or {}).get("actionable_missing_episodes") or []))
+        for it_rec, _, _ in active_items:
+            rid = str(get_record_field(it_rec, "id") or "")
+            it_gs = (
+                gap_views_by_id.get(rid)
+                if (gap_views_by_id is not None and rid in gap_views_by_id)
+                else get_record_field(it_rec, "gap_fill_state")
+            ) or {}
+            it_bucket = str(it_gs.get("view_bucket") or "")
+            it_pushed = sorted(set(it_gs.get("pushed_episodes") or []))
+            it_actionable = sorted(set(it_gs.get("actionable_missing_episodes") or []))
+            cross_dir_gap_diff.append({
+                "record_id": rid,
+                "season_path": str(get_record_field(it_rec, "season_path") or ""),
+                "view_bucket": it_bucket,
+                "pushed_episodes": it_pushed,
+                "actionable_missing_episodes": it_actionable,
+            })
+            if (it_bucket and it_bucket != primary_bucket) or it_pushed != primary_pushed or it_actionable != primary_actionable:
+                cross_dir_gap_conflict = True
+    base_dict["gap_scope"] = "primary_dir_only" if (best_cat == "download" and len(active_items) > 1) else "single_dir"
+    base_dict["cross_dir_gap_conflict"] = cross_dir_gap_conflict
+    if cross_dir_gap_diff:
+        base_dict["cross_dir_gap_diff"] = cross_dir_gap_diff
+
+    # 统一稳定原因编码（严格与 main_category / view_bucket 一致，仅用于展示层）
+    reason_code = ""
+    if hold_info:
+        reason_code = "held_for_task"
+    elif best_cat == "review":
+        if is_outer_root_followup:
+            reason_code = "source_root_followup"
+        elif review_action_kind == "merge_directory" or dir_grp_req:
+            reason_code = "dir_group_pending"
+        elif review_action_kind == "clean_redundant_source" or st_b == "already_archived":
+            reason_code = "redundant_source"
+        elif dups_b or bool(rp_prev_b.get("can_clean")):
+            reason_code = "duplicate_versions"
+        elif bool((ev_b.get("review_resolution") or {}).get("all_distinct_retained")):
+            reason_code = "distinct_retained"
+        else:
+            reason_code = "review_general"
+    elif best_cat == "anomaly":
+        if st_b == "correction_incomplete":
+            reason_code = "correction_incomplete"
+        elif st_b == "read_failed":
+            reason_code = "directory_read_failed"
+        elif st_b == "partial_archived":
+            reason_code = "partial_archived"
+        elif st_b == "archive_unverified":
+            reason_code = "archive_unverified"
+        elif m_contradiction:
+            reason_code = "manual_contradiction"
+        elif conf_b.get("blocking"):
+            conf_kind_b = str(conf_b.get("kind") or "")
+            if conf_kind_b == "mixed_works" and (ev_b.get("release_evidence") or {}).get("explicit_file_tmdb_conflicts"):
+                reason_code = "explicit_id_conflict"
+            elif conf_kind_b in ("release_title_unverified", "ambiguous_title", "mixed_works"):
+                reason_code = "release_title_conflict"
+            else:
+                reason_code = "identity_conflict"
+        elif meta_st_b == "not_listed":
+            reason_code = "season_not_listed"
+        elif meta_st_b in ("fetch_failed", "query_failed") or ev_b.get("last_remote_recheck_error"):
+            reason_code = "metadata_read_failed"
+        elif is_overflow_b:
+            order_ev_b = (ev_b.get("tmdb_order_evidence") or {}) if isinstance(ev_b.get("tmdb_order_evidence"), dict) else {}
+            reason_code = "order_offset" if order_ev_b.get("local_order_verdict") in ("tail_special", "dvd") else "episode_overflow"
+        elif ev_b.get("source_total_conflict"):
+            reason_code = "source_total_conflict"
+        elif meta_st_b in ("episodes_tba", "episodes_unannounced"):
+            reason_code = "total_unannounced"
+        elif meta_st_b == "total_episodes_pending":
+            reason_code = "identity_ok_total_pending"
+        elif st_b == "unknown":
+            reason_code = "work_unmatched"
+        elif st_b == "archive_check":
+            if emby_set and not arc_set:
+                reason_code = "emby_only_unlocated"
+            else:
+                reason_code = "content_unrecognized"
+        elif st_b == "period_review":
+            reason_code = "variety_segment_incomplete" if bool(period_ev_b.get("is_segmented")) else "broadcast_evidence_pending"
+        else:
+            reason_code = "broadcast_evidence_pending" if b_ev_cov.get("status") == "evidence_pending" else "anomaly_general"
+    elif best_cat == "download":
+        gs_b = gap_state or {}
+        if gs_b.get("review_pending"):
+            reason_code = "post_review_pending"
+        elif gs_b.get("unverified_count") or gs_b.get("receipt_unknown_episodes") or gs_b.get("submitting_episodes"):
+            reason_code = "gap_receipt_unknown"
+        elif gs_b.get("partial_exhausted"):
+            reason_code = "gap_partial_exhausted"
+        elif gs_b.get("view_bucket") == "pushed_pending":
+            reason_code = "gap_in_flight"
+        elif gs_b.get("view_bucket") == "no_resource":
+            reason_code = f"gap_{gs_b.get('last_outcome') or 'no_resource'}"
+        elif gs_b.get("last_outcome") in ("search_error", "submit_error", "rejected"):
+            reason_code = f"gap_{gs_b.get('last_outcome')}"
+        elif (gs_b.get("pushed_episodes") or []) and (gs_b.get("actionable_missing_episodes") or []):
+            reason_code = "gap_partial_queued"
+        elif gs_b.get("has_unsearched_new_gap"):
+            reason_code = "gap_new_unsearched"
+        else:
+            reason_code = "gap_todo"
+    elif best_cat == "archive":
+        if st_b == "period_ready":
+            reason_code = "archive_period_ready"
+        elif is_complementary_group:
+            reason_code = "archive_complementary"
+        elif arc_set:
+            reason_code = "archive_incremental"
+        else:
+            reason_code = "archive_full"
+    elif best_cat == "airing":
+        av_b = base_dict.get("airing_view") or b_ev_cov
+        if av_b.get("last_check_incomplete"):
+            reason_code = "airing_stale"
+        elif av_b.get("status") == "upcoming":
+            reason_code = "airing_upcoming"
+        elif av_b.get("today_scheduled_episodes"):
+            reason_code = "airing_today"
+        elif av_b.get("in_transit_episodes"):
+            reason_code = "airing_in_transit"
+        elif av_b.get("uncollected_aired_episodes"):
+            reason_code = "airing_uncollected"
+        elif av_b.get("total_unknown") or not av_b.get("schedule_verified"):
+            reason_code = "airing_unknown_schedule"
+        else:
+            reason_code = "airing_ok"
+    base_dict["card_reason_code"] = reason_code
 
     base_dict["is_held_for_task"] = bool(hold_info)
     base_dict["hold_info"] = hold_info
@@ -1165,7 +1355,7 @@ def _build_airing_view(
 
         if upc_cnt > 0:
             next_hint = f"（下一集 E{int(next_ep_num):02d} 预计 {next_air_date}）" if (next_ep_num and next_air_date) else ""
-            parts_txt.append(f"后续 {upc_cnt} 集待播（{upc_cnt} 集待播）{next_hint}")
+            parts_txt.append(f"后续 {upc_cnt} 集待播{next_hint}")
         elif b_ev.get("continuing_announcement") or undated_eps:
             parts_txt.append("后续播期待公布")
 

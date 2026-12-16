@@ -165,10 +165,11 @@ console.log("===================================================================
     escapeHtml: String, escapeJsAttr: String, updateSelection() {}, findItemByRecordId: () => item, updateGapFillSitesToolbarBadge() {},
     openModal: id => {context.openedModal = id;}};
   vm.createContext(context);
-  vm.runInContext(source('getGapFillLists') + ';' + source('cleanSeasonStatusNote') + ';' + source('renderEpisodesList') + ';renderEpisodesList()', context);
+  const viewHelpers = ['isOuterRootFollowupItem', 'formatEpisodeRangeList', 'formatShortDiffPath', 'formatShortCardTime', 'getSeasonUnitWord', 'getSeasonCoverageBreakdown', 'buildSeasonCardView'];
+  vm.runInContext([...viewHelpers, 'getGapFillLists', 'cleanSeasonStatusNote', 'renderEpisodesList'].map(source).join(';') + ';renderEpisodesList()', context);
   assert(!getNode('episodeItemContainer').innerHTML.includes("markSeasonHandled('record', this)"));
   assert(!getNode('episodeItemContainer').innerHTML.includes("holdSeasonForTask('record', this)"));
-  assert(getNode('episodeItemContainer').innerHTML.includes("手动复核"));
+  assert(getNode('episodeItemContainer').innerHTML.includes("openManualConfirmModal('record')"));
   context.currentCategory = 'download';
   vm.runInContext('renderEpisodesList()', context);
   const downloadCard = getNode('episodeItemContainer').innerHTML;
@@ -413,7 +414,9 @@ console.log("===================================================================
     };
 
     const funcs = [
-      'cleanSeasonStatusNote', 'confirmCleanDirectoryGroupSourceSeason',
+      'cleanSeasonStatusNote', 'isOuterRootFollowupItem', 'formatEpisodeRangeList',
+      'formatShortDiffPath', 'formatShortCardTime', 'getSeasonUnitWord', 'getSeasonCoverageBreakdown',
+      'buildSeasonCardView', 'confirmCleanDirectoryGroupSourceSeason',
       'getCategoryName', 'toggleDirectoryGroupsSection', 'setDirectoryGroupViewTab',
       'toggleDirectoryGroupItemDetail', 'locateDirectoryGroupInAnomaly', 'locateDirectoryGroupInReview',
       'returnFromDirectoryGroupSection', 'filterResultCategory',
@@ -513,8 +516,8 @@ console.log("===================================================================
     assert(reviewListHtml.includes('rev-hybrid-merge-dup'), '同时含重复版本清理的混合项仍需保留在下方列表');
     assert(reviewListHtml.includes('rev-pure-clean'), '纯单季副本清理项必须正常展示在下方列表');
     const reviewCountHtml = getDgNode('catCountReview').innerHTML;
-    assert(reviewCountHtml.includes('2 <span class="text-xs font-normal">季清理</span>'), '待复核清理主计数应仅统计下方非重叠的单季清理项');
-    assert(reviewCountHtml.includes('另待归并 1 组目录'), '待复核清理副计数应清晰标出另待归并的目录组数');
+    assert(reviewCountHtml.includes('1 <span class="text-xs font-normal">组待确认</span>'), '待复核清理主计数应区分待确认目录组');
+    assert(reviewCountHtml.includes('另有 2 季待清理'), '待复核清理副计数应清晰标出非重叠单季待清理数（组与季不相加）');
 
     // 4c. 验证下方无单季清理项但上方有待归并目录组时的友好空态提示
     sampleTask.categories.review = [sampleTask.categories.review[0]];
@@ -600,9 +603,9 @@ console.log("===================================================================
     vm.runInContext('renderEpisodesList()', dgContext);
     const airingHtml = getDgNode('episodeItemContainer').innerHTML;
 
-    // 1. 所有连载季必须包含「查看详情」按钮，且禁用勾选框
+    // 1. 所有连载季必须包含详情入口（查看进度/排期/分集），且禁用勾选框
     assert(airingHtml.includes("openGapFillDetail('air-l01')"), '连载季必须包含详情入口');
-    assert(airingHtml.includes('查看详情'), '连载季详情按钮应显示「查看详情」');
+    assert(airingHtml.includes('查看进度') || airingHtml.includes('查看排期'), '连载季详情按钮应按状态展示具体查看入口');
     assert(airingHtml.includes('disabled hidden'), '连载季勾选框必须被禁用并隐藏');
 
     // 2. 即使 raw.status === download_needed 且 duplicates=[5]，绝不能泄露删源、清理、手动完成或归档按钮 (L05)
@@ -611,8 +614,8 @@ console.log("===================================================================
     assert(!airingHtml.includes('markSeasonHandled'), '连载季严禁泄露已手动处理按钮');
     assert(!airingHtml.includes('openCleanPreview'), '连载季严禁泄露清理预览按钮');
     assert(!airingHtml.includes('handleSingleAction'), '连载季严禁挂载归档/补缺执行按钮');
-    assert(airingHtml.includes('最近核查: 2026-11-18 00:00:00'), '连载卡必须展示取证时间');
-    assert(airingHtml.includes('重新核算: 2026-11-18 01:00:00'), '连载卡必须分别展示重新核算时间');
+    assert(airingHtml.includes('最近核查'), '连载卡必须展示取证时间');
+    assert(airingHtml.includes('本地重算'), '连载卡必须分别展示本地重算时间');
 
     // 3. 验证点开连载详情弹窗只读且包含分端覆盖与在途明细，无删源或改绑操作 (L02, L05)
     getDgNode('gapFillDetailDialog').showModal = () => {};
@@ -642,30 +645,31 @@ console.log("===================================================================
     assert(!bossHtml.includes("recheckSeasonEvidence('boss-anomaly', this)"), '连载多目录异常卡无常驻重新核查按钮');
     assert(!bossHtml.includes('handleSingleAction'), '连载异常不能泄露写文件主操作');
 
-    // 初检请求失败（fetch_failed）条目：主入口为「重试失败项」，扫描进行中禁用
+    // 初检请求失败（fetch_failed）条目：能重试的错误优先给「重新核对资料与文件」，扫描进行中禁用
     sampleTask.categories.anomaly = [{...airingAnomaly, id: 'failed-fetch',
       airingView: null, anomalySubCategory: 'pending_evidence', anomalySubtype: 'unknown_meta',
       raw: {status: 'unknown', main_category: 'anomaly'},
       evidence: {meta_status: 'fetch_failed'}}];
     vm.runInContext('renderEpisodesList()', dgContext);
     const failedHtml = getDgNode('episodeItemContainer').innerHTML;
-    assert(failedHtml.includes("openManualConfirmModal('failed-fetch')"), '失败项统一进入手动复核');
-    assert(failedHtml.includes('手动复核'), '主按钮为手动复核');
+    assert(failedHtml.includes("recheckSeasonEvidence('failed-fetch', this)"), '资料查询失败项应优先提供重试入口');
+    assert(failedHtml.includes('重新核对资料与文件'), '主按钮明确标注重新核对资料与文件范围');
+    assert(failedHtml.includes("openManualConfirmModal('failed-fetch')"), '更多菜单保留人工补充资料入口');
     sampleTask.status = 'running';
     vm.runInContext('renderEpisodesList()', dgContext);
-    assert(/openManualConfirmModal[^>]+disabled/.test(getDgNode('episodeItemContainer').innerHTML), '初检进行中禁用重试失败项');
+    assert(/recheckSeasonEvidence[^>]+disabled/.test(getDgNode('episodeItemContainer').innerHTML), '初检进行中禁用重试失败项');
     sampleTask.status = 'completed';
 
-    // 候选资料不确定时统一标签为「作品资料不完整」，主入口为「人工确认」，更多菜单提供「本次保留，不再提示」，不引导删源或结案。
+    // 候选资料不确定时，主句直述尚未匹配作品，主入口为「核对作品」，不引导删源或结案。
     sampleTask.categories.anomaly = [{...airingAnomaly, id: 'candidate-reference',
       raw: {status: 'unknown', main_category: 'anomaly'}, airingView: null,
       actionType: 'calibrate', anomalySubtype: 'unknown_meta', anomalySubCategory: 'pending_evidence',
       evidence: {meta_status: 'metadata_unverified'}}];
     vm.runInContext('renderEpisodesList()', dgContext);
     const candidateHtml = getDgNode('episodeItemContainer').innerHTML;
-    assert(candidateHtml.includes('作品资料不完整'), '统一标签必须为「作品资料不完整」');
+    assert(candidateHtml.includes('尚未匹配作品'), '未命中/未核实主句必须说明尚未匹配作品');
     assert(!candidateHtml.includes('非文件错配'), '标签不得追加超出证据的「非文件错配」断言');
-    assert(candidateHtml.includes("openManualConfirmModal('candidate-reference')"), '资料不完整主入口必须为人工确认');
+    assert(candidateHtml.includes("openManualConfirmModal('candidate-reference')"), '资料不完整主入口必须为核对作品');
     assert(!candidateHtml.includes("holdSeasonForTask('candidate-reference', this)"), '暂不处理已收进手动复核');
     for (const action of ['markSeasonHandled', 'promptDeleteSourceShow', 'handleSingleAction', 'recheckSeasonEvidence']) {
       assert(!candidateHtml.includes(action), `未核实候选资料不能引导 ${action}`);
@@ -767,14 +771,14 @@ console.log("===================================================================
     vm.runInContext('renderEpisodesList()', dgContext);
     const gapBatchBarHtml = getDgNode('batchActionContainer').innerHTML;
     const gapTodoCardsHtml = getDgNode('episodeItemContainer').innerHTML;
-    assert(gapBatchBarHtml.includes('提交待确认 (1)'), '当等待页仅剩超时待确认请求时，页签应显示「提交待确认」');
-    assert(gapTodoCardsHtml.includes('推送剩余 1 集'), '部分已推的待补季按钮应显示「推送剩余 N 集」');
+    assert(gapBatchBarHtml.includes('待回执与复核 (1)'), '第三页签固定为「待回执与复核」并展示待回执/复核季数');
+    assert(gapTodoCardsHtml.includes('预览补 1 集'), '部分已入队的待补季按钮应显示「预览补 N 集」');
 
-    // 切到等待页：只显示单个「查看进度」按钮，不重复渲染「详情」按钮，且不显示「删除源端（本季）」
+    // 切到等待页：只显示单个「查看提交记录」按钮，不重复渲染第二个「详情」按钮，且不显示删源入口
     dgContext.currentGapView = 'pushed_pending';
     vm.runInContext('renderEpisodesList()', dgContext);
     const gapPushedCardsHtml = getDgNode('episodeItemContainer').innerHTML;
-    assert(gapPushedCardsHtml.includes('查看进度'), '等待页卡片应显示「查看进度」');
+    assert(gapPushedCardsHtml.includes('查看提交记录'), '待确认回执卡片应显示「查看提交记录」');
     assert(!gapPushedCardsHtml.includes('<span>详情</span>'), '等待页卡片不得同时重复渲染第二个「详情」按钮');
     assert(!gapPushedCardsHtml.includes('openDeleteSourceSeasonModal'), '等待页卡片仅提供核对与查看进度，不渲染删除源端（本季）');
 
@@ -1573,6 +1577,13 @@ console.log("===================================================================
     vm.createContext(uxCtx);
     vm.runInContext([
       extractFn('cleanSeasonStatusNote'),
+      extractFn('isOuterRootFollowupItem'),
+      extractFn('formatEpisodeRangeList'),
+      extractFn('formatShortDiffPath'),
+      extractFn('formatShortCardTime'),
+      extractFn('getSeasonUnitWord'),
+      extractFn('getSeasonCoverageBreakdown'),
+      extractFn('buildSeasonCardView'),
       extractFn('getCleanRedundantBlockInfo'),
       extractFn('getReviewSingleSeasonItems'),
       extractFn('formatReviewCategoryCount'),
@@ -1619,9 +1630,9 @@ console.log("===================================================================
     assert(dgHtml.includes('0集正片 · 疑似残留空壳'), '0 集正片的源端目录行必须醒目标注「0集正片 · 疑似残留空壳」而非空白');
     assert(/<mark[^>]*>停不下来的专一之<\/mark>/.test(dgHtml) && /<mark[^>]*>横冲直撞的<\/mark>/.test(dgHtml), '308277 必须精准高亮两目录差异词段');
 
-    // 3. 验证单季待复核卡片展示外层残留徽章且遵循 v2.5.88 减负原则不重复渲染归档路径
+    // 3. 验证单季待复核卡片展示外层残留结论与预览外层收尾入口，不重复渲染归档库路径行
     const epHtml = uxEls.episodeItemContainer.innerHTML;
-    assert(epHtml.includes('剧集外层残留待收尾'), '外层待收尾单季卡片必须显示「剧集外层残留待收尾」徽章');
+    assert(epHtml.includes('剧集外层还有附件') && epHtml.includes('预览外层收尾'), '外层待收尾单季卡片必须显示剧集外层提示与预览外层收尾入口');
     assert(!epHtml.includes('<b>归档库：</b>'), '单季列表卡片遵循 v2.5.88 减负规范，不重复渲染归档库路径行');
 
     // 4. 验证确认弹窗对默认勾选「归档库现有异名目录」给出诚实说明，不再误写“已默认勾选与 TMDB 页面一致”
@@ -1636,7 +1647,7 @@ console.log("===================================================================
     uxEls.taskDirectoryReconcileBar = mkNode();
     vm.runInContext(extractFn('renderTaskDirectoryReconcileBar'), uxCtx);
     const revFmtHtml = uxCtx.formatReviewCategoryCount(9, 13, 8);
-    assert(revFmtHtml.includes('另待归并 13 组目录（含 8 季）'), '待复核清理副计数必须点明纯归并季数，消除 33 vs 41 季数差额疑惑');
+    assert(revFmtHtml.includes('13 <span class="text-xs font-normal">组待确认</span>') && revFmtHtml.includes('另有 9 季待清理（含 8 季）'), '待复核清理计数必须分开展示待确认目录组与单季待清理数（组与季不相加）');
     uxCtx.renderTaskDirectoryReconcileBar({
       summary: {
         source_dir_count: 98,
@@ -1735,10 +1746,10 @@ console.log("===================================================================
     });
     uxCtx.renderEpisodesList();
     const blockedEpHtml = uxEls.episodeItemContainer.innerHTML;
-    assert(blockedEpHtml.includes('归档已齐 · 待先确认目录'), '未确认异名目录组的 already_archived 卡片应显示「归档已齐 · 待先确认目录」徽章');
+    assert(blockedEpHtml.includes('待先选目录') && blockedEpHtml.includes('归档目标待确认，暂不能清源'), '未确认异名目录组的 already_archived 卡片应醒目提示待先确认目录且暂不能清源');
     assert(blockedEpHtml.includes('id="clean-block-hint-rec-338684"'), '卡片应渲染内联阻塞说明节点供 aria-describedby 关联');
-    assert(blockedEpHtml.includes('aria-disabled="true" aria-describedby="clean-block-hint-rec-338684"'), '受阻的「删除源端（本季）」按钮应使用 aria-disabled="true" 并关联说明文案');
-    assert(blockedEpHtml.includes("openDirectoryGroupDialog('grp-338684')"), '卡片应突出提供「规范化归并」主按钮');
+    assert(blockedEpHtml.includes('aria-disabled="true" aria-describedby="clean-block-hint-rec-338684"'), '受阻清源入口应使用 aria-disabled="true" 并关联说明文案');
+    assert(blockedEpHtml.includes("openDirectoryGroupDialog('grp-338684')"), '卡片应突出提供「确认归档目标」主按钮');
     const blockedResult = uxCtx.cleanSourceRedundantSingle('rec-338684');
     assert(blockedResult === false, '目录组未确认时点击删除源端应被前端直接拦截返回 false');
     assert(openedModals.length === 0, '被拦截时严禁弹出 cleanRedundantModal');

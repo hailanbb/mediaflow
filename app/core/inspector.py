@@ -2525,7 +2525,7 @@ async def run_inspection(
                     aired_cnt = len(aired_eps_list)
                     upc_cnt = len(upcoming_eps_list)
                     if aired_cnt > 0 and not uncollected_aired:
-                        detail = f"已播 {aired_cnt} 集，已收齐（已收 {coll_aired_cnt} 集）；后续 {upc_cnt} 集待播（{upc_cnt} 集待播）。"
+                        detail = f"已播 {aired_cnt} 集，已收齐（已收 {coll_aired_cnt} 集）；后续 {upc_cnt} 集待播。"
                     elif aired_cnt > 0:
                         uncoll_txt = "、".join(f"E{e:02d}" for e in uncollected_aired[:6])
                         detail = f"已播 {aired_cnt} 集，已收 {coll_aired_cnt} 集（已播未见：{uncoll_txt}）；后续 {upc_cnt} 集待播。"
@@ -2790,9 +2790,51 @@ async def run_inspection(
             if isinstance(_ev_neodb_lookup, dict) and "neodb_lookup" not in _source_fusion_payload:
                 _source_fusion_payload["neodb_lookup"] = _ev_neodb_lookup
 
+            _neodb_lk_for_prov = _source_fusion_payload.get("neodb_lookup") if isinstance(_source_fusion_payload.get("neodb_lookup"), dict) else {}
+            _unit_kind = (
+                "period"
+                if (
+                    bool(segmented)
+                    or bool((period_evidence or {}).get("is_segmented"))
+                    or status in ("period_missing", "period_ready")
+                )
+                else "episode"
+            )
+            if _neodb_lk_for_prov.get("status") == "bridged_douban":
+                _total_ep_source = "douban_bridge"
+            elif _neodb_lk_for_prov.get("status") == "adopted" and _neodb_lk_for_prov.get("adopted_basis") in ("neodb_snapshot", "neodb_incomplete_patch"):
+                _total_ep_source = str(_neodb_lk_for_prov.get("adopted_basis"))
+            elif _source_fusion_payload.get("douban_id") and not info.get("tmdb_total"):
+                _total_ep_source = "douban"
+            elif mp_pack_ev and mp_pack_ev.get("count") and not info.get("tmdb_total"):
+                _total_ep_source = "mp_pack"
+            elif total_eps and (info.get("total") or info.get("tmdb_total")):
+                _total_ep_source = "tmdb"
+            else:
+                _total_ep_source = "unknown"
+            _identity_basis = (
+                "manual_mapping"
+                if active_mapping
+                else ("tmdb_binding" if (tmdb_id_num and bool(info.get("total") and not info.get("candidate_id"))) else "unverified")
+            )
+            _broadcast_basis = str(broadcast_evidence_payload.get("source") or ("schedule_verified" if broadcast_evidence_payload.get("schedule_verified") else "unknown"))
+            _last_ok_read_at = (
+                datetime.now().isoformat(timespec="seconds")
+                if status != "read_failed"
+                else ""
+            )
+
             evidence_payload = {
                 "meta_status": meta_status,
                 "metadata_binding_verified": bool(active_mapping or (info.get("total") and not info.get("candidate_id"))),
+                "unit_kind": _unit_kind,
+                "source_only_episodes": list(source_only_pos_eps),
+                "evidence_provenance": {
+                    "identity_basis": _identity_basis,
+                    "total_episodes_source": _total_ep_source,
+                    "broadcast_basis": _broadcast_basis,
+                    "last_successful_read_at": _last_ok_read_at,
+                },
                 "asset_fingerprint": asset_fp,
                 "source_total_conflict": source_total_conflict_info,
                 "source_fusion": _source_fusion_payload,
@@ -2898,6 +2940,14 @@ async def run_inspection(
                         if isinstance(identity_conflict, dict) and identity_conflict.get("blocking") and identity_conflict.get("kind") != "mixed_works":
                             identity_conflict = {**identity_conflict, "blocking": False, "resolved_by_manual_confirmation": True}
                         evidence_payload["meta_status"] = "manual_confirmed" if total_eps else "total_episodes_pending"
+                    _ev_prov = dict(evidence_payload.get("evidence_provenance") or {})
+                    if manual_conf.get("identity_confirmed") or manual_conf.get("confirmed_tmdb_id"):
+                        _ev_prov["identity_basis"] = "manual_confirmation"
+                    if manual_conf.get("confirmed_total_episodes"):
+                        _ev_prov["total_episodes_source"] = "manual_confirmation"
+                    if manual_conf.get("broadcast_status") in ("finished", "airing"):
+                        _ev_prov["broadcast_basis"] = "manual_confirmation"
+                    evidence_payload["evidence_provenance"] = _ev_prov
                     if manual_conf.get("broadcast_status") == "airing":
                         evidence_payload["broadcast_evidence"] = {
                             **broadcast_evidence_payload,
@@ -5041,6 +5091,8 @@ async def _fetch_seasons_via_neodb(
         neodb_same_tmdb = bool(primary_hit.get("same_tmdb")) or any(h.get("same_tmdb") and h.get("episode_count") == neodb_ep for h in hits)
         neodb_year = primary_hit.get("year") or next((h["year"] for h in hits if h.get("year")), "")
         neodb_release = primary_hit.get("release_date") or next((h["release_date"] for h in hits if h.get("release_date")), "")
+        neodb_year_from_other = bool(not primary_hit.get("year") and neodb_year)
+        neodb_release_from_other = bool(not primary_hit.get("release_date") and neodb_release)
 
         lookup_rec = {
             "status": "not_found",
@@ -5049,7 +5101,14 @@ async def _fetch_seasons_via_neodb(
             "neodb_url": primary_hit["neodb_url"],
             "display_title": primary_hit["display_title"],
             "episode_count": neodb_ep,
+            "neodb_snapshot_episode_count": neodb_ep,
+            "primary_total_before": tmdb_total,
             "season_year": neodb_year,
+            "release_date": neodb_release,
+            "field_provenance": {
+                "year_from_other_hit": neodb_year_from_other,
+                "release_date_from_other_hit": neodb_release_from_other,
+            },
             "discovered_douban_id": discovered_douban_id,
             "adopted_basis": "none",
             "reason": "",
@@ -5108,6 +5167,7 @@ async def _fetch_seasons_via_neodb(
                 lookup_rec["status"] = "bridged_douban"
                 lookup_rec["adopted_basis"] = "douban_bridge"
                 lookup_rec["episode_count"] = db_tot_val
+                lookup_rec["douban_verified_episode_count"] = db_tot_val
                 lookup_rec["reason"] = f"通过 NeoDB 反查豆瓣 {discovered_douban_id} 并核验本季 {db_tot_val} 集资料"
                 fusion["neodb_lookup"] = lookup_rec
                 merged["source_fusion"] = fusion
@@ -5138,6 +5198,9 @@ async def _fetch_seasons_via_neodb(
                         "source": "neodb_archive",
                         "fetched_at": checked_at,
                         "date_precision": "day" if re.fullmatch(r"\d{4}-\d{2}-\d{2}", neodb_release) else "year",
+                        "inferred_finished": True,
+                        "inferred_date": neodb_release or neodb_year,
+                        "inference_method": "archive_date_over_180d",
                         "missing_evidence_reason": "",
                     }
                 else:

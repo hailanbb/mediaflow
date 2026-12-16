@@ -24,7 +24,9 @@ const ctx = {console:{error:(...args)=>errors.push(args),warn(){}}, escapeHtml:e
   loadTasks:async()=>{},selectTask:async()=>{},
 };
 vm.createContext(ctx);
-for(const name of ['getGapFillLists','gapFillCountLabel','renderEpisodesList','switchGapFillTab',
+for(const name of ['isOuterRootFollowupItem','formatEpisodeRangeList','formatShortDiffPath',
+  'formatShortCardTime','getSeasonUnitWord','getSeasonCoverageBreakdown','buildSeasonCardView',
+  'getGapFillLists','gapFillCountLabel','renderEpisodesList','switchGapFillTab',
   'handleGapFillTabKeydown','updateSelection','renderBatchDiscardPreview','renderBatchDiscardResult',
   'updateBatchDiscardConsent','openBatchDiscardPreview','executeBatchDiscard','checkAppVersion']) {
   const match = html.match(new RegExp('(async )?function '+name+'\\([^]*?\\n    \\}'));
@@ -43,7 +45,7 @@ assert.equal(ctx.getGapFillLists(ctx.taskList[0]).todo.length,4);
 assert.equal(ctx.getGapFillLists(ctx.taskList[0]).no_resource.length,1);
 const countLabel = ctx.gapFillCountLabel(5,1,1);
 const countText = countLabel.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
-assert.equal(countText, '4 季待搜索 1 季无合格资源 1 季待回执');
+assert.equal(countText, '4 季可搜索 1 季无合格资源 1 季待回执与复核');
 assert(ctx.gapFillCountLabel(5,1,null).includes('待加载'));
 for(const [tab,filter,want,absent] of [
  ['todo','all','作品未搜','作品无源'],['todo','unsearched','作品中止','作品故障'],
@@ -55,7 +57,7 @@ for(const [tab,filter,want,absent] of [
  assert(!node('episodeItemContainer').innerHTML.includes(absent));
  if(tab==='no_resource') {
    assert(node('batchActionContainer').innerHTML.includes('batchDiscardButton'));
-   assert(node('episodeItemContainer').innerHTML.includes('删除源端（本季）'));
+   assert(node('episodeItemContainer').innerHTML.includes('放弃补缺并预览删源'));
  } else if(tab==='pushed_pending') assert(!node('episodeItemContainer').innerHTML.includes('openDeleteSourceSeasonModal'));
 }
 ctx.currentGapView='todo';
@@ -93,7 +95,7 @@ assert(!ctx.renderBatchDiscardPreview(data).includes('<img>'));
  ctx.currentGapView='pushed_pending';ctx.currentCategory='download';errors=[];ctx.renderEpisodesList();
  assert.equal(errors.length,0,JSON.stringify(errors));
  const pendingHtml=node('episodeItemContainer').innerHTML;
- assert(pendingHtml.includes('补缺后待复核'));
+ assert(pendingHtml.includes('待复核') && pendingHtml.includes('补后核查未完成'));
  assert(pendingHtml.includes('&lt;img&gt;'));
  assert(!pendingHtml.includes('openDeleteSourceSeasonModal'));
  assert(!pendingHtml.includes('batchDiscardButton'));

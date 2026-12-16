@@ -21,6 +21,8 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.35 剧集卡片信息与交互优化后端结构化字段与零漂移验收 (V03/V04/V06/V07)", "cmd": [sys.executable, "tests/test_v2635_season_card_backend.py"], "type": "python"},
+    {"name": "v2.6.35 剧集卡片统一视图模型、五模块/订阅/整理/资源与交互验收 (V01-V10)", "cmd": ["node", "tests/test_v2635_season_card_view_ui.js"], "type": "node"},
     {"name": "v2.6.33 NeoDB 按需跨源 ID 桥接与季集快照兜底验收 (N01-N06)", "cmd": [sys.executable, "tests/test_neodb_fallback.py"], "type": "python"},
     {"name": "CD2 读接口指数退避/连接池重置与初检末尾瞬断目录自动串行补扫回归", "cmd": [sys.executable, "tests/test_cd2_transient_retry.py"], "type": "python"},
     {"name": "v2.6.31 订阅、补缺、清理、状态与恢复回归", "cmd": [sys.executable, "tests/test_v2631.py"], "type": "python"},

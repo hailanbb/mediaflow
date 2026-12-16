@@ -526,7 +526,7 @@ class TestV2617TransferRepairArchiveAndStorage500(unittest.IsolatedAsyncioTestCa
         html = (Path(__file__).resolve().parents[1] / "frontend" / "index.html").read_text(encoding="utf-8")
         for marker in (
             "function showToast(",
-            "归档库已入库(结案)",
+            "归档库已有合格目标",
             "一键整理全部就绪",
             "立即核验全部",
             "一键退回空闲项",

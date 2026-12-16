@@ -405,10 +405,10 @@ class TestV2588AnomalyAndCrossArchive(unittest.IsolatedAsyncioTestCase):
         html = (Path(__file__).resolve().parent.parent / "frontend" / "index.html").read_text(encoding="utf-8")
         # 1. 剧集卡片区域不再渲染冗余的 归档目标：item.pathB
         card_slice_start = html.index("const assocRecs = item.associatedRecords || [];")
-        card_slice_end = html.index("openGapFillDetail('${item.id}')")
+        card_slice_end = html.index("</article>`;", card_slice_start)
         card_template = html[card_slice_start:card_slice_end]
         self.assertNotIn("归档目标：", card_template)
-        self.assertIn("<b>源端：</b>", card_template)
+        self.assertIn("源端：", card_template)
 
         # 2. 详情弹窗包含可点击的 TMDB 剧集页与季页外链
         detail_start = html.index("function openGapFillDetail(recordId)")

@@ -16,7 +16,7 @@ assert.match(html, /dialog:modal\s*\{\s*overscroll-behavior:\s*contain;/);
 assert.match(html, /dialog::backdrop\s*\{[^}]*overflow:\s*hidden;[^}]*overscroll-behavior:\s*contain;/);
 assert.match(html, /季已归档，外层待收尾/);
 assert.match(html, /同ID目录嵌套/);
-assert.match(html, /真实顶层：/);
+assert.match(html, /外层 .*→ 内层/);
 assert.match(html, /嵌套内层：/);
 assert.match(html, /待办为 0 不代表网盘已清空/);
 

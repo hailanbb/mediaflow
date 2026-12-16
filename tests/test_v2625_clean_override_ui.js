@@ -13,8 +13,8 @@ assert(html.includes('id="cleanStrategyConsistency"'), '缺少 consistency_first
 assert(html.includes('id="cleanStrategyQuality"'), '缺少 quality_first 单选框');
 assert(html.includes('id="cleanPreviewStatusLive" role="status" aria-live="polite"'), '缺少清理预览 live status 播报区');
 assert(html.includes('<dialog id="overflowSpecialDialog" closedby="any" aria-labelledby="overflowSpecialTitle"'), '缺少原生 overflowSpecialDialog');
-assert(html.includes("refreshModifiedSeason('${escapeJsAttr(item.id)}', this)"), '待复核清理卡片缺少重新核查目录按钮');
-assert(html.includes('重新核查本季目录'), '详情弹窗缺少重新核查本季目录按钮');
+assert(html.includes("refreshModifiedSeason('${safeId}', this)"), '待复核清理卡片缺少刷新本季文件按钮');
+assert(html.includes('刷新本季文件'), '详情弹窗缺少刷新本季文件按钮');
 
 // 2. 提取前端清理预览与手工干预函数并在沙箱中验证交互行为
 const scriptBlocks = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)].map(m => m[1]);
