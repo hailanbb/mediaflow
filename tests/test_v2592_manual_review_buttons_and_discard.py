@@ -297,8 +297,8 @@ class TestV2592ManualReviewButtonsAndDiscard(unittest.IsolatedAsyncioTestCase):
         html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
         self.assertIn('id="mcDeleteSourceBtn"', html)
         self.assertIn('onclick="openDeleteSourceFromManualConfirm()"', html)
-        self.assertIn("删除源端", html)
-        self.assertIn("预览文件并物理删除本季源目录", html)
+        self.assertIn("预览删源", html)
+        self.assertIn("先预览文件清单，二次确认后删除源目录", html)
         self.assertIn("hover:shadow-md hover:-translate-y-0.5", html)
 
         js_script = r"""

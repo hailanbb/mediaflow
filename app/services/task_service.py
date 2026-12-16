@@ -380,8 +380,11 @@ async def execute_inspection(
                     if not isinstance(prev_ev, dict):
                         prev_ev = {}
                     prev_b_ev = dict((prev_ev.get("broadcast_evidence") or {}) if isinstance(prev_ev, dict) else {})
+                    from app.core.season_classifier import is_airing_protected as _is_airing_protected_ts
                     if ev_d.get("meta_status") == "fetch_failed" and (
-                        prev_r.status == "airing" or prev_b_ev.get("status") in ("airing", "upcoming")
+                        prev_r.status == "airing"
+                        or prev_b_ev.get("status") in ("airing", "upcoming")
+                        or _is_airing_protected_ts(prev_r)
                     ):
                         upc_sched = list(prev_b_ev.get("upcoming_schedule") or [])
                         all_expired = bool(upc_sched) and all(
@@ -394,6 +397,17 @@ async def execute_inspection(
                             diag.status_detail = "证据待决 · 安全保留：本次核查未完成且上次排期已失效，需重新初检核实最新播期。"
                             prev_b_ev["status"] = "evidence_pending"
                             prev_b_ev["last_check_incomplete"] = True
+                            ev_d["meta_status"] = "ok"
+                            ev_d["broadcast_evidence"] = prev_b_ev
+                            diag.evidence = ev_d
+                        elif prev_b_ev.get("status") == "evidence_pending" or prev_r.status == "period_review":
+                            # 排期待更新观察记录在拉取失败时保留原 evidence_pending 与 last_aired_on，不升级为已验证播期也不降级成可归档
+                            diag.status = "period_review"
+                            diag.season_finished = False
+                            diag.total_episodes = prev_r.total_episodes
+                            prev_b_ev["last_check_incomplete"] = True
+                            prev_b_ev["last_check_error"] = diag.status_detail
+                            diag.status_detail = "本次核查未完成，沿用上次排期观察记录。"
                             ev_d["meta_status"] = "ok"
                             ev_d["broadcast_evidence"] = prev_b_ev
                             diag.evidence = ev_d

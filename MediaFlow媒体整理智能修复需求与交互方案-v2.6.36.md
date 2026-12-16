@@ -1,6 +1,19 @@
-# MediaFlow「媒体整理修复」智能诊断、自动修复需求与交互方案 v2.6.31
+# MediaFlow「媒体整理修复」智能诊断、自动修复需求与交互方案 v2.6.36
 
-> **当前基线**　MediaFlow v2.6.31 · 2026-12-12。本文先说明当前行为，再保留原有业务规则与历史案例。相同场景以当前版本说明为准。
+> **当前基线**　MediaFlow v2.6.36 · 2026-12-17。本文先说明当前行为，再保留原有业务规则与历史案例。相同场景以当前版本说明为准。
+
+## v2.6.36 离散集号防误连、已解决原报错折叠入历史与双端 CD2 目录直达（2026-12-17）
+
+- **离散集号精准分列与当前阻塞置顶**　升级 `openRepairDetailModal` 与关联卡片展示：离散待修集号统一经由 `formatEpisodeRangeList` 按真实连续段拆分（如 `E01、E03` 绝不误连为含 `E02` 的 `E01-E03`）；未解决条目优先置顶呈现当前阻断原因与操作指引，`plan_hash` 等底层技术标识收纳至记录明细区，不干扰首屏判断。
+- **已解决条目历史原报错折叠与 CD2 直达目录**　对于已结案（`resolved`）条目，历史原始失败报错 `raw_error` 默认收纳进原生 `<details>历史原报错记录（已解决）</details>`，避免将已解决记录误读为当前仍报错；详情弹窗同步保留源目录与目标目录 CD2 一键直达与一键复制。
+
+| 验收 | 操作与预期 |
+|---|---|
+| R34 | 仅含 `E01` 与 `E03` 的整理修复记录明确显示为 `E01、E03`（`E02` 不被误计入范围）；`resolved` 记录的原报错默认折叠于历史区，详情提供源/目标 CD2 直达。 |
+
+关联测试见 [v2.6.36 前端关联模块契约](tests/test_v2636_cards_and_direct_links_ui.js) 和 [已解决补刮与清除回归](tests/test_transfer_repair_resolved_auto_scrape_and_cleanup.py)。升级与恢复步骤见 [恢复手册](RECOVERY.md)。
+
+---
 
 ## 已解决后的补刮与历史去重
 
@@ -520,7 +533,7 @@ flowchart TD
 
 ## 13. 资料与适用边界
 
-- 本地关联现行方案：[剧集订阅清理](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.31.md)、[电影订阅清理](MediaFlow电影订阅智能清理需求与交互方案-v2.6.31.md)、[资源下载](MediaFlow资源下载需求与交互方案-v2.6.31.md)、[异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.32.md)、[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.31.md)、[缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.31.md)、[连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.31.md)、[齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.34.md)、[综艺分段识别](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)。
+- 本地关联现行方案：[剧集订阅清理](MediaFlow剧集订阅智能清理需求与交互方案-v2.6.36.md)、[电影订阅清理](MediaFlow电影订阅智能清理需求与交互方案-v2.6.31.md)、[资源下载](MediaFlow资源下载需求与交互方案-v2.6.36.md)、[异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.36.md)、[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.36.md)、[缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.36.md)、[连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.36.md)、[齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.36.md)、[综艺分段识别](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)。
 - 上游 MoviePilot `v2.15.6` 源码依据：
   - [整理 API (`transfer.py`)](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/api/endpoints/transfer.py)
   - [整理 Schema (`schemas/transfer.py`)](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/schemas/transfer.py)

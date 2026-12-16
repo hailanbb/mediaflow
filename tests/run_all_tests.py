@@ -21,6 +21,8 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.36 综艺排期观察分流、多源集数、跨模块守卫与异步分层复核验收 (A01-A08/B01-B05/C01-C04/D03/D09)", "cmd": [sys.executable, "tests/test_v2636_variety_routing_and_recheck.py"], "type": "python"},
+    {"name": "v2.6.36 剧集卡片平铺操作、9 主题内联子卡、双端直达与关联模块验收 (B01-B06/C04/D01-D07)", "cmd": ["node", "tests/test_v2636_cards_and_direct_links_ui.js"], "type": "node"},
     {"name": "v2.6.35 剧集卡片信息与交互优化后端结构化字段与零漂移验收 (V03/V04/V06/V07)", "cmd": [sys.executable, "tests/test_v2635_season_card_backend.py"], "type": "python"},
     {"name": "v2.6.35 剧集卡片统一视图模型、五模块/订阅/整理/资源与交互验收 (V01-V10)", "cmd": ["node", "tests/test_v2635_season_card_view_ui.js"], "type": "node"},
     {"name": "v2.6.33 NeoDB 按需跨源 ID 桥接与季集快照兜底验收 (N01-N06)", "cmd": [sys.executable, "tests/test_neodb_fallback.py"], "type": "python"},

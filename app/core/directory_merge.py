@@ -2018,7 +2018,8 @@ async def execute_directory_merge(
                     b_ev_meta["uncollected_aired_episodes"] = sorted(set(aired_list) - set(combined_cov))
                 t_ev["broadcast_evidence"] = b_ev_meta
 
-            if eff_tot > 0 and target_rec.status in ("download_needed", "archive_ready", "review_needed") and not (isinstance(t_conf, dict) and t_conf.get("blocking")):
+            from app.core.season_classifier import is_airing_protected as _is_airing_protected_dm
+            if eff_tot > 0 and target_rec.status in ("download_needed", "archive_ready", "review_needed") and not (isinstance(t_conf, dict) and t_conf.get("blocking")) and not _is_airing_protected_dm(target_rec):
                 if target_rec.season_finished:
                     new_missing = [ep for ep in range(1, eff_tot + 1) if ep not in set(combined_cov)]
                     target_rec.missing_episodes_json = json.dumps(new_missing)

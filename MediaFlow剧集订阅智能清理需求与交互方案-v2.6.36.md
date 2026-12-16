@@ -1,6 +1,19 @@
-# MediaFlow「订阅清理」剧集智能治理需求与交互方案 v2.6.31
+# MediaFlow「订阅清理」剧集智能治理需求与交互方案 v2.6.36
 
-> **当前基线**　MediaFlow v2.6.31 · 2026-12-12。本文先说明当前行为，再保留原有业务规则与历史案例。相同场景以当前版本说明为准。
+> **当前基线**　MediaFlow v2.6.36 · 2026-12-17。本文先说明当前行为，再保留原有业务规则与历史案例。相同场景以当前版本说明为准。
+
+## v2.6.36 全路径 CD2 直达复制与筛查全集号展开核查（2026-12-17）
+
+- **CD2 实盘路径全部可打开与可复制（超 3 条就地展开）**　升级 `_renderSubCd2PathsHtml`：订阅卡片命中多个源端/归档 CD2 路径（如 `5` 个目录）时，不再仅限前 3 条支持复制或截断隐藏；前 3 条直接渲染 CD2 一键直达与一键复制按钮，超出 3 条的全部路径收录在紧邻的原生 `<details>` 展开面板中且同样支持逐条直达与复制，确保任意路径均可核查。
+- **批量站点筛查结果全量缺集/覆盖编号可查（超 8 集可展开）**　升级 `renderSubBatchAuditResults`：离散集号统一经由 `formatEpisodeRangeList` 清晰格式化（绝不把离散编号拼成含缺失集的连续区间），超过 8 个编号时不再永久省略，支持原地展开查全全部目标与覆盖集号；同时延续区分「仅退订，保留文件」与「退订并清理源端」操作影响边界。
+
+| 验收 | 操作与预期 |
+|---|---|
+| T11 | 订阅命中 5 个 CD2 路径、11 个待补缺号时，全部 5 条路径均可直达与复制（后 2 条可展开），全部 11 个离散编号均可展开核查，无静默截断。 |
+
+关联测试见 [v2.6.36 卡片与关联模块前端契约](tests/test_v2636_cards_and_direct_links_ui.js) 和 [跨模块回归](tests/test_v2631.py)。升级与恢复步骤见 [恢复手册](RECOVERY.md)。
+
+---
 
 ## 先确认作品和季，再决定是否删源
 
@@ -448,6 +461,6 @@ DoubanRank 的公开实现通过标题加豆瓣 ID 组成同步历史键，因�
 ## 11. 核查依据与文档关联
 
 - 本地实现与页面依据：[订阅诊断引擎](app/core/subscription_cleaner.py)、[CD2 实盘索引](app/services/subscription_cd2_index.py)、[订阅统一采集与补缺服务](app/services/subscription_governance_service.py)、[订阅操作服务](app/services/subscription_service.py)、[MoviePilot 接口](app/api/moviepilot.py)、[MP 客户端](app/clients/moviepilot.py)、[前端页面](frontend/index.html)、[专项测试](tests/test_v2563_subscription_governance.py)。
-- 相邻需求及历史设计：[电影订阅智能清理方案](MediaFlow电影订阅智能清理需求与交互方案-v2.6.31.md)、[资源下载方案](MediaFlow资源下载需求与交互方案-v2.6.31.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.31.md)、[订阅与综艺改进](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)、[连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.31.md)、[缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.31.md)、[异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.32.md)。
+- 相邻需求及历史设计：[电影订阅智能清理方案](MediaFlow电影订阅智能清理需求与交互方案-v2.6.31.md)、[资源下载方案](MediaFlow资源下载需求与交互方案-v2.6.36.md)、[媒体整理智能修复方案](MediaFlow媒体整理智能修复需求与交互方案-v2.6.36.md)、[订阅与综艺改进](MediaFlow综艺分段识别与订阅清理改进方案-2026-11-10.md)、[连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.36.md)、[缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.36.md)、[异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.36.md)。
 - 上游版本依据：[v2.15.6 订阅模型](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/db/models/subscribe.py)、[响应计数与写入字段](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/schemas/subscribe.py)、[订阅执行与完成](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/chain/subscribe.py)、[订阅 API](https://github.com/jxxghp/MoviePilot/blob/v2.15.6/app/api/endpoints/subscribe.py)。
 - 来源插件与开源参考：[DoubanRank 实现](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/plugins.v2/doubanrank/__init__.py)、[PlayletCategory 短剧分类参考](https://github.com/jxxghp/MoviePilot-Plugins)、[v2 插件清单](https://github.com/jxxghp/MoviePilot-Plugins/blob/main/package.v2.json)。

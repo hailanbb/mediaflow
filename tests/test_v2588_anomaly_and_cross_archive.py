@@ -410,13 +410,13 @@ class TestV2588AnomalyAndCrossArchive(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("归档目标：", card_template)
         self.assertIn("源端：", card_template)
 
-        # 2. 详情弹窗包含可点击的 TMDB 剧集页与季页外链
-        detail_start = html.index("function openGapFillDetail(recordId)")
+        # 2. 详情弹窗与主题子卡包含可点击的 TMDB 剧集页与季页外链
+        detail_start = html.index("function renderSeasonTopicPanelHtml(")
         detail_end = html.index("function openSeasonMappingModal(recordId)")
         detail_fn = html[detail_start:detail_end]
         self.assertIn("https://www.themoviedb.org/tv/${rawTmdbStr}", detail_fn)
         self.assertIn("${tmdbShowUrl}/season/${seasonNumInt}", detail_fn)
-        self.assertIn("查看剧集", detail_fn)
+        self.assertIn("查看 TMDB", detail_fn)
 
 
 if __name__ == "__main__":

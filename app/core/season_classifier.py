@@ -21,9 +21,13 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime, timedelta, timezone
 import json
+import os
 import re
 from typing import Any, Sequence
+
+BIZ_TZ = timezone(timedelta(hours=8))
 
 # 导航与汇总展示统一顺序 (G21)
 MODULE_DISPLAY_ORDER: tuple[str, ...] = ("review", "anomaly", "download", "archive", "airing")
@@ -99,10 +103,407 @@ def get_record_field(rec: Any, field_name: str, default: Any = None) -> Any:
     return getattr(rec, field_name, default)
 
 
+def _extract_last_aired_on(b_ev: dict[str, Any], evidence: dict[str, Any]) -> tuple[str, dict[str, str]]:
+    """仅从本季有效正片的已知播出日期提取 last_aired_on，绝不使用 fetched_at、剧名年份或文件 mtime。"""
+    aired_dates: dict[str, str] = {}
+    raw_map = b_ev.get("aired_date_by_ep")
+    if isinstance(raw_map, dict):
+        for k, v in raw_map.items():
+            s = str(v or "").strip()[:10]
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s) and str(k).isdigit() and int(k) > 0:
+                aired_dates[str(int(k))] = s
+    if not aired_dates:
+        raw_brief = evidence.get("raw_episodes_brief") or b_ev.get("raw_episodes_brief") or []
+        aired_set = {int(x) for x in (b_ev.get("aired_episodes") or []) if str(x).isdigit() and int(x) > 0}
+        if isinstance(raw_brief, list):
+            for ep in raw_brief:
+                if not isinstance(ep, dict):
+                    continue
+                ep_no = ep.get("episode_number")
+                ad = str(ep.get("air_date") or "").strip()[:10]
+                if not (isinstance(ep_no, int) and ep_no > 0 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", ad)):
+                    continue
+                if aired_set and ep_no not in aired_set:
+                    continue
+                aired_dates[str(ep_no)] = ad
+    explicit = str(b_ev.get("last_aired_on") or "").strip()[:10]
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", explicit):
+        return explicit, aired_dates
+    if aired_dates:
+        return max(aired_dates.values()), aired_dates
+    return "", aired_dates
+
+
+def evaluate_airing_schedule_watch(
+    rec: Any,
+    evidence: dict[str, Any] | None = None,
+    conflict: dict[str, Any] | None = None,
+    *,
+    today_biz: date | None = None,
+) -> dict[str, Any]:
+    """评估「连载留源 · 排期待更新 (airing_schedule_watch)」观察条件与边界（v2.6.36 Section 3.3 / A01-A08）。
+
+    核心红线：
+    - 仅以业务时区 (UTC+8) 自然日对照本季有效正片 last_aired_on 计算，不因反复点击核对重算起算日；
+    - 必须具备连续正片前缀 1..k、未知只在尾部、所有已知已播均已被 source ∪ verified_archive 实物覆盖（仅 Emby 索引不计实物）；
+    - 0–28 天直接进入观察；29–90 天须具备同季开播佐证（季年份匹配 / 至少 2 个有日期连续前缀或连续标题分段 / 续播声明）；
+    - 超 90 天、日期异常、中间有洞、分段残缺、未解决来源差异、读取截断/失败或归属冲突绝不自动进入观察；
+    - 可通过环境变量 MF_DISABLE_SCHEDULE_WATCH=1 安全回退到异常待核实。
+    """
+    if os.environ.get("MF_DISABLE_SCHEDULE_WATCH") == "1":
+        return {"active": False, "rejected_reason": "disabled_by_config"}
+
+    status = str(get_record_field(rec, "status") or "")
+    if status in TERMINAL_STATUSES or status in (
+        "read_failed", "correction_incomplete", "partial_archived", "archive_unverified",
+        "unknown", "identity_review", "already_archived", "archive_ready", "period_ready",
+        "download_needed", "period_missing",
+    ):
+        return {"active": False, "rejected_reason": f"status_{status or 'empty'}"}
+
+    ev = evidence if isinstance(evidence, dict) else _safe_json(
+        get_record_field(rec, "evidence_json") or get_record_field(rec, "evidence"), {}
+    )
+    if not isinstance(ev, dict):
+        ev = {}
+    conf = conflict if isinstance(conflict, dict) else _safe_json(
+        get_record_field(rec, "conflict_json") or get_record_field(rec, "conflict"), {}
+    )
+    if not isinstance(conf, dict):
+        conf = {}
+
+    if conf.get("blocking"):
+        return {"active": False, "rejected_reason": "blocking_conflict"}
+    if ev.get("metadata_binding_verified") is False:
+        return {"active": False, "rejected_reason": "unverified_binding"}
+    meta_st = str(ev.get("meta_status") or ev.get("metadata_status") or "")
+    if meta_st in ANOMALY_META_STATUSES:
+        return {"active": False, "rejected_reason": f"meta_{meta_st}"}
+
+    mc = ev.get("manual_confirmation") or {}
+    if isinstance(mc, dict):
+        if (mc.get("contradiction") or {}).get("has_contradiction"):
+            return {"active": False, "rejected_reason": "manual_contradiction"}
+        if mc.get("broadcast_status") in ("finished", "airing"):
+            return {"active": False, "rejected_reason": "manual_broadcast_explicit"}
+
+    b_ev = ev.get("broadcast_evidence") or {}
+    if not isinstance(b_ev, dict):
+        return {"active": False, "rejected_reason": "no_broadcast_evidence"}
+
+    if b_ev.get("schedule_fetch_truncated") or ev.get("last_remote_recheck_error"):
+        return {"active": False, "rejected_reason": "fetch_truncated_or_failed"}
+
+    b_status = str(b_ev.get("status") or "")
+    partial_listing = bool(b_ev.get("partial_listing"))
+    # 明确已播毕、明确待首播或有明确未来/今日排期的，走已有明确分支
+    if b_status == "finished" or b_status == "upcoming":
+        return {"active": False, "rejected_reason": f"explicit_{b_status}"}
+    upcoming_eps = sorted({int(x) for x in (b_ev.get("upcoming_episodes") or []) if str(x).isdigit() and int(x) > 0})
+    today_eps = sorted({int(x) for x in (b_ev.get("today_scheduled_episodes") or []) if str(x).isdigit() and int(x) > 0})
+    if upcoming_eps or today_eps:
+        return {"active": False, "rejected_reason": "has_explicit_future_or_today_schedule"}
+    if b_status not in ("evidence_pending", "") and not partial_listing and status != "period_review":
+        return {"active": False, "rejected_reason": f"b_status_{b_status}"}
+
+    # 存在未解决的来源总数差异或分段残缺或超范围集时不进入观察
+    st_conf = ev.get("source_total_conflict") or {}
+    if isinstance(st_conf, dict) and st_conf and (st_conf.get("tmdb_total") or st_conf.get("douban_total")):
+        return {"active": False, "rejected_reason": "unresolved_source_total_conflict"}
+    seg_int = ev.get("segment_integrity") or {}
+    if isinstance(seg_int, dict) and seg_int.get("incomplete_episodes"):
+        return {"active": False, "rejected_reason": "incomplete_segments"}
+    if (ev.get("period_evidence") or {}).get("is_segmented") and status == "period_review":
+        # 综艺分段本身缺段时不误归入排期观察
+        if (ev.get("period_evidence") or {}).get("incomplete_periods"):
+            return {"active": False, "rejected_reason": "incomplete_periods"}
+
+    aired_eps = sorted({int(x) for x in (b_ev.get("aired_episodes") or []) if str(x).isdigit() and int(x) > 0})
+    undated_eps = sorted({int(x) for x in (b_ev.get("undated_episodes") or []) if str(x).isdigit() and int(x) > 0})
+    if not aired_eps:
+        return {"active": False, "rejected_reason": "no_dated_regular_episodes"}
+    if not undated_eps and not partial_listing:
+        return {"active": False, "rejected_reason": "no_undated_tail"}
+
+    # 必须是连续正片前缀 1..k 且未知只在尾部 (> k)
+    k = len(aired_eps)
+    if aired_eps != list(range(1, k + 1)):
+        return {"active": False, "rejected_reason": "aired_prefix_has_hole"}
+    if undated_eps and min(undated_eps) <= k:
+        return {"active": False, "rejected_reason": "undated_not_tail_only"}
+
+    total_eps = get_record_field(rec, "total_episodes")
+    if total_eps and int(total_eps) > 0 and not undated_eps and partial_listing and k < int(total_eps):
+        undated_eps = list(range(k + 1, int(total_eps) + 1))
+
+    # 物理覆盖核验：仅 source ∪ verified_archive 计入实物覆盖，禁止仅靠 Emby 索引放行
+    dual_arc = (ev.get("dual_archive_info") or {}) if isinstance(ev.get("dual_archive_info"), dict) else {}
+    arc_set = {int(x) for x in (dual_arc.get("archived_episodes") or b_ev.get("archived_episodes") or []) if str(x).isdigit() and int(x) > 0}
+    raw_src = ev.get("source_only_episodes")
+    if not isinstance(raw_src, list):
+        raw_src = b_ev.get("source_episodes")
+    if isinstance(raw_src, list):
+        src_set = {int(x) for x in raw_src if str(x).isdigit() and int(x) > 0}
+    else:
+        rec_raw = _safe_json(
+            get_record_field(rec, "recognized_episodes_json") or get_record_field(rec, "recognized_episodes"), []
+        )
+        emby_only = {
+            int(x) for x in ((ev.get("mediaserver_check") or {}).get("season_episodes") or [])
+            if str(x).isdigit() and int(x) > 0
+        }
+        loc_cnt = int(get_record_field(rec, "local_episode_count") or 0)
+        rec_pos = {int(x) for x in rec_raw if str(x).isdigit() and int(x) > 0}
+        if loc_cnt == 0 and not arc_set and emby_only:
+            src_set = set()
+        else:
+            src_set = rec_pos - (emby_only - arc_set if loc_cnt == 0 else set())
+    emby_set_all = {
+        int(x) for x in ((ev.get("mediaserver_check") or {}).get("season_episodes") or [])
+        if str(x).isdigit() and int(x) > 0
+    } if (isinstance(ev.get("mediaserver_check"), dict) and ev["mediaserver_check"].get("trusted_match") is not False) else set()
+    phys_cov = src_set | arc_set
+    emby_only_eps = sorted(emby_set_all - phys_cov)
+    if not phys_cov:
+        return {"active": False, "rejected_reason": "no_physical_coverage", "emby_only_episodes": emby_only_eps}
+    if not set(aired_eps) <= phys_cov:
+        return {
+            "active": False,
+            "rejected_reason": "known_aired_not_physically_covered",
+            "physical_covered_episodes": sorted(phys_cov),
+            "emby_only_episodes": emby_only_eps,
+        }
+    if total_eps and int(total_eps) > 0 and max(phys_cov) > int(total_eps):
+        return {"active": False, "rejected_reason": "overflow_beyond_total"}
+
+    last_aired_on, aired_dates_map = _extract_last_aired_on(b_ev, ev)
+    if not last_aired_on:
+        return {"active": False, "rejected_reason": "missing_last_aired_on"}
+
+    try:
+        last_dt = date.fromisoformat(last_aired_on)
+    except Exception:
+        return {"active": False, "rejected_reason": "invalid_last_aired_on"}
+
+    ref_today = today_biz or datetime.now(BIZ_TZ).date()
+    days_elapsed = (ref_today - last_dt).days
+    if days_elapsed < 0:
+        return {"active": False, "rejected_reason": "future_last_aired_anomaly"}
+    if days_elapsed > 90:
+        return {
+            "active": False,
+            "rejected_reason": "stale_over_90d",
+            "last_aired_on": last_aired_on,
+            "days_since_last_aired": days_elapsed,
+        }
+
+    corroboration = ""
+    if days_elapsed <= 28:
+        tier = "fresh_0_28d"
+        corroboration = "最近有日期正片在 28 天观察窗口内"
+    else:
+        # 29-90 天需要同季开播依据：季年份相符，或 >=2 个有日期连续前缀/连续标题，或明确续播声明
+        season_year = str(b_ev.get("season_year") or ev.get("season_year") or "").strip()[:4]
+        ep_titles = b_ev.get("episode_titles") or ev.get("episode_titles") or {}
+        has_season_year_match = bool(season_year and season_year == last_aired_on[:4])
+        has_multi_dated_prefix = len(aired_eps) >= 2 and (len(aired_dates_map) >= 2 or len(ep_titles) >= 2)
+        has_cont = bool(b_ev.get("continuing_announcement"))
+        if not (has_season_year_match or has_multi_dated_prefix or has_cont):
+            return {
+                "active": False,
+                "rejected_reason": "insufficient_same_season_corroboration",
+                "last_aired_on": last_aired_on,
+                "days_since_last_aired": days_elapsed,
+            }
+        tier = "watch_29_90d"
+        if has_season_year_match and has_multi_dated_prefix:
+            corroboration = f"季年份 ({season_year}) 与首播一致且前 {k} 个编号连续有日期"
+        elif has_season_year_match:
+            corroboration = f"本季年份 ({season_year}) 与已知播出日期相符"
+        elif has_cont:
+            corroboration = "存在已确认本季续播声明"
+        else:
+            corroboration = f"前 {k} 个编号连续有日期"
+
+    return {
+        "active": True,
+        "tier": tier,
+        "last_aired_on": last_aired_on,
+        "days_since_last_aired": days_elapsed,
+        "known_aired_episodes": aired_eps,
+        "undated_episodes": undated_eps,
+        "undated_tail_episodes": undated_eps,
+        "physical_covered_episodes": sorted(phys_cov),
+        "emby_only_episodes": emby_only_eps,
+        "partial_listing": partial_listing,
+        "corroboration": corroboration,
+        "next_check_hint": "下次初检将再核对",
+    }
+
+
+def build_counts_by_source(rec: Any, evidence: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """按 Section 5.3 / 9.1 构建不覆盖原数的多来源计数列表与采用决策摘要。"""
+    ev = evidence if isinstance(evidence, dict) else {}
+    st_conf = (ev.get("source_total_conflict") or {}) if isinstance(ev.get("source_total_conflict"), dict) else {}
+    sf = (ev.get("source_fusion") or {}) if isinstance(ev.get("source_fusion"), dict) else {}
+    neodb_lk = (sf.get("neodb_lookup") or {}) if isinstance(sf.get("neodb_lookup"), dict) else {}
+    m_conf = (ev.get("manual_confirmation") or {}) if isinstance(ev.get("manual_confirmation"), dict) else {}
+    p_ev = (ev.get("period_evidence") or {}) if isinstance(ev.get("period_evidence"), dict) else {}
+    mp_pack = (ev.get("mp_pack_evidence") or sf.get("mp_season_pack") or {}) if isinstance(ev.get("mp_pack_evidence") or sf.get("mp_season_pack"), dict) else {}
+    prov = (ev.get("evidence_provenance") or {}) if isinstance(ev.get("evidence_provenance"), dict) else {}
+
+    final_total = get_record_field(rec, "total_episodes")
+    final_total_int = int(final_total) if (final_total is not None and str(final_total).isdigit() and int(final_total) > 0) else None
+    is_segmented = bool(p_ev.get("is_segmented") or ev.get("unit_kind") == "period" or str(get_record_field(rec, "status") or "") in ("period_missing", "period_ready"))
+    unit_kind = "period" if is_segmented else "episode"
+    tmdb_id = str(get_record_field(rec, "tmdb_id") or (ev.get("matched_work") or {}).get("tmdb_id") or "").strip()
+    season_num = get_record_field(rec, "season_number")
+
+    sources: list[dict[str, Any]] = []
+    # 1. TMDB 原始收录数（绝不用最终业务值覆盖原数）
+    raw_tmdb_val = (
+        st_conf.get("tmdb_total")
+        or sf.get("tmdb_total")
+        or ev.get("tmdb_total")
+        or ev.get("raw_tmdb_total")
+        or (final_total_int if (
+            final_total_int
+            and prov.get("total_episodes_source") in ("tmdb", "")
+            and not is_segmented
+            and ev.get("metadata_binding_verified") is not False
+            and ev.get("meta_status") != "metadata_unverified"
+            and not (neodb_lk.get("status") == "adopted")
+            and not m_conf.get("confirmed_total_episodes")
+        ) else None)
+    )
+    if raw_tmdb_val is not None and str(raw_tmdb_val).isdigit() and int(raw_tmdb_val) > 0:
+        t_val = int(raw_tmdb_val)
+        sources.append({
+            "provider": "tmdb",
+            "label": f"TMDB S{int(season_num):02d}" if (season_num is not None and str(season_num).isdigit()) else "TMDB",
+            "channel": "MoviePilot" if ev.get("episodes_from_mp") else "TMDB",
+            "id": tmdb_id,
+            "value": t_val,
+            "unit": "episode",
+            "adopted": bool(final_total_int == t_val and not is_segmented and prov.get("total_episodes_source") not in ("douban", "douban_bridge", "manual_confirmation", "neodb_snapshot", "neodb_incomplete_patch", "mp_pack")),
+            "role": "primary",
+            "reason": "按分段合为整期" if (is_segmented and final_total_int and final_total_int != t_val) else ("作为核对基准" if final_total_int == t_val else "原始季表收录"),
+        })
+
+    # 2. 豆瓣直接对照或经 NeoDB 桥接（不重复计两票）
+    db_val = st_conf.get("douban_total") or sf.get("douban_total") or (neodb_lk.get("douban_verified_episode_count") if neodb_lk.get("status") == "bridged_douban" else None)
+    db_id = str(st_conf.get("douban_id") or sf.get("douban_id") or neodb_lk.get("douban_id") or "").strip()
+    if db_val is not None and str(db_val).isdigit() and int(db_val) > 0:
+        d_int = int(db_val)
+        via_neodb = bool(neodb_lk.get("status") == "bridged_douban" or prov.get("total_episodes_source") == "douban_bridge")
+        sources.append({
+            "provider": "douban",
+            "label": f"豆瓣 · {db_id}" if db_id else "豆瓣",
+            "channel": "NeoDB 桥接豆瓣" if via_neodb else "豆瓣对照",
+            "id": db_id,
+            "value": d_int,
+            "unit": "episode",
+            "bound": bool(sf.get("douban_bound") or ev.get("douban_bound")),
+            "checked_at": str((sf.get("douban_lookup") or {}).get("checked_at") or ""),
+            "adopted": bool(prov.get("total_episodes_source") in ("douban", "douban_bridge") or (st_conf and st_conf.get("effective_total") == d_int and st_conf.get("tmdb_total") != d_int)),
+            "role": "bridged_reference" if via_neodb else "reference",
+            "reason": "经 NeoDB 找到条目并核验" if via_neodb else ("已采用作对照基准" if (st_conf and st_conf.get("effective_total") == d_int and st_conf.get("tmdb_total") != d_int) else "同季对照条目"),
+        })
+
+    # 3. NeoDB 独立季集快照或补全（bridged_douban 不重复列第二票）
+    if neodb_lk and neodb_lk.get("status") in ("adopted", "reference_only") and neodb_lk.get("episode_count"):
+        n_int = int(neodb_lk["episode_count"])
+        sources.append({
+            "provider": "neodb",
+            "label": "NeoDB 快照",
+            "channel": "NeoDB",
+            "id": str(neodb_lk.get("neodb_uuid") or neodb_lk.get("neodb_url") or ""),
+            "value": n_int,
+            "unit": "episode",
+            "checked_at": str(neodb_lk.get("checked_at") or ""),
+            "adopted": bool(neodb_lk.get("status") == "adopted"),
+            "role": "adopted_fallback" if neodb_lk.get("status") == "adopted" else "reference_only",
+            "reason": "主源缺数/残缺兜底采用" if neodb_lk.get("status") == "adopted" else "仅供参考（未覆写主源）",
+        })
+
+    # 4. 站点整季包参考
+    if mp_pack and mp_pack.get("count"):
+        p_int = int(mp_pack["count"])
+        sources.append({
+            "provider": "mp_pack",
+            "label": f"站点整季包 ({mp_pack.get('site') or 'PT'})",
+            "channel": "MoviePilot 资源检索",
+            "id": "",
+            "value": p_int,
+            "unit": "period" if str(mp_pack.get("unit") or "") == "期" else "episode",
+            "adopted": bool(prov.get("total_episodes_source") == "mp_pack"),
+            "role": "reference",
+            "reason": str(mp_pack.get("sample") or "站点整季包标题参考"),
+        })
+
+    # 5. 人工确认
+    if m_conf and m_conf.get("confirmed_total_episodes"):
+        mc_int = int(m_conf["confirmed_total_episodes"])
+        sources.append({
+            "provider": "manual",
+            "label": "人工确认",
+            "channel": "人工复核",
+            "id": "",
+            "value": mc_int,
+            "unit": unit_kind,
+            "checked_at": str(m_conf.get("confirmed_at") or ""),
+            "adopted": True,
+            "role": "manual_override",
+            "reason": str(m_conf.get("note") or "用户人工确认本季总数"),
+        })
+
+    # 构建 count_decision（严格区分对比编号总数与折算后业务总数）
+    raw_tmdb_int = int(raw_tmdb_val) if (raw_tmdb_val is not None and str(raw_tmdb_val).isdigit() and int(raw_tmdb_val) > 0) else None
+    comp_total = int(st_conf.get("effective_total")) if (st_conf.get("effective_total") and str(st_conf.get("effective_total")).isdigit()) else (raw_tmdb_int if (is_segmented and raw_tmdb_int) else final_total_int)
+    mapping_rule = ""
+    if is_segmented and raw_tmdb_int and final_total_int and raw_tmdb_int != final_total_int:
+        mapping_rule = f"TMDB 列 {raw_tmdb_int} 集，按分段合为 {final_total_int} 期"
+    elif st_conf and st_conf.get("tail_basis"):
+        mapping_rule = str(st_conf.get("tail_basis"))
+    elif prov.get("total_episodes_source") == "manual_confirmation":
+        mapping_rule = f"按人工确认 {final_total_int} {'期' if unit_kind == 'period' else '集'}核对"
+    elif prov.get("total_episodes_source") in ("douban", "douban_bridge"):
+        mapping_rule = f"按豆瓣核验 {final_total_int} 集核对"
+    elif prov.get("total_episodes_source") in ("neodb_snapshot", "neodb_incomplete_patch"):
+        mapping_rule = f"按 NeoDB 快照 {final_total_int} 集核对"
+    elif final_total_int and not sources:
+        mapping_rule = f"历史记录为 {final_total_int}，原始来源未保留"
+
+    disputed = list(st_conf.get("disputed_tail_episodes") or []) if isinstance(st_conf, dict) else []
+    deferred = list(disputed) if (isinstance(st_conf, dict) and st_conf.get("tail_deferred")) else []
+    count_decision = {
+        "comparison_total": comp_total,
+        "business_total": final_total_int,
+        "unit": unit_kind,
+        "mapping_rule": mapping_rule,
+        "disputed_episodes": disputed,
+        "deferred_episodes": deferred,
+        "has_source_conflict": bool(
+            (st_conf and st_conf.get("tmdb_total") and st_conf.get("douban_total") and int(st_conf["tmdb_total"]) != int(st_conf["douban_total"]))
+            or len({(s["provider"], s["value"]) for s in sources if s["provider"] in ("tmdb", "douban", "neodb") and s.get("value")}) > 1
+            and len({s["value"] for s in sources if s["provider"] in ("tmdb", "douban", "neodb") and s.get("value")}) > 1
+        ),
+    }
+    return sources, count_decision
+
+
 def is_airing_protected(rec: Any) -> bool:
     evidence = _safe_json(get_record_field(rec, "evidence_json") or get_record_field(rec, "evidence"), {})
-    b_status = str((evidence.get("broadcast_evidence") or {}).get("status") or "")
-    return get_record_field(rec, "status") == "airing" or b_status in ("airing", "upcoming")
+    b_ev = (evidence.get("broadcast_evidence") or {}) if isinstance(evidence, dict) else {}
+    b_status = str(b_ev.get("status") or "")
+    if get_record_field(rec, "status") == "airing" or b_status in ("airing", "upcoming"):
+        return True
+    if os.environ.get("MF_DISABLE_SCHEDULE_WATCH") != "1":
+        if isinstance(b_ev.get("schedule_watch"), dict) and b_ev["schedule_watch"].get("active"):
+            return True
+        if evaluate_airing_schedule_watch(rec, evidence).get("active"):
+            return True
+    return False
 
 
 def _is_distinct_retained_valid(evidence: dict[str, Any]) -> bool:
@@ -161,18 +562,19 @@ def _predict_post_review_category(rec: Any, evidence: dict[str, Any]) -> str:
     total_eps = get_record_field(rec, "total_episodes")
     season_finished = get_record_field(rec, "season_finished")
 
+    watch_info = evaluate_airing_schedule_watch(rec, evidence, conflict)
     if (
         conflict.get("blocking")
         or meta_status in ANOMALY_META_STATUSES
-        or status in ANOMALY_STATUSES
-        or b_status == "evidence_pending"
-        or evidence.get("schedule_evidence_pending")
+        or (status in ANOMALY_STATUSES and not (status == "period_review" and watch_info.get("active")))
+        or ((b_status == "evidence_pending" or evidence.get("schedule_evidence_pending")) and not watch_info.get("active"))
     ):
         return "anomaly"
     status_detail_txt = str(get_record_field(rec, "status_detail") or "")
     if (
         status == "airing"
         or b_status in ("airing", "upcoming")
+        or watch_info.get("active")
         or is_airing_protected(rec)
         or (season_finished is False and ("连载" in status_detail_txt or "待首播" in status_detail_txt))
     ):
@@ -271,13 +673,16 @@ def classify_single_record(
         if has_cleanable_dups or (status == "review_needed" and not distinct_retained and "can_clean" not in rp_preview):
             return "review", "clean"
 
-    # 2. 异常剧集 (anomaly) 判定
+    # 2. 异常剧集 (anomaly) 判定（先检查是否满足「连载留源 · 排期待更新」观察条件）
+    watch_info = evaluate_airing_schedule_watch(rec, evidence, conflict)
     is_anomaly = False
     action_type = "inspect_info"
 
     if has_blocking_identity:
         is_anomaly = True
         action_type = "correction_resume" if status == "correction_incomplete" else "inspect_info"
+    elif status == "period_review" and watch_info.get("active"):
+        return "airing", "skip"
     elif status in ANOMALY_STATUSES:
         is_anomaly = True
         if status == "unknown":
@@ -289,18 +694,21 @@ def classify_single_record(
     elif meta_status in ANOMALY_META_STATUSES:
         is_anomaly = True
         action_type = "retry_failed" if meta_status in ("fetch_failed", "query_failed") else "inspect_info"
-    elif b_status == "evidence_pending" or evidence.get("schedule_evidence_pending") or b_ev.get("heuristic_180d_blocked"):
+    elif (b_status == "evidence_pending" or evidence.get("schedule_evidence_pending") or b_ev.get("heuristic_180d_blocked")):
+        if watch_info.get("active") or (status == "airing" and b_ev.get("partial_listing") and bool((evidence.get("period_evidence") or {}).get("is_segmented"))):
+            return "airing", "skip"
         is_anomaly = True
         action_type = "verify_broadcast"
 
     if is_anomaly:
         return "anomaly", action_type
 
-    # 3. 连载留源 (airing) 判定（播期判断在下载资格之前，且仅限已确认连载/待播，不将未知播期显示为连载）
+    # 3. 连载留源 (airing) 判定（播期判断在下载资格之前，且仅限已确认连载/待播或合格排期待更新观察）
     status_detail_txt = str(get_record_field(rec, "status_detail") or "")
     if (
         status == "airing"
         or b_status in ("airing", "upcoming")
+        or watch_info.get("active")
         or is_airing_protected(rec)
         or (season_finished is False and ("连载" in status_detail_txt or "待首播" in status_detail_txt))
     ):
@@ -376,6 +784,7 @@ def _empty_work_counts() -> dict[str, int]:
         "download_pushed": 0,
         "download_no_resource": 0,
         "airing": 0,
+        "airing_schedule_watch": 0,
         "anomaly": 0,
         "anomaly_decision": 0,
         "anomaly_cleanable": 0,
@@ -979,6 +1388,17 @@ def materialize_work_season_group(
         base_dict["cross_dir_gap_diff"] = cross_dir_gap_diff
 
     # 统一稳定原因编码（严格与 main_category / view_bucket 一致，仅用于展示层）
+    counts_by_source, count_decision = build_counts_by_source(base_dict, ev_b)
+    watch_info_b = evaluate_airing_schedule_watch(base_dict, ev_b, conf_b)
+    if watch_info_b.get("active"):
+        base_dict["airing_protected"] = True
+    base_dict["counts_by_source"] = counts_by_source
+    base_dict["count_decision"] = count_decision
+    base_dict["schedule_watch"] = watch_info_b
+
+    seg_inc_b = ((ev_b.get("segment_integrity") or {}).get("incomplete_episodes") or {}) if isinstance(ev_b.get("segment_integrity"), dict) else {}
+    rel_ev_b = (ev_b.get("release_evidence") or {}) if isinstance(ev_b.get("release_evidence"), dict) else {}
+    secondary_reasons_b: list[str] = []
     reason_code = ""
     if hold_info:
         reason_code = "held_for_task"
@@ -1008,7 +1428,7 @@ def materialize_work_season_group(
             reason_code = "manual_contradiction"
         elif conf_b.get("blocking"):
             conf_kind_b = str(conf_b.get("kind") or "")
-            if conf_kind_b == "mixed_works" and (ev_b.get("release_evidence") or {}).get("explicit_file_tmdb_conflicts"):
+            if conf_kind_b == "mixed_works" and rel_ev_b.get("explicit_file_tmdb_conflicts"):
                 reason_code = "explicit_id_conflict"
             elif conf_kind_b in ("release_title_unverified", "ambiguous_title", "mixed_works"):
                 reason_code = "release_title_conflict"
@@ -1021,6 +1441,16 @@ def materialize_work_season_group(
         elif is_overflow_b:
             order_ev_b = (ev_b.get("tmdb_order_evidence") or {}) if isinstance(ev_b.get("tmdb_order_evidence"), dict) else {}
             reason_code = "order_offset" if order_ev_b.get("local_order_verdict") in ("tail_special", "dvd") else "episode_overflow"
+        elif (
+            (st_b == "archive_check" and not (emby_set and not arc_set) and (seg_inc_b or not rec_pos_set))
+            or (bool(seg_inc_b) and (not rec_pos_set or bool(ev_b.get("source_total_conflict"))))
+        ):
+            # 文件归属与分段完整性优先于单纯来源总数差异（S06 B01）
+            reason_code = "file_identity_and_segment_review"
+            if ev_b.get("source_total_conflict") or count_decision.get("has_source_conflict"):
+                secondary_reasons_b.append("source_total_conflict")
+            if not arc_set:
+                secondary_reasons_b.append("archive_not_located")
         elif ev_b.get("source_total_conflict"):
             reason_code = "source_total_conflict"
         elif meta_st_b in ("episodes_tba", "episodes_unannounced"):
@@ -1071,6 +1501,8 @@ def materialize_work_season_group(
         av_b = base_dict.get("airing_view") or b_ev_cov
         if av_b.get("last_check_incomplete"):
             reason_code = "airing_stale"
+        elif (av_b.get("schedule_watch") or {}).get("active") or watch_info_b.get("active"):
+            reason_code = "airing_schedule_watch"
         elif av_b.get("status") == "upcoming":
             reason_code = "airing_upcoming"
         elif av_b.get("today_scheduled_episodes"):
@@ -1084,6 +1516,35 @@ def materialize_work_season_group(
         else:
             reason_code = "airing_ok"
     base_dict["card_reason_code"] = reason_code
+    base_dict["secondary_reasons"] = secondary_reasons_b
+    _topic_by_reason = {
+        "airing_schedule_watch": "schedule",
+        "airing_upcoming": "schedule",
+        "airing_today": "schedule",
+        "airing_unknown_schedule": "schedule",
+        "airing_ok": "schedule",
+        "broadcast_evidence_pending": "schedule",
+        "file_identity_and_segment_review": "file",
+        "content_unrecognized": "file",
+        "variety_segment_incomplete": "file",
+        "duplicate_versions": "file",
+        "source_total_conflict": "counts",
+        "order_offset": "order",
+        "episode_overflow": "order",
+        "dir_group_pending": "paths",
+        "redundant_source": "paths",
+        "source_root_followup": "paths",
+        "emby_only_unlocated": "paths",
+        "correction_incomplete": "progress",
+        "partial_archived": "progress",
+        "archive_unverified": "paths",
+        "directory_read_failed": "last_check",
+        "airing_stale": "last_check",
+        "gap_in_flight": "progress",
+        "gap_receipt_unknown": "progress",
+        "post_review_pending": "progress",
+    }
+    base_dict["detail_topic"] = _topic_by_reason.get(reason_code, "episodes" if best_cat == "download" else ("paths" if best_cat == "archive" else "source"))
 
     base_dict["is_held_for_task"] = bool(hold_info)
     base_dict["hold_info"] = hold_info
@@ -1122,6 +1583,8 @@ def consolidate_seasons_to_work_records(
         is_pushed_pending = (best_cat == "download" and gap_state.get("view_bucket") == "pushed_pending")
 
         counts[best_cat] += 1
+        if best_cat == "airing" and base_dict.get("card_reason_code") == "airing_schedule_watch":
+            counts["airing_schedule_watch"] += 1
         if best_cat == "review" and any(act != "merge_directory" for act in review_actions):
             counts["review_clean"] += 1
         if is_pushed_pending:
@@ -1213,7 +1676,9 @@ def _build_airing_view(
     else:
         source_eps = sorted(source_eps_union)
 
-    covered_eps = sorted(set(source_eps) | set(archived_eps) | set(emby_eps))
+    physical_covered_eps = sorted(set(source_eps) | set(archived_eps))
+    emby_only_eps = sorted(set(emby_eps) - set(physical_covered_eps))
+    covered_eps = sorted(set(physical_covered_eps) | set(emby_eps))
 
     # 2. 正片重复与历史底层缺集提示 (L05)
     pos_duplicates = sorted({
@@ -1253,13 +1718,27 @@ def _build_airing_view(
         trailer_files = ["E00 先导片/特辑"]
 
     broadcast_status = str(b_ev.get("status") or ("upcoming" if (not aired_eps and upcoming_eps and not covered_eps) else "airing"))
-    has_explicit_schedule = bool(aired_eps or upcoming_eps or today_eps or broadcast_status == "upcoming")
+    schedule_watch = evaluate_airing_schedule_watch(base_dict, ev, base_dict.get("conflict") or {})
+    if not schedule_watch.get("active") and isinstance(b_ev.get("schedule_watch"), dict) and b_ev["schedule_watch"].get("active") and os.environ.get("MF_DISABLE_SCHEDULE_WATCH") != "1":
+        schedule_watch = dict(b_ev["schedule_watch"])
+    last_aired_on, aired_date_by_ep = _extract_last_aired_on(b_ev, ev)
+    if not last_aired_on and schedule_watch.get("last_aired_on"):
+        last_aired_on = str(schedule_watch.get("last_aired_on") or "")
+    has_partial_dates = bool(aired_eps or upcoming_eps or today_eps or broadcast_status == "upcoming")
+    # 严禁仅因 aired_eps 非空就把 evidence_pending 或 partial_listing 误标为整季排期已核实
+    schedule_verified_flag = bool(
+        (b_ev.get("schedule_verified") or (has_partial_dates and broadcast_status in ("airing", "upcoming")))
+        and broadcast_status not in ("evidence_pending", "unknown")
+        and not schedule_watch.get("active")
+        and not (partial_listing and not upcoming_eps and not today_eps and not b_ev.get("continuing_announcement"))
+    )
+    has_explicit_schedule = bool(has_partial_dates and not schedule_watch.get("active"))
 
-    if has_explicit_schedule:
-        collected_aired = sorted(set(aired_eps) & set(covered_eps))
-        uncollected_aired = sorted(set(aired_eps) - set(covered_eps))
+    if has_partial_dates:
+        collected_aired = sorted(set(aired_eps) & set(physical_covered_eps))
+        uncollected_aired = sorted(set(aired_eps) - set(physical_covered_eps))
     else:
-        collected_aired = list(covered_eps)
+        collected_aired = list(physical_covered_eps)
         uncollected_aired = []
 
     # 4. 在途下载对账：已入库集自动从在途集合移除 (L02)
@@ -1287,7 +1766,22 @@ def _build_airing_view(
     partial_period_notes = list(p_ev.get("partial_period_notes") or b_ev.get("partial_period_notes") or [])
     unit_word = "期" if is_segmented else "集"
 
-    if broadcast_status == "upcoming":
+    if schedule_watch.get("active"):
+        badge_text = "排期待更新"
+        known_cnt = len(aired_eps)
+        status_text = f"有日期 {known_cnt} 个编号已找到 · 后续排期待更新"
+        if total_eps and int(total_eps) > 0:
+            status_text = f"资料列 {total_eps} 个编号 · 有日期 {known_cnt} 个已找到 · 后续排期待更新"
+        und_cnt = len(undated_eps)
+        segs = [f"有播出日期的 {known_cnt} 个编号均已找到（源端 {len(source_eps)} · 归档 {len(archived_eps)}）"]
+        if und_cnt > 0:
+            segs.append(f"其余 {und_cnt} 个编号暂无日期，先留源观察，不补缺、不归档")
+        if last_aired_on:
+            segs.append(f"最近有日期 {last_aired_on}")
+        if b_ev.get("last_check_incomplete"):
+            segs.append("本次核查未完成，保留上次有效结论")
+        card_summary = "；".join(segs) + "。"
+    elif broadcast_status == "upcoming":
         badge_text = "待首播 · 正片尚未播出"
         total_label = f"共 {total_eps} {unit_word}" if not total_unknown else f"总{unit_word}数待公布"
         status_text = f"待首播 · 正片 0 {unit_word}（{total_label}）"
@@ -1384,12 +1878,20 @@ def _build_airing_view(
         "badge_text": badge_text,
         "status_text": status_text,
         "card_summary": card_summary,
-        "schedule_verified": has_explicit_schedule or bool(b_ev.get("schedule_verified")),
+        "schedule_verified": schedule_verified_flag,
+        "has_partial_dates": has_partial_dates,
+        "partial_listing": partial_listing,
+        "schedule_watch": schedule_watch,
+        "last_aired_on": last_aired_on,
+        "days_since_last_aired": schedule_watch.get("days_since_last_aired"),
+        "aired_date_by_ep": aired_date_by_ep,
+        "episode_titles": dict(b_ev.get("episode_titles") or ev.get("episode_titles") or {}),
+        "upcoming_schedule": list(b_ev.get("upcoming_schedule") or []),
         "source": b_ev.get("source") or "tmdb_episodes",
         "fetched_at": fetched_at,
         "last_recalculated_at": last_recalculated_at,
-        "date_precision": b_ev.get("date_precision") or ("day" if has_explicit_schedule else "none"),
-        "schedule_complete": bool(b_ev.get("schedule_complete", not partial_listing and not total_unknown)),
+        "date_precision": b_ev.get("date_precision") or ("day" if has_partial_dates else "none"),
+        "schedule_complete": bool(b_ev.get("schedule_complete", not partial_listing and not total_unknown and not undated_eps)),
         "total_unknown": total_unknown,
         "aired_episodes": aired_eps,
         "collected_aired_episodes": collected_aired,
@@ -1401,6 +1903,8 @@ def _build_airing_view(
         "source_episodes": source_eps,
         "archived_episodes": archived_eps,
         "emby_episodes": emby_eps,
+        "physical_covered_episodes": physical_covered_eps,
+        "emby_only_episodes": emby_only_eps,
         "covered_episodes": covered_eps,
         "duplicate_episodes": pos_duplicates,
         "cross_dir_overlap_episodes": cross_dir_overlap_eps,

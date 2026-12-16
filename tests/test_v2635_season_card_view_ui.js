@@ -139,6 +139,16 @@ const fnNames = [
   'getSeasonUnitWord',
   'getSeasonCoverageBreakdown',
   'buildSeasonCardView',
+  'formatShortCalendarDate',
+  'extractSeasonCountsBySource',
+  'resolveDetailTopicFromLabel',
+  'normalizeCd2DirPath',
+  'getCd2ParentDir',
+  'buildCd2WebUrl',
+  'isCd2SubpathOrEqual',
+  'resolveCd2SeasonJumpTargets',
+  'buildSeasonLocations',
+  'renderSeasonTopicPanelHtml',
   'getCleanRedundantBlockInfo',
   'formatReviewCategoryCount',
   'getGapFillLists',
@@ -248,7 +258,7 @@ assertCardAndDetailConsistent({
   headlineIncludes: '已收 12 集，尚不能确认播完',
   headlineNotIncludes: '期',
   explanationIncludes: 'E02–E12',
-  primaryLabel: '重新核对资料与文件',
+  primaryLabel: '核对本季',
   blockedIncludes: 'archive',
 });
 
@@ -262,7 +272,7 @@ assertCardAndDetailConsistent({
   reasonCode: 'directory_read_failed',
   headlineIncludes: '本次未能读取 S02，文件数未知',
   explanationIncludes: '上次核实为 8 集',
-  primaryLabel: '重试此目录',
+  primaryLabel: '重试读取',
   blockedIncludes: 'clean_redundant',
 });
 
@@ -427,7 +437,7 @@ assertCardAndDetailConsistent({
   name: 'R07 重复且缺集',
   reasonCode: 'duplicate_and_missing',
   headlineIncludes: 'E04 有多个版本，另缺 E07',
-  primaryLabel: '预览保留版本',
+  primaryLabel: '预览清理',
 });
 const r11Vm = ctx.buildSeasonCardView({
   id: 'case-r11', show: '外层剧', season: 'S01', mainCategory: 'review',

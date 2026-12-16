@@ -199,10 +199,10 @@ async def _resolve_discard_scope(db, rec, mp_cache=None) -> tuple[str, str]:
     if rec is None:
         reject("季记录已不存在")
     from app.core.inspector import _parse_season_number
-    from app.core.season_classifier import get_record_work_context
+    from app.core.season_classifier import get_record_work_context, is_airing_protected
     work = await get_record_work_context(db, rec)
-    if work.get("airing_protected"):
-        reject("本季受连载留源保护，暂不能删除源文件")
+    if work.get("airing_protected") or is_airing_protected(rec):
+        reject("本季受连载留源/排期待更新保护，暂不能删除源文件")
     if (work.get("gap_fill_state") or {}).get("review_pending"):
         reject("补缺后复核尚未完成，请先核对入库；暂不开放删除源端")
     main_cat = str(work.get("main_category") or "")

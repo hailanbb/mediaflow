@@ -169,7 +169,7 @@ console.log("===================================================================
   vm.runInContext([...viewHelpers, 'getGapFillLists', 'cleanSeasonStatusNote', 'renderEpisodesList'].map(source).join(';') + ';renderEpisodesList()', context);
   assert(!getNode('episodeItemContainer').innerHTML.includes("markSeasonHandled('record', this)"));
   assert(!getNode('episodeItemContainer').innerHTML.includes("holdSeasonForTask('record', this)"));
-  assert(getNode('episodeItemContainer').innerHTML.includes("openManualConfirmModal('record')"));
+  assert(getNode('episodeItemContainer').innerHTML.includes("openManualConfirmModal('record'"));
   context.currentCategory = 'download';
   vm.runInContext('renderEpisodesList()', context);
   const downloadCard = getNode('episodeItemContainer').innerHTML;
@@ -184,7 +184,7 @@ console.log("===================================================================
   vm.runInContext('renderEpisodesList()', context);
   const anomalyUnknownCard = getNode('episodeItemContainer').innerHTML;
   assert(!anomalyUnknownCard.includes("promptDeleteSourceShow('record')"), "异常剧集卡片必须移除整剧删除源端按钮！");
-  assert(anomalyUnknownCard.includes("openManualConfirmModal('record')"), "资料不完整异常项主入口必须为人工确认！");
+  assert(anomalyUnknownCard.includes("openManualConfirmModal('record'"), "资料不完整异常项主入口必须为人工确认！");
   vm.runInContext(source('promptDeleteSourceShow') + ";promptDeleteSourceShow('record')", context);
   assert.strictEqual(getNode('deleteSourceShowPath').textContent, '源端目标路径: /src/Show');
   assert.strictEqual(context.openedModal, 'deleteSourceShowModal');
@@ -603,8 +603,8 @@ console.log("===================================================================
     vm.runInContext('renderEpisodesList()', dgContext);
     const airingHtml = getDgNode('episodeItemContainer').innerHTML;
 
-    // 1. 所有连载季必须包含详情入口（查看进度/排期/分集），且禁用勾选框
-    assert(airingHtml.includes("openGapFillDetail('air-l01')"), '连载季必须包含详情入口');
+    // 1. 所有连载季必须包含详情/主题子卡入口（查看进度/排期/分集），且禁用勾选框
+    assert(airingHtml.includes("toggleSeasonSubpanel('air-l01'") || airingHtml.includes("openGapFillDetail('air-l01'"), '连载季必须包含详情入口');
     assert(airingHtml.includes('查看进度') || airingHtml.includes('查看排期'), '连载季详情按钮应按状态展示具体查看入口');
     assert(airingHtml.includes('disabled hidden'), '连载季勾选框必须被禁用并隐藏');
 
@@ -623,8 +623,8 @@ console.log("===================================================================
     const airingDetailHtml = getDgNode('gapFillDetailBody').innerHTML;
     assert(airingDetailHtml.includes('连载留源 · 季级播期与分端覆盖明细'), '详情必须渲染连载分端覆盖面板');
     assert(airingDetailHtml.includes('源端 6 集'), '详情必须准确显示源端 6 集');
-    assert(airingDetailHtml.includes('归档端 1 集'), '详情必须准确显示归档端 1 集');
-    assert(airingDetailHtml.includes('E06 已提交下载，等待入库'), '详情必须单列在途下载 E06');
+    assert(airingDetailHtml.includes('归档 1 集') || airingDetailHtml.includes('归档端 1 集'), '详情必须准确显示归档 1 集');
+    assert(airingDetailHtml.includes('在途下载') && airingDetailHtml.includes('E06'), '详情必须单列在途下载 E06');
     assert(!airingDetailHtml.includes('openDeleteSourceSeasonModal'), '连载详情弹窗严禁出现放弃并删除本季按钮');
     assert(!airingDetailHtml.includes('openSeasonMappingModal'), '连载详情弹窗严禁出现改绑映射按钮');
 
@@ -653,8 +653,8 @@ console.log("===================================================================
     vm.runInContext('renderEpisodesList()', dgContext);
     const failedHtml = getDgNode('episodeItemContainer').innerHTML;
     assert(failedHtml.includes("recheckSeasonEvidence('failed-fetch', this)"), '资料查询失败项应优先提供重试入口');
-    assert(failedHtml.includes('重新核对资料与文件'), '主按钮明确标注重新核对资料与文件范围');
-    assert(failedHtml.includes("openManualConfirmModal('failed-fetch')"), '更多菜单保留人工补充资料入口');
+    assert(failedHtml.includes('核对本季'), '主按钮明确标注核对本季');
+    assert(failedHtml.includes("openManualConfirmModal('failed-fetch'"), '平铺按钮保留人工确认入口');
     sampleTask.status = 'running';
     vm.runInContext('renderEpisodesList()', dgContext);
     assert(/recheckSeasonEvidence[^>]+disabled/.test(getDgNode('episodeItemContainer').innerHTML), '初检进行中禁用重试失败项');
@@ -669,7 +669,7 @@ console.log("===================================================================
     const candidateHtml = getDgNode('episodeItemContainer').innerHTML;
     assert(candidateHtml.includes('尚未匹配作品'), '未命中/未核实主句必须说明尚未匹配作品');
     assert(!candidateHtml.includes('非文件错配'), '标签不得追加超出证据的「非文件错配」断言');
-    assert(candidateHtml.includes("openManualConfirmModal('candidate-reference')"), '资料不完整主入口必须为核对作品');
+    assert(candidateHtml.includes("openManualConfirmModal('candidate-reference'"), '资料不完整主入口必须为人工确认');
     assert(!candidateHtml.includes("holdSeasonForTask('candidate-reference', this)"), '暂不处理已收进手动复核');
     for (const action of ['markSeasonHandled', 'promptDeleteSourceShow', 'handleSingleAction', 'recheckSeasonEvidence']) {
       assert(!candidateHtml.includes(action), `未核实候选资料不能引导 ${action}`);
@@ -1747,19 +1747,19 @@ console.log("===================================================================
     uxCtx.renderEpisodesList();
     const blockedEpHtml = uxEls.episodeItemContainer.innerHTML;
     assert(blockedEpHtml.includes('待先选目录') && blockedEpHtml.includes('归档目标待确认，暂不能清源'), '未确认异名目录组的 already_archived 卡片应醒目提示待先确认目录且暂不能清源');
-    assert(blockedEpHtml.includes('id="clean-block-hint-rec-338684"'), '卡片应渲染内联阻塞说明节点供 aria-describedby 关联');
-    assert(blockedEpHtml.includes('aria-disabled="true" aria-describedby="clean-block-hint-rec-338684"'), '受阻清源入口应使用 aria-disabled="true" 并关联说明文案');
+    assert(blockedEpHtml.includes('id="clean-block-hint-rec-338684"'), '卡片应渲染内联阻塞说明节点供关联提示');
+    assert(blockedEpHtml.includes('查看拦截原因') && !blockedEpHtml.includes("cleanSourceRedundantSingle('rec-338684')"), '受阻清源入口应替换为只读「查看拦截原因」，不挂可执行清源处理器');
     assert(blockedEpHtml.includes("openDirectoryGroupDialog('grp-338684')"), '卡片应突出提供「确认归档目标」主按钮');
     const blockedResult = uxCtx.cleanSourceRedundantSingle('rec-338684');
     assert(blockedResult === false, '目录组未确认时点击删除源端应被前端直接拦截返回 false');
     assert(openedModals.length === 0, '被拦截时严禁弹出 cleanRedundantModal');
     assert(toasts.length === 1 && toasts[0].msg.includes('规范化归并'), '被拦截时应通过非阻塞提示引导先完成规范化归并');
 
-    // 目录组确认后，卡片自动解锁「删除源端（本季）」并允许打开确认弹窗
+    // 目录组确认后，卡片自动解锁「预览清源」并允许打开确认弹窗
     uxTask.directoryGroups.find(g => g.id === 'grp-338684').status = 'confirmed';
     uxCtx.renderEpisodesList();
     const unblockedEpHtml = uxEls.episodeItemContainer.innerHTML;
-    assert(!unblockedEpHtml.includes('aria-disabled="true" aria-describedby="clean-block-hint-rec-338684"'), '目录组确认后「删除源端（本季）」按钮应自动解锁');
+    assert(!unblockedEpHtml.includes('查看拦截原因') && unblockedEpHtml.includes("cleanSourceRedundantSingle('rec-338684')"), '目录组确认后「预览清源」按钮应自动解锁');
     const okResult = uxCtx.cleanSourceRedundantSingle('rec-338684');
     assert(okResult === true && openedModals.includes('cleanRedundantModal'), '目录组确认后应允许正常打开清源确认弹窗');
     console.log('✓ 未确认同 ID 异名目录组清源按钮前端门禁与解锁契约测试通过');

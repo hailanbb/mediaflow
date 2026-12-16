@@ -1525,8 +1525,9 @@ async def preview_archive(
             }
 
             # 0. 终态门禁（不可强制）
-            if context.get("airing_protected") or work_cat == "airing" or rec.status == "airing":
-                item_plan["block_reason"] = "本季正在连载或待播，保留源文件"
+            from app.core.season_classifier import is_airing_protected as _is_airing_protected_arch
+            if context.get("airing_protected") or work_cat == "airing" or rec.status == "airing" or _is_airing_protected_arch(rec):
+                item_plan["block_reason"] = "本季处于连载留源或排期待更新保护，保留源文件"
                 item_plan["next_step"] = "stay_in_airing"
                 item_plan["summary_lines"] = [item_plan["block_reason"]]
                 blocked_ids.append(rec.id)
@@ -2338,8 +2339,9 @@ async def execute_archive(
             season_results.append(_make_receipt(rec, "blocked", err_msg, next_step=blocked_step))
             continue
 
-        if work_cat == "airing" or rec.status == "airing" or work_context.get("airing_protected"):
-            err_msg = f"{rec.show_name} S{rec.season_number:02d}: 当前作品季处于「连载留源」状态，安全拦截归档"
+        from app.core.season_classifier import is_airing_protected as _is_airing_protected_exec
+        if work_cat == "airing" or rec.status == "airing" or work_context.get("airing_protected") or _is_airing_protected_exec(rec):
+            err_msg = f"{rec.show_name} S{rec.season_number:02d}: 当前作品季处于「连载留源」或排期待更新保护状态，安全拦截归档"
             errors.append(err_msg)
             season_results.append(_make_receipt(rec, "blocked", err_msg, next_step="stay_in_airing"))
             continue
@@ -5029,7 +5031,13 @@ async def _clean_source_redundant_impl(
             source_season_path = rec.season_path
             show_path = rec.show_path
 
-            # 【P0-1 & P1-1: 物理安全门禁：状态、路径隔离、两端集号与独有附件覆盖核验】
+            # 【P0-1 & P1-1: 物理安全门禁：连载保护、状态、路径隔离、两端集号与独有附件覆盖核验】
+            from app.core.season_classifier import is_airing_protected as _is_airing_protected_clean
+            if _is_airing_protected_clean(rec):
+                err_msg = f"{rec.show_name} S{rec.season_number:02d}: 本季受连载留源/排期待更新保护，安全拦截源端清理！"
+                log.warning(err_msg)
+                errors.append(err_msg)
+                continue
             if rec.status not in {"already_archived", "cleaned_redundant"}:
                 err_msg = f"{rec.show_name} S{rec.season_number:02d}: 当前状态为 {rec.status}，非已归档状态，安全拦截源端删除！"
                 log.warning(err_msg)

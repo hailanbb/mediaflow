@@ -756,10 +756,27 @@ async def compute_season_gap_fill_view(
         and bool(searched)
     )
 
+    from app.core.season_classifier import is_airing_protected as _is_airing_protected
+    rec_conf_raw = _parse_json_safe(getattr(rec, "conflict_json", None), {})
+    rec_blocking_conf = bool(isinstance(rec_conf_raw, dict) and rec_conf_raw.get("blocking"))
+    rec_airing_prot = _is_airing_protected(rec)
+    submit_blocked_reason = ""
+    if pending_review:
+        submit_blocked_reason = "补缺后复核尚未完成，暂不能重新推送"
+    elif rec_airing_prot:
+        submit_blocked_reason = "本季处于连载留源保护，暂不开放补缺推送"
+    elif rec_blocking_conf:
+        submit_blocked_reason = "存在未解除的归属冲突，核实前暂不开放补缺"
+    elif not is_gap_season:
+        submit_blocked_reason = "本季当前归属或文件尚未核实，不按物理差集直接补缺"
+    submittable_missing = list(actionable_missing) if not submit_blocked_reason else []
+
     return {
         "identity_key": identity_key,
         "physical_missing_episodes": physical_missing,
         "actionable_missing_episodes": actionable_missing,
+        "submittable_missing_episodes": submittable_missing,
+        "submit_blocked_reason": submit_blocked_reason,
         "unsearched_episodes": unsearched_eps,
         "has_unsearched_new_gap": has_unsearched_new_gap,
         "pushed_episodes": pushed_sorted,

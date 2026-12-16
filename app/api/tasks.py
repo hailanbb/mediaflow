@@ -552,6 +552,15 @@ class _PendingRootSeasonView:
         return getattr(self.raw, name)
 
 
+def _format_utc_iso(dt: datetime | None) -> str | None:
+    """将数据库 UTC 时间规范化为带 +00:00 偏移的 ISO 字符串，避免 SQLite 丢弃 tzinfo 造成 8 小时显示漂移 (C04)。"""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat(timespec="seconds")
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+
+
 async def _serialize_season_record(
     db: AsyncSession, r: SeasonRecord, *, ledger: dict | None = None,
     preferences: dict[str, str] | None = None, task: Task | None = None,
@@ -567,7 +576,7 @@ async def _serialize_season_record(
     ev_obj = _safe_json(getattr(r, "evidence_json", None), {})
     ev_dict = ev_obj if isinstance(ev_obj, dict) else {}
     ev_prov = ev_dict.get("evidence_provenance") if isinstance(ev_dict.get("evidence_provenance"), dict) else {}
-    last_checked_iso = r.last_checked_at.isoformat() if getattr(r, "last_checked_at", None) else None
+    last_checked_iso = _format_utc_iso(getattr(r, "last_checked_at", None))
     last_ok_iso = str(ev_prov.get("last_successful_read_at") or "") or (
         last_checked_iso if r.status != "read_failed" else None
     )
@@ -781,6 +790,38 @@ async def get_task_seasons(
 class RecalculateRequest(BaseModel):
     record_ids: list[str] = []
     fetch_remote: bool = False
+    mode: Literal["standard", "files_only", "deep"] = "standard"
+
+
+def _build_cached_meta_from_record(rec: SeasonRecord) -> dict[str, Any]:
+    """从已有季记录构造 files_only 轻量核查可复用的元数据快照（不改原资料取证时间）。"""
+    ev = _safe_json(getattr(rec, "evidence_json", None), {})
+    if not isinstance(ev, dict):
+        ev = {}
+    b_ev = dict(ev.get("broadcast_evidence") or {}) if isinstance(ev.get("broadcast_evidence"), dict) else {}
+    sf = dict(ev.get("source_fusion") or {}) if isinstance(ev.get("source_fusion"), dict) else {}
+    info: dict[str, Any] = {
+        "total": rec.total_episodes,
+        "finished": bool(rec.season_finished) if rec.season_finished is not None else False,
+        "season_listed": bool(rec.total_episodes or b_ev),
+        "partial_listing": bool(b_ev.get("partial_listing")),
+        "broadcast_evidence": b_ev,
+        "source_fusion": sf,
+        "season_year": str(ev.get("season_year") or b_ev.get("season_year") or ""),
+        "episode_titles": dict(ev.get("episode_titles") or b_ev.get("episode_titles") or {}),
+        "raw_episodes_brief": list(ev.get("raw_episodes_brief") or []),
+        "tmdb_total": ev.get("tmdb_total") or sf.get("tmdb_total"),
+        "raw_tmdb_total": ev.get("raw_tmdb_total"),
+        "douban_total": ev.get("douban_total") or sf.get("douban_total"),
+        "douban_id": sf.get("douban_id"),
+        "bound": bool(ev.get("douban_bound") or sf.get("douban_bound")),
+        "episodes_from_mp": bool(ev.get("episodes_from_mp")),
+        "stale_cache_reused": False,
+        "reused_metadata_at": str((ev.get("evidence_provenance") or {}).get("last_successful_read_at") or _format_utc_iso(getattr(rec, "last_checked_at", None)) or ""),
+    }
+    if ev.get("mp_pack_evidence"):
+        info["mp_pack_evidence"] = dict(ev["mp_pack_evidence"])
+    return info
 
 
 async def _apply_in_place_recalculate(
@@ -788,6 +829,11 @@ async def _apply_in_place_recalculate(
     rec: SeasonRecord,
     *,
     fetch_remote: bool = False,
+    mode: str = "standard",
+    cd2_client=None,
+    mp_client=None,
+    tmdb_client=None,
+    timings_out: dict[str, Any] | None = None,
 ) -> bool:
     """只读重算单季状态（保留 record.id、不删除源/归档端文件、不修改 manually_handled）。"""
     if rec.status in ("manually_handled", "cleaned_redundant", "source_absent", "archived"):
@@ -833,9 +879,12 @@ async def _apply_in_place_recalculate(
             from app.core.inspector import run_inspection
 
             settings = get_settings()
-            cd2 = CloudDrive2Client()
-            mp = MoviePilotClient()
-            tmdb = TMDBClient()
+            owns_cd2 = cd2_client is None
+            owns_mp = mp_client is None
+            owns_tmdb = tmdb_client is None
+            cd2 = cd2_client or CloudDrive2Client()
+            mp = mp_client or MoviePilotClient()
+            tmdb = tmdb_client or TMDBClient()
             source_absent_closed = False
             try:
                 previous_conflict = _safe_json(rec.conflict_json, {})
@@ -849,17 +898,36 @@ async def _apply_in_place_recalculate(
                         current_evidence["last_remote_recheck_error"] = outcome.get("reason") or "补缺后复核未完成"
                     rec.evidence_json = json.dumps(current_evidence, ensure_ascii=False)
                     return bool(outcome.get("ok"))
-                res = await run_inspection(
-                    task_id=rec.task_id,
-                    source_path=rec.show_path,
-                    cd2_client=cd2,
-                    mp_client=mp,
-                    tmdb_client=tmdb,
-                    archive_root=settings.archive_root,
-                    global_source_root=settings.source_root,
-                    only_season_path=rec.season_path,
-                    db=db,
-                )
+                cached_meta_arg = None
+                if mode == "files_only" and (rec.total_episodes or _safe_json(rec.evidence_json, {}).get("broadcast_evidence")):
+                    cached_meta_arg = {int(rec.season_number): _build_cached_meta_from_record(rec)}
+                try:
+                    res = await run_inspection(
+                        task_id=rec.task_id,
+                        source_path=rec.show_path,
+                        cd2_client=cd2,
+                        mp_client=mp,
+                        tmdb_client=tmdb,
+                        archive_root=settings.archive_root,
+                        global_source_root=settings.source_root,
+                        only_season_path=rec.season_path,
+                        db=db,
+                        recheck_mode=mode,
+                        cached_season_meta=cached_meta_arg,
+                        timings_out=timings_out,
+                    )
+                except TypeError:
+                    res = await run_inspection(
+                        task_id=rec.task_id,
+                        source_path=rec.show_path,
+                        cd2_client=cd2,
+                        mp_client=mp,
+                        tmdb_client=tmdb,
+                        archive_root=settings.archive_root,
+                        global_source_root=settings.source_root,
+                        only_season_path=rec.season_path,
+                        db=db,
+                    )
                 diag = next((s for s in res.seasons if s.season_path == rec.season_path), None)
                 if diag is None and settings.source_root:
                     prior_ev = _safe_json(getattr(rec, "evidence_json", None), {})
@@ -880,17 +948,31 @@ async def _apply_in_place_recalculate(
                         except Exception:
                             season_hit = "unknown"
                         if season_hit is None:
-                            res_shell = await run_inspection(
-                                task_id=rec.task_id,
-                                source_path=rec.show_path,
-                                cd2_client=cd2,
-                                mp_client=mp,
-                                tmdb_client=tmdb,
-                                archive_root=settings.archive_root,
-                                global_source_root=settings.source_root,
-                                only_season_path=None,
-                                db=db,
-                            )
+                            try:
+                                res_shell = await run_inspection(
+                                    task_id=rec.task_id,
+                                    source_path=rec.show_path,
+                                    cd2_client=cd2,
+                                    mp_client=mp,
+                                    tmdb_client=tmdb,
+                                    archive_root=settings.archive_root,
+                                    global_source_root=settings.source_root,
+                                    only_season_path=None,
+                                    db=db,
+                                    recheck_mode=mode,
+                                )
+                            except TypeError:
+                                res_shell = await run_inspection(
+                                    task_id=rec.task_id,
+                                    source_path=rec.show_path,
+                                    cd2_client=cd2,
+                                    mp_client=mp,
+                                    tmdb_client=tmdb,
+                                    archive_root=settings.archive_root,
+                                    global_source_root=settings.source_root,
+                                    only_season_path=None,
+                                    db=db,
+                                )
                             diag = next(
                                 (s for s in res_shell.seasons if int(s.season_number) == int(rec.season_number)),
                                 None,
@@ -899,9 +981,12 @@ async def _apply_in_place_recalculate(
                                 await record_source_absent(db, rec, show_absent=False)
                                 source_absent_closed = True
             finally:
-                await cd2.close()
-                await mp.close()
-                await tmdb.close()
+                if owns_cd2:
+                    await cd2.close()
+                if owns_mp:
+                    await mp.close()
+                if owns_tmdb:
+                    await tmdb.close()
             if source_absent_closed:
                 rec.last_checked_at = datetime.now(timezone.utc)
                 return True
@@ -1436,34 +1521,75 @@ async def _run_task_reevaluate_impl(
     preserved_handled = 0
     changes: list[dict[str, Any]] = []
     remote_failures: list[dict[str, str]] = []
-    for rec in all_rows:
-        if target_set is not None and rec.id not in target_set:
-            continue
-        if rec.status in preserved_statuses:
-            preserved_handled += 1
-            continue
-        prev_status = rec.status
-        prev_conflict = _safe_json(getattr(rec, "conflict_json", None), {})
-        if await _apply_in_place_recalculate(db, rec, fetch_remote=req.fetch_remote):
-            updated_count += 1
-            refreshed_ids.add(rec.id)
-            new_conflict = _safe_json(getattr(rec, "conflict_json", None), {})
-            if prev_status != rec.status or bool(prev_conflict.get("blocking")) != bool(new_conflict.get("blocking")):
-                changes.append(
-                    {
-                        "id": rec.id,
-                        "show_name": rec.show_name,
-                        "season_number": rec.season_number,
-                        "before_status": prev_status,
-                        "after_status": rec.status,
-                        "detail": rec.status_detail,
-                    }
+    t0_total = time.monotonic()
+    timings_ms: dict[str, Any] = {}
+    eligible_targets = [
+        r for r in all_rows
+        if (target_set is None or r.id in target_set) and r.status not in preserved_statuses
+    ]
+    shared_cd2 = shared_mp = shared_tmdb = None
+    if req.fetch_remote and len(eligible_targets) > 1:
+        from app.clients.clouddrive2 import CloudDrive2Client
+        from app.clients.moviepilot import MoviePilotClient
+        from app.clients.tmdb import TMDBClient
+        shared_cd2 = CloudDrive2Client()
+        shared_mp = MoviePilotClient()
+        shared_tmdb = TMDBClient()
+    try:
+        for rec in all_rows:
+            if target_set is not None and rec.id not in target_set:
+                continue
+            if rec.status in preserved_statuses:
+                preserved_handled += 1
+                continue
+            prev_status = rec.status
+            prev_conflict = _safe_json(getattr(rec, "conflict_json", None), {})
+            rec_timings: dict[str, Any] = {}
+            _recalc_kwargs: dict[str, Any] = {"fetch_remote": req.fetch_remote}
+            if req.mode != "standard":
+                _recalc_kwargs["mode"] = req.mode
+            if shared_cd2 is not None:
+                _recalc_kwargs.update(
+                    cd2_client=shared_cd2,
+                    mp_client=shared_mp,
+                    tmdb_client=shared_tmdb,
                 )
-        elif req.fetch_remote:
-            ev = _safe_json(rec.evidence_json, {})
-            remote_failures.append({"id": rec.id, "error": ev.get("last_remote_recheck_error") or "核查未完成"})
-        elif rec.status == "verified_complete":
-            preserved_handled += 1
+            if timings_ms is not None and req.fetch_remote and len(eligible_targets) > 1:
+                _recalc_kwargs["timings_out"] = rec_timings
+            try:
+                recalc_ok = await _apply_in_place_recalculate(db, rec, **_recalc_kwargs)
+            except TypeError:
+                recalc_ok = await _apply_in_place_recalculate(db, rec, fetch_remote=req.fetch_remote)
+            if recalc_ok:
+                updated_count += 1
+                refreshed_ids.add(rec.id)
+                for tk, tv in rec_timings.items():
+                    if isinstance(tv, (int, float)):
+                        timings_ms[tk] = round(timings_ms.get(tk, 0.0) + float(tv), 1)
+                new_conflict = _safe_json(getattr(rec, "conflict_json", None), {})
+                if prev_status != rec.status or bool(prev_conflict.get("blocking")) != bool(new_conflict.get("blocking")):
+                    changes.append(
+                        {
+                            "id": rec.id,
+                            "show_name": rec.show_name,
+                            "season_number": rec.season_number,
+                            "before_status": prev_status,
+                            "after_status": rec.status,
+                            "detail": rec.status_detail,
+                        }
+                    )
+            elif req.fetch_remote:
+                ev = _safe_json(rec.evidence_json, {})
+                remote_failures.append({"id": rec.id, "error": ev.get("last_remote_recheck_error") or "核查未完成"})
+            elif rec.status == "verified_complete":
+                preserved_handled += 1
+    finally:
+        if shared_cd2 is not None:
+            await shared_cd2.close()
+        if shared_mp is not None:
+            await shared_mp.close()
+        if shared_tmdb is not None:
+            await shared_tmdb.close()
 
     if target_set is not None and len(target_set) == 1:
         groups = list((await db.scalars(select(DirectoryGroup).where(DirectoryGroup.task_id == task_id))).all())
@@ -1474,8 +1600,11 @@ async def _run_task_reevaluate_impl(
         dir_groups = await _rebuild_offline_directory_groups(db, task_id, all_rows)
     active_after = [r for r in all_rows if r.status not in terminal_statuses]
     after_counts = dict(Counter(r.status for r in active_after))
+    t0_commit = time.monotonic()
     task_summary = await refresh_task_summary(task_id, db)
     await db.commit()
+    timings_ms["db_commit_ms"] = round((time.monotonic() - t0_commit) * 1000, 1)
+    timings_ms["total_ms"] = round((time.monotonic() - t0_total) * 1000, 1)
     from app.core.season_classifier import get_record_work_context, MODULE_LABELS
     failure_by_id = {row['id']: row['error'] for row in remote_failures}
     record_results = []
@@ -1509,6 +1638,8 @@ async def _run_task_reevaluate_impl(
         "changes": changes,
         "directory_groups": dir_groups,
         "summary": task_summary,
+        "timings_ms": timings_ms,
+        "server_time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "message": (
             f"{mode_prefix}（重算 {updated_count} 季，状态/冲突变更 {len(changes)} 项，"
             f"保留已处理记录 {preserved_handled} 季，多目录待确认组 {task_summary.get('pending_directory_groups', 0)} 个）{expired_hint}"
@@ -3136,19 +3267,45 @@ async def reconcile_source_presence(task_id: str, record_id: str, db: AsyncSessi
         if arc and (rec.season_path == arc or rec.season_path.startswith(arc + '/')):
             raise ValueError('记录指向归档库，不能按源目录对账')
         if await source_entry(cd2, rec.season_path, root) is not None:
-            return dict(ok=True, source_absent=False, message='源目录仍存在；未改变记录或文件')
+            return dict(
+                ok=True,
+                source_absent=False,
+                reconcile_outcome="still_exists",
+                checked_path=rec.season_path,
+                message="原源目录仍存在，本次没有改动。未改变记录或文件。",
+            )
         ev = _safe_json(rec.evidence_json, {})
         if ev.get('source_root_preservation') or ev.get('source_cleanup_auxiliary'):
-            return dict(ok=False, source_absent=False, message='源目录已不存在，但附件保全回执仍须核验；请继续清理剧集外层')
+            return dict(
+                ok=False,
+                source_absent=False,
+                reconcile_outcome="outer_shell_pending",
+                checked_path=rec.season_path,
+                show_path=rec.show_path,
+                message="本季目录已不存在，剧集外层或附件保全回执仍待核实；请查看外层，不必重新删除本季。",
+            )
         if rec.status in ('already_archived', 'cleaned_redundant') and await source_entry(cd2, rec.show_path, root) is not None:
-            return dict(ok=False, source_absent=False, message='本季已不存在，剧集外层仍在；请继续清理剧集外层，不必重新删除本季')
+            return dict(
+                ok=False,
+                source_absent=False,
+                reconcile_outcome="outer_shell_pending",
+                checked_path=rec.season_path,
+                show_path=rec.show_path,
+                message="本季目录已不存在，剧集外层仍在；请查看外层继续收尾，不必重新删除本季。",
+            )
         if rec.status != 'source_absent':
             await record_source_absent(db, rec, show_absent=await source_entry(cd2, rec.show_path, settings.source_root) is None)
             await refresh_task_summary(task_id, db)
             await db.commit()
-        return dict(ok=True, source_absent=True, message='已核实原源目录不存在并移出待办；未执行删除，不代表归档完成；下载任务保持原状')
+        return dict(
+            ok=True,
+            source_absent=True,
+            reconcile_outcome="confirmed_absent",
+            checked_path=rec.season_path,
+            message="原目录已不存在，本条已移出待办。未执行删除，下载任务保持原状，归档状态未改变。",
+        )
     except (ValueError, OSError) as exc:
-        raise HTTPException(status_code=409, detail=f'源目录状态未核实，保留待办：{exc}') from exc
+        raise HTTPException(status_code=409, detail=f"源端读取失败，保留待办：{exc}") from exc
     finally:
         await cd2.close()
 
@@ -3336,3 +3493,473 @@ async def refresh_task_modified_scope(
             + (f"，{len(failed_items)} 季未完成（保留原有效证据与取证时间）" if failed_items else "")
         ),
     }
+
+
+# ── 单季异步快速核对、在途去重合并与分阶段回执 (v2.6.36 Section 4.3 / C01-C03) ─────────
+
+_SEASON_RECHECK_JOBS: dict[str, dict[str, Any]] = {}
+_SEASON_RECHECK_ACTIVE_KEYS: dict[tuple[str, tuple[str, ...], str, str], str] = {}
+_SEASON_RECHECK_TASKS: dict[str, Any] = {}
+
+
+class SeasonRecheckCreateRequest(BaseModel):
+    record_ids: list[str]
+    mode: Literal["standard", "files_only", "deep"] = "standard"
+
+
+def _compute_recheck_input_version(records: list[SeasonRecord]) -> str:
+    """计算目标季记录集合的输入版本指纹（用于去重与写回前乐观并发校验 C03）。"""
+    parts: list[str] = []
+    for r in sorted(records, key=lambda x: str(x.id)):
+        ev = _safe_json(getattr(r, "evidence_json", None), {})
+        mc = ev.get("manual_confirmation") if isinstance(ev, dict) else None
+        fp = ev.get("asset_fingerprint") if isinstance(ev, dict) else ""
+        parts.append(
+            json.dumps(
+                [
+                    r.id,
+                    r.status,
+                    r.tmdb_id,
+                    r.total_episodes,
+                    r.season_path,
+                    r.recognized_episodes_json,
+                    r.mapping_json,
+                    r.conflict_json,
+                    fp,
+                    mc,
+                    _format_utc_iso(getattr(r, "last_checked_at", None)),
+                ],
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+
+def _prune_old_season_recheck_jobs(max_keep: int = 100) -> None:
+    if len(_SEASON_RECHECK_JOBS) <= max_keep:
+        return
+    terminal = [
+        (jid, job.get("finished_at") or job.get("created_at") or "")
+        for jid, job in _SEASON_RECHECK_JOBS.items()
+        if job.get("status") in ("completed", "failed", "superseded")
+    ]
+    terminal.sort(key=lambda x: x[1])
+    for jid, _ in terminal[: max(0, len(_SEASON_RECHECK_JOBS) - max_keep)]:
+        _SEASON_RECHECK_JOBS.pop(jid, None)
+        _SEASON_RECHECK_TASKS.pop(jid, None)
+
+
+def _public_recheck_job(job: dict[str, Any], *, deduplicated: bool = False) -> dict[str, Any]:
+    out = {k: v for k, v in job.items() if not k.startswith("_")}
+    out["deduplicated"] = deduplicated
+    return out
+
+
+async def _serialize_single_work_record(
+    db: AsyncSession, task_id: str, primary_record_id: str
+) -> dict[str, Any] | None:
+    """仅构造目标作品季的最新卡片视图，供前端定点更新而不必整任务重拉。"""
+    from app.core.season_classifier import (
+        materialize_work_season_group,
+        plan_work_season_groups,
+        prefetch_gap_preferences,
+        resolve_group_download_gap_state,
+    )
+    task = await db.get(Task, task_id)
+    if not task:
+        return None
+    terminal_tuple = ("manually_handled", "verified_complete", "cleaned_redundant", "source_absent", "archived")
+    rows = list((await db.scalars(
+        select(SeasonRecord).where(
+            SeasonRecord.task_id == task_id,
+            SeasonRecord.status.not_in(tuple(s for s in terminal_tuple if s != "cleaned_redundant")),
+        )
+    )).all())
+    if not rows:
+        return None
+    pending_dg = {
+        str(x)
+        for x in (await db.execute(
+            select(DirectoryGroup.id).where(
+                DirectoryGroup.task_id == task_id,
+                DirectoryGroup.status == "pending_confirm",
+            )
+        )).scalars().all()
+        if x
+    }
+    plans = plan_work_season_groups(rows, pending_dg)
+    target_plan = next(
+        (p for p in plans if any(getattr(r, "id", None) == primary_record_id for r, _, _ in p["active_items"])),
+        None,
+    )
+    if not target_plan:
+        return None
+    group_recs = [r for r, _, _ in target_plan["active_items"]]
+    ledger = await prefetch_gap_fill_state(db, group_recs)
+    prefs = await prefetch_gap_preferences(db, group_recs)
+    gap_views = {
+        r.id: await compute_season_gap_fill_view(db, r, prefetched=ledger)
+        for r in group_recs
+    }
+    work = materialize_work_season_group(target_plan, pending_dg, gap_views_by_id=gap_views)
+    best_rec = target_plan["best_rec"]
+    ser = await _serialize_season_record(
+        db,
+        best_rec,
+        ledger=ledger,
+        preferences=prefs,
+        task=task,
+        precomputed_gap_view=gap_views.get(best_rec.id),
+    )
+    merged = {**ser, **work}
+    if work.get("main_category") == "download":
+        merged["gap_fill_state"] = resolve_group_download_gap_state(target_plan, gap_views)
+    return merged
+
+
+async def _run_season_recheck_job(job_id: str, *, session_factory=None) -> None:
+    """后台执行单季快速核对：先只读拉取，再短事务校验版本后提交，严禁跨协程共享数据库会话。"""
+    import asyncio
+    from app.database import async_session as _default_session_factory
+    from app.core.season_classifier import MODULE_LABELS, get_record_work_context
+
+    job = _SEASON_RECHECK_JOBS.get(job_id)
+    if not job:
+        return
+    sf = session_factory or _default_session_factory
+    t0_wall = job.get("_started_monotonic") or time.monotonic()
+    task_id = job["task_id"]
+    record_ids: list[str] = list(job["record_ids"])
+    primary_id = job["primary_record_id"]
+    mode = job["mode"]
+    expected_version = job["input_version"]
+    dedup_key = job.get("_dedup_key")
+
+    try:
+        job["timings_ms"]["queue_ms"] = round((time.monotonic() - t0_wall) * 1000, 1)
+        job["status"] = "checking"
+        job["stage"] = "files_and_primary"
+        job["stage_label"] = (
+            "正在强读本季文件" if mode == "files_only" else "正在读取本季文件与主源排期"
+        )
+
+        # 阶段 1：短只读会话读取目标记录快照（不持锁执行远程 I/O）
+        async with sf() as db_read:
+            rows = list((await db_read.scalars(
+                select(SeasonRecord).where(
+                    SeasonRecord.task_id == task_id,
+                    SeasonRecord.id.in_(record_ids),
+                )
+            )).all())
+            if not rows:
+                job["status"] = "failed"
+                job["error"] = "目标剧季记录已不存在"
+                job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                return
+            primary_before = next((r for r in rows if r.id == primary_id), rows[0])
+            before_ctx = await get_record_work_context(db_read, primary_before)
+            before_module = str(before_ctx.get("main_category") or "")
+            before_rec_eps = sorted({
+                int(x) for x in _safe_json(primary_before.recognized_episodes_json, [])
+                if str(x).isdigit() and int(x) > 0
+            })
+            before_status = str(primary_before.status or "")
+            job["before_module"] = before_module
+            job["before_status"] = before_status
+
+        # 阶段 2：只读远程采集（独立会话 + 单调计时；files_only 直接完成，deep 模式下先发布 partial）
+        rec_timings: dict[str, Any] = {}
+        from app.clients.clouddrive2 import CloudDrive2Client
+        from app.clients.moviepilot import MoviePilotClient
+        from app.clients.tmdb import TMDBClient
+        from app.core.inspector import run_inspection
+
+        settings = get_settings()
+        cd2 = CloudDrive2Client()
+        mp = MoviePilotClient()
+        tmdb = TMDBClient()
+        diags_by_id: dict[str, Any] = {}
+        absent_by_id: dict[str, bool] = {}
+        errors_by_id: dict[str, str] = {}
+
+        try:
+            async with sf() as db_probe:
+                probe_rows = list((await db_probe.scalars(
+                    select(SeasonRecord).where(
+                        SeasonRecord.task_id == task_id,
+                        SeasonRecord.id.in_(record_ids),
+                    )
+                )).all())
+                for rec in probe_rows:
+                    if rec.status in ("manually_handled", "cleaned_redundant", "source_absent", "archived"):
+                        continue
+                    cached_meta = (
+                        {int(rec.season_number): _build_cached_meta_from_record(rec)}
+                        if mode == "files_only" and (rec.total_episodes or _safe_json(rec.evidence_json, {}).get("broadcast_evidence"))
+                        else None
+                    )
+                    if mode == "deep":
+                        # 深度核对先快速出文件与主源 partial 预览，再跑完整跨源与整季包
+                        t0_fast = time.monotonic()
+                        try:
+                            fast_res = await run_inspection(
+                                task_id=rec.task_id,
+                                source_path=rec.show_path,
+                                cd2_client=cd2,
+                                mp_client=mp,
+                                tmdb_client=tmdb,
+                                archive_root=settings.archive_root,
+                                global_source_root=settings.source_root,
+                                only_season_path=rec.season_path,
+                                db=db_probe,
+                                persist_metadata=False,
+                                recheck_mode="files_only" if cached_meta else "standard",
+                                cached_season_meta=cached_meta,
+                            )
+                            fast_diag = next((s for s in fast_res.seasons if s.season_path == rec.season_path), None)
+                            if fast_diag is not None:
+                                job["status"] = "partial"
+                                job["stage"] = "supplemental_sources"
+                                job["stage_label"] = "文件已核对，正在后台补查豆瓣 / NeoDB / 站点参考"
+                                job["partial_result"] = {
+                                    "record_id": rec.id,
+                                    "local_episode_count": fast_diag.local_episode_count,
+                                    "recognized_episodes": list(fast_diag.recognized_episodes or []),
+                                    "first_result_ms": round((time.monotonic() - t0_wall) * 1000, 1),
+                                }
+                        except Exception:
+                            pass
+                        rec_timings["fast_phase_ms"] = round((time.monotonic() - t0_fast) * 1000, 1)
+
+                    try:
+                        res = await run_inspection(
+                            task_id=rec.task_id,
+                            source_path=rec.show_path,
+                            cd2_client=cd2,
+                            mp_client=mp,
+                            tmdb_client=tmdb,
+                            archive_root=settings.archive_root,
+                            global_source_root=settings.source_root,
+                            only_season_path=rec.season_path,
+                            db=db_probe,
+                            persist_metadata=True,
+                            recheck_mode=mode,
+                            cached_season_meta=cached_meta,
+                            timings_out=rec_timings,
+                        )
+                        diag = next((s for s in res.seasons if s.season_path == rec.season_path), None)
+                        if diag is None and settings.source_root:
+                            show_hit = await source_entry(cd2, rec.show_path, settings.source_root)
+                            if show_hit is None:
+                                absent_by_id[rec.id] = True
+                            else:
+                                season_hit = await source_entry(cd2, rec.season_path, settings.source_root)
+                                if season_hit is None:
+                                    absent_by_id[rec.id] = False
+                        if diag is not None and (diag.evidence or {}).get("meta_status") == "fetch_failed":
+                            errors_by_id[rec.id] = (diag.evidence or {}).get("meta_error") or "资料源查询失败"
+                        elif diag is not None:
+                            diags_by_id[rec.id] = diag
+                        elif rec.id not in absent_by_id:
+                            errors_by_id[rec.id] = "未取得本季最新核查结果"
+                    except Exception as exc:
+                        errors_by_id[rec.id] = f"{type(exc).__name__}: {exc}"
+        finally:
+            await cd2.close()
+            await mp.close()
+            await tmdb.close()
+
+        job["timings_ms"].update(rec_timings)
+        job["stage_results"] = {
+            "checked_count": len(diags_by_id) + len(absent_by_id),
+            "failed_count": len(errors_by_id),
+            "errors": errors_by_id,
+        }
+
+        if not diags_by_id and not absent_by_id:
+            job["status"] = "failed"
+            job["stage"] = "failed"
+            job["stage_label"] = "核对未完成，已保留上次有效结论"
+            job["error"] = "；".join(errors_by_id.values()) or "远程核对未返回有效结果"
+            job["timings_ms"]["total_ms"] = round((time.monotonic() - t0_wall) * 1000, 1)
+            job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            return
+
+        # 阶段 3：短事务写回前的乐观并发版本校验 (C03：防止迟到结果覆盖人工确认或最新变动)
+        t0_commit = time.monotonic()
+        async with sf() as db_write:
+            fresh_rows = list((await db_write.scalars(
+                select(SeasonRecord).where(
+                    SeasonRecord.task_id == task_id,
+                    SeasonRecord.id.in_(record_ids),
+                )
+            )).all())
+            current_version = _compute_recheck_input_version(fresh_rows)
+            if current_version != expected_version:
+                job["status"] = "superseded"
+                job["stage"] = "superseded"
+                job["stage_label"] = "已有新核查结果"
+                job["message"] = "核查期间本季已有更新（如人工确认、映射调整或文件变动），本次旧结果已作废，未覆盖最新记录。"
+                job["timings_ms"]["total_ms"] = round((time.monotonic() - t0_wall) * 1000, 1)
+                job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                return
+
+            now_dt = datetime.now(timezone.utc)
+            for rec in fresh_rows:
+                if rec.id in absent_by_id:
+                    await record_source_absent(db_write, rec, show_absent=absent_by_id[rec.id])
+                    rec.last_checked_at = now_dt
+                elif rec.id in diags_by_id:
+                    diag = diags_by_id[rec.id]
+                    rec.tmdb_id = diag.tmdb_id
+                    rec.total_episodes = diag.total_episodes
+                    rec.local_episode_count = diag.local_episode_count
+                    rec.recognized_episodes_json = json.dumps(diag.recognized_episodes)
+                    rec.missing_episodes_json = json.dumps(diag.missing_episodes)
+                    rec.duplicate_episodes_json = json.dumps(diag.duplicate_episodes)
+                    rec.status = diag.status
+                    rec.status_detail = diag.status_detail
+                    rec.archive_target_path = diag.archive_target_path
+                    rec.season_finished = diag.season_finished
+                    rec.evidence_json = json.dumps(diag.evidence or {}, ensure_ascii=False)
+                    rec.conflict_json = json.dumps(diag.conflict or {}, ensure_ascii=False)
+                    rec.mapping_json = json.dumps(diag.mapping or {}, ensure_ascii=False)
+                    rec.last_checked_at = now_dt
+                    active_key = build_identity_key(rec.show_name, rec.tmdb_id, rec.season_number, diag.mapping or None)
+                    await supersede_changed_identity_records(db_write, rec.task_id, rec.season_path, active_key, rec.id)
+
+            summary = await refresh_task_summary(task_id, db_write)
+            await db_write.commit()
+            job["timings_ms"]["db_commit_ms"] = round((time.monotonic() - t0_commit) * 1000, 1)
+
+            updated_work = await _serialize_single_work_record(db_write, task_id, primary_id)
+            primary_after = next((r for r in fresh_rows if r.id == primary_id), fresh_rows[0])
+            after_module = str((updated_work or {}).get("main_category") or ("closed" if primary_after.status == "source_absent" else ""))
+            after_rec_eps = sorted({
+                int(x) for x in _safe_json(primary_after.recognized_episodes_json, [])
+                if str(x).isdigit() and int(x) > 0
+            })
+            added_eps = sorted(set(after_rec_eps) - set(before_rec_eps))
+            removed_eps = sorted(set(before_rec_eps) - set(after_rec_eps))
+            diff_parts: list[str] = []
+            if added_eps:
+                diff_parts.append("新增 " + "、".join(f"E{e:02d}" for e in added_eps[:6]))
+            if removed_eps:
+                diff_parts.append("减少 " + "、".join(f"E{e:02d}" for e in removed_eps[:6]))
+            if before_module and after_module and before_module != after_module:
+                diff_parts.append(f"已移至{MODULE_LABELS.get(after_module, after_module)}")
+            elif primary_after.status != before_status:
+                diff_parts.append(f"状态更新为 {primary_after.status}")
+            diff_summary = "，".join(diff_parts) if diff_parts else "没有变化"
+
+            job["status"] = "completed"
+            job["stage"] = "completed"
+            job["stage_label"] = "核对完成"
+            job["after_module"] = after_module
+            job["after_module_label"] = MODULE_LABELS.get(after_module, "已结案" if after_module == "closed" else after_module)
+            job["after_status"] = str(primary_after.status or "")
+            job["diff_summary"] = diff_summary
+            job["updated_record"] = updated_work
+            job["summary"] = summary
+            job["result_version"] = _compute_recheck_input_version(fresh_rows)
+            job["message"] = (
+                f"核对完成：{diff_summary}"
+                + (f"（另有 {len(errors_by_id)} 个关联目录未读全，保留原判断）" if errors_by_id else "")
+            )
+            job["timings_ms"]["total_ms"] = round((time.monotonic() - t0_wall) * 1000, 1)
+            job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    except Exception as exc:
+        log.warning("单季异步核对异常 [job=%s task=%s]: %s", job_id, task_id, exc, exc_info=True)
+        job["status"] = "failed"
+        job["stage"] = "failed"
+        job["stage_label"] = "核对失败，已保留原记录"
+        job["error"] = f"{type(exc).__name__}: {exc}"
+        job["timings_ms"]["total_ms"] = round((time.monotonic() - t0_wall) * 1000, 1)
+        job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    finally:
+        if dedup_key is not None and _SEASON_RECHECK_ACTIVE_KEYS.get(dedup_key) == job_id:
+            _SEASON_RECHECK_ACTIVE_KEYS.pop(dedup_key, None)
+        _prune_old_season_recheck_jobs()
+
+
+@router.post("/{task_id}/season-rechecks", status_code=202)
+async def create_season_recheck_job(
+    task_id: str,
+    body: SeasonRecheckCreateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """受理单季快速异步核对（202 Accepted）：同任务/同范围/同模式/同版本在途自动去重合并。"""
+    import asyncio
+    from app.services.task_service import TASK_RUNNING_WORKERS
+
+    task = await db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if task.status in ("running", "paused", "stopping") or task_id in TASK_RUNNING_WORKERS:
+        raise HTTPException(status_code=409, detail="当前初检任务尚未结束，请结束后再核对本季")
+
+    req_ids = list(dict.fromkeys(str(x).strip() for x in (body.record_ids or []) if str(x).strip()))
+    if not req_ids:
+        raise HTTPException(status_code=400, detail="请指定至少一条剧季记录")
+
+    rows = list((await db.scalars(
+        select(SeasonRecord).where(
+            SeasonRecord.task_id == task_id,
+            SeasonRecord.id.in_(req_ids),
+        )
+    )).all())
+    if not rows:
+        raise HTTPException(status_code=404, detail="未找到对应的剧季记录")
+
+    input_version = _compute_recheck_input_version(rows)
+    dedup_key = (task_id, tuple(sorted(r.id for r in rows)), body.mode, input_version)
+    existing_jid = _SEASON_RECHECK_ACTIVE_KEYS.get(dedup_key)
+    if existing_jid and existing_jid in _SEASON_RECHECK_JOBS:
+        existing_job = _SEASON_RECHECK_JOBS[existing_jid]
+        if existing_job.get("status") in ("queued", "checking", "partial"):
+            return _public_recheck_job(existing_job, deduplicated=True)
+
+    job_id = f"sr-{uuid.uuid4().hex[:12]}"
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    job: dict[str, Any] = {
+        "job_id": job_id,
+        "task_id": task_id,
+        "primary_record_id": req_ids[0],
+        "record_ids": [r.id for r in rows],
+        "scope_count": len(rows),
+        "mode": body.mode,
+        "input_version": input_version,
+        "status": "queued",
+        "stage": "queued",
+        "stage_label": "已受理，正在排队",
+        "created_at": now_iso,
+        "finished_at": None,
+        "before_module": "",
+        "after_module": "",
+        "after_module_label": "",
+        "diff_summary": "",
+        "partial_result": None,
+        "updated_record": None,
+        "summary": None,
+        "stage_results": {},
+        "timings_ms": {},
+        "message": "已开始核对本季",
+        "error": "",
+        "_started_monotonic": time.monotonic(),
+        "_dedup_key": dedup_key,
+    }
+    _SEASON_RECHECK_JOBS[job_id] = job
+    _SEASON_RECHECK_ACTIVE_KEYS[dedup_key] = job_id
+    bg_task = asyncio.create_task(_run_season_recheck_job(job_id))
+    _SEASON_RECHECK_TASKS[job_id] = bg_task
+    return _public_recheck_job(job, deduplicated=False)
+
+
+@router.get("/{task_id}/season-rechecks/{job_id}")
+async def get_season_recheck_job(task_id: str, job_id: str) -> dict[str, Any]:
+    """查询单季异步核对实时进度、阶段结果、耗时与最终卡片数据（支持断线重连恢复）。"""
+    job = _SEASON_RECHECK_JOBS.get(job_id)
+    if not job or job.get("task_id") != task_id:
+        raise HTTPException(status_code=404, detail="核对任务不存在或已过期")
+    return _public_recheck_job(job, deduplicated=False)

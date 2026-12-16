@@ -2538,7 +2538,7 @@ async def execute_gap_fill_download(
             except Exception:
                 overwrite_policy = {}
 
-        from app.core.season_classifier import get_record_work_context, resolve_record_gap_category
+        from app.core.season_classifier import get_record_work_context, is_airing_protected, resolve_record_gap_category
 
         for rec in records:
             work = await get_record_work_context(db, rec)
@@ -2546,8 +2546,8 @@ async def execute_gap_fill_download(
                 skipped.append(f"{rec.show_name}：补缺后复核尚未完成，请先核对入库，暂不重新搜索或推送")
                 continue
             work_cat = work.get("main_category")
-            if work_cat == "airing" or rec.status == "airing":
-                skipped.append(f"{rec.show_name} S{rec.season_number:02d}：当前作品季处于「连载留源」状态，连载期暂不开放补缺推送")
+            if work_cat == "airing" or rec.status == "airing" or work.get("airing_protected") or is_airing_protected(rec):
+                skipped.append(f"{rec.show_name} S{rec.season_number:02d}：当前作品季处于「连载留源」或排期待更新保护状态，暂不开放补缺推送")
                 continue
             if rec.status not in ("download_needed", "period_missing"):
                 skipped.append(f"{rec.show_name}：当前清单没有已确认的补缺任务")

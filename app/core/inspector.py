@@ -18,12 +18,49 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import json
 import posixpath
+import time
 import urllib.parse
 import httpx
 import re
+
+BIZ_TZ = timezone(timedelta(hours=8))
+
+
+def _classify_episode_air_time(air_date_str: str, now_biz: datetime) -> tuple[str, str, bool]:
+    """区分已播、今日仅日期、今日具体未来时刻与未来日期（A03：不得仅因带时间字符串就算已播）。"""
+    ad = str(air_date_str or "").strip()
+    if not ad:
+        return "undated", "", False
+    try:
+        ep_d = datetime.strptime(ad[:10], "%Y-%m-%d").date()
+    except Exception:
+        return "undated", "", False
+    today_d = now_biz.date()
+    iso_d = ep_d.isoformat()
+    if ep_d < today_d:
+        return "aired", iso_d, len(ad) > 10
+    if ep_d > today_d:
+        return "upcoming", iso_d, len(ad) > 10
+    # 当天：无时刻时只能标记今日排播待确认；带具体时刻时必须与业务当前时刻比对
+    if len(ad) <= 10:
+        return "today_date_only", iso_d, False
+    try:
+        norm_ad = ad.replace(" ", "T")
+        if norm_ad.endswith("Z"):
+            norm_ad = norm_ad[:-1] + "+00:00"
+        ep_dt = datetime.fromisoformat(norm_ad)
+        if ep_dt.tzinfo is None:
+            ep_dt = ep_dt.replace(tzinfo=BIZ_TZ)
+        else:
+            ep_dt = ep_dt.astimezone(BIZ_TZ)
+        if ep_dt <= now_biz:
+            return "aired", iso_d, True
+        return "today_future_time", iso_d, True
+    except Exception:
+        return "today_date_only", iso_d, False
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -923,6 +960,9 @@ async def run_inspection(
     stop_event=None,
     persist_metadata: bool = True,
     neodb_client=None,
+    recheck_mode: str = "standard",
+    cached_season_meta: dict[int, dict[str, Any]] | None = None,
+    timings_out: dict[str, Any] | None = None,
 ) -> InspectionResult:
     """执行初检流程 — 扫描 CD2 目录、解析集号、查询 TMDB、生成诊断。
 
@@ -1265,20 +1305,10 @@ async def run_inspection(
                     if saved and saved.get("douban_id"):
                         known_douban_bindings[sn] = saved["douban_id"]
         async def resolve_metadata():
+            if recheck_mode == "files_only" and cached_season_meta is not None:
+                return tmdb_id_num, {int(k): dict(v) for k, v in cached_season_meta.items()}
+            _t0_meta = time.monotonic()
             try:
-                return await _resolve_show_metadata(
-                    show_name=show_name,
-                    needed_seasons=needed_seasons,
-                    tmdb_id_num=tmdb_id_num,
-                    mp_client=mp_client,
-                    tmdb_client=active_tmdb,
-                    log=log,
-                    evidence_out=meta_evidence,
-                    known_douban_bindings=known_douban_bindings,
-                    neodb_client=active_neodb,
-                )
-            except TypeError:
-                # 兼容测试环境中对 _resolve_show_metadata 的 5/6/8 参 Patch
                 try:
                     return await _resolve_show_metadata(
                         show_name=show_name,
@@ -1289,19 +1319,76 @@ async def run_inspection(
                         log=log,
                         evidence_out=meta_evidence,
                         known_douban_bindings=known_douban_bindings,
+                        neodb_client=active_neodb,
+                        recheck_mode=recheck_mode,
+                        timings_out=timings_out,
                     )
                 except TypeError:
-                    return await _resolve_show_metadata(
-                        show_name=show_name,
-                        needed_seasons=needed_seasons,
-                        tmdb_id_num=tmdb_id_num,
-                        mp_client=mp_client,
-                        tmdb_client=active_tmdb,
-                        log=log,
-                    )
+                    # 兼容测试环境中对 _resolve_show_metadata 的 5/6/8/9 参 Patch
+                    try:
+                        return await _resolve_show_metadata(
+                            show_name=show_name,
+                            needed_seasons=needed_seasons,
+                            tmdb_id_num=tmdb_id_num,
+                            mp_client=mp_client,
+                            tmdb_client=active_tmdb,
+                            log=log,
+                            evidence_out=meta_evidence,
+                            known_douban_bindings=known_douban_bindings,
+                            neodb_client=active_neodb,
+                        )
+                    except TypeError:
+                        try:
+                            return await _resolve_show_metadata(
+                                show_name=show_name,
+                                needed_seasons=needed_seasons,
+                                tmdb_id_num=tmdb_id_num,
+                                mp_client=mp_client,
+                                tmdb_client=active_tmdb,
+                                log=log,
+                                evidence_out=meta_evidence,
+                                known_douban_bindings=known_douban_bindings,
+                            )
+                        except TypeError:
+                            return await _resolve_show_metadata(
+                                show_name=show_name,
+                                needed_seasons=needed_seasons,
+                                tmdb_id_num=tmdb_id_num,
+                                mp_client=mp_client,
+                                tmdb_client=active_tmdb,
+                                log=log,
+                            )
+            finally:
+                if timings_out is not None:
+                    timings_out["metadata_total_ms"] = round((time.monotonic() - _t0_meta) * 1000, 1)
+
+        # 单季核对时将独立的文件清单读取与主源资料查询并行执行，降低等待耗时 (Section 4.2/4.3)
+        prefetched_season_files: dict[str, list[dict] | Exception] = {}
+
+        async def _prefetch_single_season_files():
+            if not only_season_path or len(season_dirs) != 1:
+                return
+            _, _sitem = season_dirs[0]
+            _spath = _sitem.get("path") or ""
+            if not _spath or _spath == show_path or _sitem.get("_virtual_missing_season"):
+                return
+            _t0_f = time.monotonic()
+            try:
+                prefetched_season_files[_spath] = await cd2_client.list_files(_spath)
+            except Exception as _pf_err:
+                prefetched_season_files[_spath] = _pf_err
+            finally:
+                if timings_out is not None:
+                    timings_out["source_files_ms"] = round((time.monotonic() - _t0_f) * 1000, 1)
 
         if stop_event is None:
-            resolved_tmdb_id, tmdb_seasons_data = await resolve_metadata()
+            if only_season_path and len(season_dirs) == 1:
+                (resolved_tmdb_id, tmdb_seasons_data), _ = await asyncio.gather(
+                    resolve_metadata(),
+                    _prefetch_single_season_files(),
+                )
+            else:
+                resolved_tmdb_id, tmdb_seasons_data = await resolve_metadata()
         else:
             lookup = asyncio.create_task(resolve_metadata())
             stopped = asyncio.create_task(stop_event.wait())
@@ -1439,8 +1526,16 @@ async def run_inspection(
                     season_files = []
                 elif season_path == show_path:
                     season_files = all_items
+                elif season_path in prefetched_season_files:
+                    pf_val = prefetched_season_files[season_path]
+                    if isinstance(pf_val, Exception):
+                        raise pf_val
+                    season_files = pf_val
                 else:
+                    _t0_sf = time.monotonic()
                     season_files = await cd2_client.list_files(season_path)
+                    if timings_out is not None:
+                        timings_out["source_files_ms"] = round((time.monotonic() - _t0_sf) * 1000, 1)
                 from app.core.auxiliary_inventory import mark_verified_auxiliary_folders
                 if season_files:
                     season_files = await mark_verified_auxiliary_folders(season_files, cd2_client)
@@ -2509,6 +2604,7 @@ async def run_inspection(
                 and not identity_conflict
                 and not multi_archive_dirs
                 and status not in ("archive_check", "unknown")
+                and not (status == "airing" and segmented and raw_b_ev.get("partial_listing"))
                 and not (source_total_conflict_info and source_total_conflict_info.get("tail_deferred") and missing)
             ):
                 status = "period_review"
@@ -2538,18 +2634,24 @@ async def run_inspection(
             broadcast_evidence_payload = {
                 **raw_b_ev,
                 "status": b_status or ("finished" if season_finished else ("airing" if status == "airing" else "unknown")),
-                "schedule_verified": bool(raw_b_ev.get("schedule_verified") or (status == "airing" and b_status != "evidence_pending")),
+                "schedule_verified": bool(
+                    raw_b_ev.get("schedule_verified")
+                    and b_status != "evidence_pending"
+                    and not (raw_b_ev.get("partial_listing") and not upcoming_eps_list and not today_eps_list and not raw_b_ev.get("continuing_announcement"))
+                ),
                 "total_unknown": total_eps is None and status == "airing",
                 "aired_episodes": aired_eps_list,
                 "today_scheduled_episodes": today_eps_list,
                 "upcoming_episodes": upcoming_eps_list,
                 "undated_episodes": undated_eps_list,
-                "uncollected_aired_episodes": sorted(set(aired_eps_list) - set(all_cov_pos)) if aired_eps_list else [],
+                "uncollected_aired_episodes": sorted(set(aired_eps_list) - (set(source_only_pos_eps) | {int(e) for e in archived_eps_this_season if isinstance(e, int) and e > 0})) if aired_eps_list else [],
                 "source_episodes": source_only_pos_eps,
                 "archived_episodes": sorted(e for e in archived_eps_this_season if isinstance(e, int) and e > 0),
                 "emby_episodes": sorted(e for e in (mediaserver_check.get("season_episodes") or []) if isinstance(e, int) and e > 0),
                 "covered_episodes": all_cov_pos,
                 "trailer_or_e00_files": trailer_or_e00_files,
+                "season_year": str(raw_b_ev.get("season_year") or (info.get("season_year") if info else "") or ""),
+                "episode_titles": dict(raw_b_ev.get("episode_titles") or (info.get("episode_titles") if info else {}) or {}),
             }
 
             if status == "review_needed" and total_eps:
@@ -2819,7 +2921,7 @@ async def run_inspection(
             )
             _broadcast_basis = str(broadcast_evidence_payload.get("source") or ("schedule_verified" if broadcast_evidence_payload.get("schedule_verified") else "unknown"))
             _last_ok_read_at = (
-                datetime.now().isoformat(timespec="seconds")
+                datetime.now(timezone.utc).isoformat(timespec="seconds")
                 if status != "read_failed"
                 else ""
             )
@@ -2829,6 +2931,14 @@ async def run_inspection(
                 "metadata_binding_verified": bool(active_mapping or (info.get("total") and not info.get("candidate_id"))),
                 "unit_kind": _unit_kind,
                 "source_only_episodes": list(source_only_pos_eps),
+                "video_file_count": len(video_items),
+                "tmdb_total": int(tmdb_tot) if (tmdb_tot and str(tmdb_tot).isdigit() and int(tmdb_tot) > 0) else None,
+                "douban_total": int(db_tot) if (db_tot and str(db_tot).isdigit() and int(db_tot) > 0) else None,
+                "douban_bound": bool(info.get("bound")) if info else False,
+                "episodes_from_mp": bool(info.get("episodes_from_mp")) if info else False,
+                "raw_episodes_brief": list(info.get("raw_episodes_brief") or [])[:60] if info else [],
+                "season_year": str(info.get("season_year") or "") if info else "",
+                "episode_titles": dict(info.get("episode_titles") or {}) if info else {},
                 "evidence_provenance": {
                     "identity_basis": _identity_basis,
                     "total_episodes_source": _total_ep_source,
@@ -2840,7 +2950,7 @@ async def run_inspection(
                 "source_fusion": _source_fusion_payload,
                 "review_plan_preview": review_plan_preview,
                 "review_resolution": review_resolution,
-                "segment_integrity": seg_integrity if seg_integrity.get("has_any_segment_tag") else {},
+                "segment_integrity": seg_integrity if (seg_integrity.get("has_any_segment_tag") or seg_integrity.get("incomplete_episodes")) else {},
                 "meta_error": meta_evidence.get("meta_error") or "",
                 "stale_cache_reused": bool(info.get("stale_cache_reused")),
                 "matched_work": (
@@ -3846,8 +3956,9 @@ async def _fetch_seasons_by_tmdb_id(
         tv_summary, _, _ = await _fetch_tv_summary(tmdb_id, mp_client, None)
 
     if isinstance(seasons_raw, list) and seasons_raw:
-        today = _dt.now()
-        today_date = today.date()
+        now_biz = _dt.now(BIZ_TZ)
+        today = _dt.now(timezone.utc)
+        today_date = now_biz.date()
         work_status = str((tv_summary or {}).get("status") or "")
         needed_set = set(needed_seasons) if needed_seasons is not None else None
         for s in seasons_raw:
@@ -3862,6 +3973,8 @@ async def _fetch_seasons_by_tmdb_id(
             parts = {}
             ordinals = {}
             episode_titles: dict[int, str] = {}
+            aired_date_by_ep: dict[str, str] = {}
+            has_any_datetime_precision = False
             aired_episodes: list[int] = []
             today_scheduled_episodes: list[int] = []
             upcoming_episodes: list[int] = []
@@ -3909,13 +4022,10 @@ async def _fetch_seasons_by_tmdb_id(
                             if not rad:
                                 raw_future_or_undated = True
                                 continue
-                            try:
-                                rd = _dt.strptime(rad[:10], "%Y-%m-%d").date()
-                                if rd < today_date or (rd == today_date and len(rad) > 10):
-                                    raw_aired_cnt += 1
-                                else:
-                                    raw_future_or_undated = True
-                            except Exception:
+                            ep_cls, _, _ = _classify_episode_air_time(rad, now_biz)
+                            if ep_cls == "aired":
+                                raw_aired_cnt += 1
+                            else:
                                 raw_future_or_undated = True
                         raw_all_aired = bool(
                             raw_listed_total > 0
@@ -3954,33 +4064,46 @@ async def _fetch_seasons_by_tmdb_id(
                             ep_num = int(ep.get("episode_number") or idx_ep)
                             ad = str(ep.get("air_date") or "").strip()
                             if ad:
-                                try:
-                                    ep_dt = _dt.strptime(ad[:10], "%Y-%m-%d")
-                                    valid_air_dates.append(ep_dt)
-                                    ep_d = ep_dt.date()
+                                ep_cls, iso_d, has_time = _classify_episode_air_time(ad, now_biz)
+                                if ep_cls == "undated":
                                     if ep in regular_eps and ep_num > 0:
-                                        if ep_d < today_date:
+                                        undated_episodes.append(ep_num)
+                                else:
+                                    valid_air_dates.append(_dt.strptime(iso_d, "%Y-%m-%d"))
+                                    if has_time:
+                                        has_any_datetime_precision = True
+                                    if ep in regular_eps and ep_num > 0:
+                                        if ep_cls == "aired":
                                             aired_episodes.append(ep_num)
-                                        elif ep_d == today_date:
-                                            if len(ad) > 10:
-                                                aired_episodes.append(ep_num)
-                                            else:
-                                                today_scheduled_episodes.append(ep_num)
-                                                upcoming_schedule.append({
-                                                    "episode_number": ep_num,
-                                                    "air_date": ad[:10],
-                                                    "is_today": True,
-                                                })
+                                            aired_date_by_ep[str(ep_num)] = iso_d
+                                        elif ep_cls == "today_date_only":
+                                            today_scheduled_episodes.append(ep_num)
+                                            upcoming_schedule.append({
+                                                "episode_number": ep_num,
+                                                "air_date": iso_d,
+                                                "is_today": True,
+                                                "has_time": False,
+                                                "not_yet_reached": False,
+                                            })
+                                        elif ep_cls == "today_future_time":
+                                            today_scheduled_episodes.append(ep_num)
+                                            upcoming_schedule.append({
+                                                "episode_number": ep_num,
+                                                "air_date": iso_d,
+                                                "air_datetime": ad,
+                                                "is_today": True,
+                                                "has_time": True,
+                                                "not_yet_reached": True,
+                                            })
                                         else:
                                             upcoming_episodes.append(ep_num)
                                             upcoming_schedule.append({
                                                 "episode_number": ep_num,
-                                                "air_date": ad[:10],
+                                                "air_date": iso_d,
                                                 "is_today": False,
+                                                "has_time": has_time,
+                                                "not_yet_reached": True,
                                             })
-                                except Exception:
-                                    if ep in regular_eps and ep_num > 0:
-                                        undated_episodes.append(ep_num)
                             elif ep in regular_eps and ep_num > 0:
                                 undated_episodes.append(ep_num)
 
@@ -4034,7 +4157,6 @@ async def _fetch_seasons_by_tmdb_id(
                         elif aired_episodes and (
                             upcoming_episodes
                             or today_scheduled_episodes
-                            or partial_listing
                             or s.get("continuing_announcement")
                         ):
                             finished = False
@@ -4044,7 +4166,11 @@ async def _fetch_seasons_by_tmdb_id(
                             finished = False
                             broadcast_status = "evidence_pending"
                             schedule_verified = False
-                            missing_evidence_reason = "部分正片缺少播出日期且无后续排期或终集依据"
+                            missing_evidence_reason = (
+                                "季表仅返回部分已播明细，后续集数排期尚未公布或同步"
+                                if partial_listing
+                                else "部分正片缺少播出日期且无后续排期或终集依据"
+                            )
                     else:
                         season_air = str(s.get("air_date") or "").strip()
                         s_date = None
@@ -4062,7 +4188,7 @@ async def _fetch_seasons_by_tmdb_id(
                             episodes_info is None
                             and work_status == "Ended"
                             and not s.get("episode_detail_missing")
-                            and not (s_date is not None and 180 <= (today - s_date).days <= 360)
+                            and not (s_date is not None and 180 <= (today_date - s_date.date()).days <= 360)
                         ):
                             finished = True
                             broadcast_status = "finished"
@@ -4091,6 +4217,7 @@ async def _fetch_seasons_by_tmdb_id(
                     finished = True
                     broadcast_status = "finished"
 
+            last_aired_on = max(aired_date_by_ep.values()) if aired_date_by_ep else ""
             seasons_data[sn] = {
                 "total": real_total if real_total > 0 else None,
                 "season_listed": True,
@@ -4111,10 +4238,14 @@ async def _fetch_seasons_by_tmdb_id(
                     "status": broadcast_status,
                     "schedule_verified": schedule_verified,
                     "source": "tmdb_episodes" if (should_fetch_episodes and episodes_info) else "tmdb_season_summary",
-                    "fetched_at": today.isoformat(),
-                    "date_precision": "day" if (aired_episodes or upcoming_episodes or today_scheduled_episodes) else "none",
+                    "fetched_at": today.isoformat(timespec="seconds"),
+                    "date_precision": "datetime" if has_any_datetime_precision else ("day" if (aired_episodes or upcoming_episodes or today_scheduled_episodes) else "none"),
                     "schedule_complete": not partial_listing and not undated_episodes and bool(aired_episodes or upcoming_episodes),
                     "partial_listing": partial_listing,
+                    "season_year": str(s.get("air_date") or "")[:4],
+                    "last_aired_on": last_aired_on,
+                    "aired_date_by_ep": aired_date_by_ep,
+                    "episode_titles": {str(k): v for k, v in episode_titles.items()},
                     "aired_episodes": sorted(set(aired_episodes)),
                     "today_scheduled_episodes": sorted(set(today_scheduled_episodes)),
                     "upcoming_episodes": sorted(set(upcoming_episodes)),
@@ -5584,6 +5715,8 @@ async def _resolve_show_metadata(
     known_douban_bindings: dict[int, str] | None = None,
     neodb_client=None,
     local_max_by_season: dict[int, int] | None = None,
+    recheck_mode: str = "standard",
+    timings_out: dict[str, Any] | None = None,
 ) -> tuple[int | None, dict[int, dict]]:
     """多层闭环媒体元数据解析引擎：
     Pass 1: 本地指定的 TMDB ID 查询 (若有效则保留；若主条目有效但仅缺部分季，绝不把外剧强行当成同剧)
@@ -5787,6 +5920,7 @@ async def _resolve_show_metadata(
     # 3. 豆瓣双轨深度检索与交叉核对
     douban_diagnostics: list[dict[str, Any]] = []
     if _can_query_douban(mp_client):
+        _t0_db = time.monotonic()
         db_id, db_seasons = await _fetch_seasons_via_douban(
             mp_client=mp_client,
             show_name=show_name,
@@ -5798,13 +5932,15 @@ async def _resolve_show_metadata(
             diagnostics=douban_diagnostics,
             known_bindings=known_douban_bindings,
         )
+        if timings_out is not None:
+            timings_out["douban_ms"] = round((time.monotonic() - _t0_db) * 1000, 1)
         for sn in needed_seasons:
             if sn in db_seasons or sn in seasons_data:
                 seasons_data[sn] = _merge_season_sources(seasons_data.get(sn, {}), db_seasons.get(sn))
                 fusion = seasons_data[sn].setdefault("source_fusion", {})
                 fusion["douban_lookup"] = {
                     "status": _douban_lookup_status(douban_diagnostics, sn in db_seasons),
-                    "checked_at": datetime.now().isoformat(),
+                    "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "attempts": douban_diagnostics[-32:],
                 }
         ev["rejected_douban"] = [d for d in douban_diagnostics if d["status"] != "matched"]
@@ -5813,6 +5949,7 @@ async def _resolve_show_metadata(
 
     # 3.5 NeoDB 按需跨源 ID 桥接与季集快照兜底（常规已核实剧季零请求）
     if not ev.get("fetch_failed"):
+        _t0_ndb = time.monotonic()
         await _fetch_seasons_via_neodb(
             show_name=show_name,
             needed_seasons=needed_seasons,
@@ -5826,6 +5963,8 @@ async def _resolve_show_metadata(
             local_max_by_season=local_max_by_season,
             log=log,
         )
+        if timings_out is not None:
+            timings_out["neodb_ms"] = round((time.monotonic() - _t0_ndb) * 1000, 1)
 
     # 4. 若依然无信息且未指定有效 tmdb_id，通过 MoviePilot 兜底检索
     if not is_complete() and not resolved_id and not ev.get("fetch_failed") and mp_client:
@@ -5859,6 +5998,24 @@ async def _resolve_show_metadata(
             )
             if not needs_pack_probe or b_ev.get("upcoming_episodes") or b_ev.get("today_scheduled_episodes"):
                 continue
+            # 符合排期待更新观察候选（近期 0-90 天有连续有日期前缀 + 尾段未知）时，常规核对不在前台等待慢速整季包搜索；仅深度核对执行
+            if recheck_mode != "deep" and b_status == "evidence_pending":
+                _aired_p = sorted({int(x) for x in (b_ev.get("aired_episodes") or []) if str(x).isdigit() and int(x) > 0})
+                _und_p = sorted({int(x) for x in (b_ev.get("undated_episodes") or []) if str(x).isdigit() and int(x) > 0})
+                _last_ad_p = str(b_ev.get("last_aired_on") or "")[:10]
+                if (
+                    _aired_p
+                    and _aired_p == list(range(1, len(_aired_p) + 1))
+                    and (_und_p and min(_und_p) > len(_aired_p))
+                    and re.fullmatch(r"\d{4}-\d{2}-\d{2}", _last_ad_p)
+                ):
+                    try:
+                        _days_p = (datetime.now(BIZ_TZ).date() - datetime.strptime(_last_ad_p, "%Y-%m-%d").date()).days
+                        if 0 <= _days_p <= 90:
+                            continue
+                    except Exception:
+                        pass
+            _t0_pk = time.monotonic()
             conflict: dict[str, Any] = {}
             pack_ev = await _probe_mp_season_pack_evidence(
                 mp_client=mp_client,
@@ -5873,6 +6030,8 @@ async def _resolve_show_metadata(
                 trusted_aliases=trusted_aliases,
                 conflict=conflict,
             )
+            if timings_out is not None:
+                timings_out["season_pack_ms"] = round(timings_out.get("season_pack_ms", 0.0) + (time.monotonic() - _t0_pk) * 1000, 1)
             if pack_ev:
                 last_aired = max((int(n) for n in b_ev.get("aired_episodes") or [] if str(n).isdigit()), default=0)
                 if last_aired > pack_ev["count"]:
