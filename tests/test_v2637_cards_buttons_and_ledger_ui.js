@@ -568,6 +568,61 @@ assert.equal(getEl('batchAnomalyRecheckBtn').disabled, true, '筛选隐藏后无
   await ctx.setLedgerAuditFilter('root_cleaned');
   assert(taskLedgerCalls.every(u => u.startsWith('/api/tasks/task-locked/directory-ledger')), `L07: 任务入口翻页/筛选不得退回全局接口: ${taskLedgerCalls}`);
 
+  // 回归：空壳预览在全局空范围下传 scope_root: '' (非 null)，且 formatApiErrorDetail 绝不输出 [object Object]
+  await ctx.selectLedgerScope('');
+  let capturedEmptyPayload = null;
+  ctx.api = async (url, opts = {}) => {
+    if (url.includes('empty-shell/preview')) {
+      capturedEmptyPayload = JSON.parse(opts.body || '{}');
+      return {
+        ok: true,
+        plan_id: 'plan-bytes',
+        executable_count: 1,
+        protected_count: 0,
+        read_failed_count: 0,
+        items: [{
+          path: '/src/empty_bytes',
+          name: 'empty_bytes',
+          executable: true,
+          total_bytes: 2048,
+          files_to_delete: [{ name: 'poster.jpg', size: 2048 }],
+        }],
+      };
+    }
+    return { ok: true };
+  };
+  await ctx.previewEmptyShellCleanup(['/src/empty_bytes']);
+  assert.strictEqual(capturedEmptyPayload.scope_root, '', '全局模式空壳预览必须传空字符串 scope_root 而非 null');
+  const previewHtml = getEl('directoryLedgerPreviewZone').innerHTML;
+  assert(previewHtml.includes('2.0 KB') && !previewHtml.includes('大小未知'), `空壳预览必须按 total_bytes 渲染体积，而非大小未知: ${previewHtml}`);
+
+  const fmt422Ctx = {
+    console: { error() {} },
+    location: { origin: 'http://127.0.0.1:18080' },
+    fetch: async () => ({
+      ok: false,
+      status: 422,
+      statusText: 'Unprocessable Entity',
+      json: async () => ({ detail: [{ type: 'string_type', loc: ['body', 'scope_root'], msg: 'Input should be a valid string' }] }),
+    }),
+  };
+  vm.createContext(fmt422Ctx);
+  const apiMatch = html.match(/async function api\([^]*?\r?\n    \}/);
+  assert(apiMatch, 'Missing async function api');
+  vm.runInContext(apiMatch[0], fmt422Ctx);
+  let err422 = null;
+  try { await fmt422Ctx.api('/api/test', { method: 'POST', body: '{}' }); } catch (e) { err422 = e; }
+  assert(err422 && !String(err422.message).includes('[object Object]') && String(err422.message).includes('scope_root'), `422 数组报错必须格式化为可读文案: ${err422 && err422.message}`);
+  fmt422Ctx.fetch = async () => ({
+    ok: false,
+    status: 400,
+    statusText: 'Bad Request',
+    json: async () => ({ detail: { message: '预览计划已失效' } }),
+  });
+  let errObj = null;
+  try { await fmt422Ctx.api('/api/test', { method: 'POST', body: '{}' }); } catch (e) { errObj = e; }
+  assert.strictEqual(errObj && errObj.message, '预览计划已失效');
+
   console.log('ALL v2.6.37 CARDS, BUTTONS, RECHECK & LEDGER UI ACCEPTANCE TESTS PASSED!');
 })().catch((err) => {
   console.error(err);

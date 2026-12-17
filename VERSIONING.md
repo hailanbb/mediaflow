@@ -1,5 +1,10 @@
 # MediaFlow 版本管理
 
+## v2.6.38 实盘空壳清理全局范围参数校验与通用 API 错误格式化修复（2026-12-17）
+
+- **修复全局「全部已登记分类」下空壳清理预览/执行、剧根收尾执行及回执清除触发 `HTTP 422`（`app/api/tasks.py`、`app/api/archive.py`、`frontend/index.html`）**　在全局空范围下，前端原先对 `scope_root` / `expected_audit_version` 发送 JSON `null`，触发 Pydantic 非可选 `str = ""` 的 `422 Unprocessable Entity` 校验失败。现双端加固：前端 4 处请求统一传空字符串 `""`，后端 `DirectoryLedgerRefreshRequest`、`EmptyShellPreviewRequest`、`EmptyShellExecuteRequest`、`ClearCleanupAuditsRequest` 与 `ShowRootCleanupExecuteRequest` 同步放宽为 `str | None = ""` 并在路由层归一化，兼顾旧前端缓存兼容。
+- **修复通用 `api()` 遭遇 FastAPI `422` 数组报错渲染为 `[object Object]` 与空壳预览体积显示对齐（`frontend/index.html`、`app/services/directory_ledger_service.py`）**　在自包含的 `api()` 内置 `fmtDetail` 格式化 FastAPI 校验错误数组与结构化对象为可读字段提示，彻底消除全站 `[object Object]` 报错；同时对齐空壳预览单项 `total_bytes` / `estimated_bytes` 字段，消除预估释放体积误显「大小未知」；补充前后端专项回归用例并全量回归通过。
+
 ## v2.6.37 单季核对故障修复、卡片按钮按概率排序与双入口实盘目录审计重构（2026-12-17）
 
 - **根治「核对本季」提交后构卡双连续故障、复用统一构卡器与分离提交/展示态（`app/api/tasks.py`、`frontend/index.html`）**　修复 `_serialize_single_work_record` 调用 `prefetch_gap_fill_state` 漏传 `task_id` 与读取 `target_plan["best_rec"]`（实际为 `primary_rec`）两处连续程序错误；抽离 `_load_task_work_plans` / `_materialize_work_plans` 与前端 `mapRawSeasonToCardItem`，使单卡复核、只读重载与完整列表共用同一套分组、主记录选择、补缺视图与映射逻辑（清理失效路径不回填旧值，消除 `{**ser, **work}` 拼合漂移）。引入 `commit_state`（`not_committed / saved / superseded`）、`view_state`（`pending / ready / reload_required / closed`）、`record_disposition` 及脱敏诊断（隐藏 Python 堆栈与内部枚举），新增只读单卡端点 `GET /api/tasks/{task_id}/seasons/card`：提交后构卡失败时先静默只读重载一次，仍失败则明确告知「本季核对结果已保存，卡片未能更新。无需再次核对」并提供「重新加载卡片」与「查看诊断」（禁用重复提交）；修复轮询 90 次上限误把在途卡片从页面移除的缺陷（非终态保留原卡并支持按 `job_id` 续查及切回前台恢复，仅明确 `closed` 才移卡），统一 `deep` 模式 `first_result_ms` 字段与五模块顶栏计数原子同步，跨模块移动原位提示并指向新主记录 ID。

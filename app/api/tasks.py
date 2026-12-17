@@ -181,27 +181,27 @@ async def create_task(
 
 
 class DirectoryLedgerRefreshRequest(BaseModel):
-    scope_root: str = ""
+    scope_root: str | None = ""
     refresh_all_known: bool = False
 
 
 class EmptyShellPreviewRequest(BaseModel):
     paths: list[str] = []
-    scope_root: str = ""
+    scope_root: str | None = ""
 
 
 class EmptyShellExecuteRequest(BaseModel):
     plan_id: str
     selected_paths: list[str] | None = None
-    scope_root: str = ""
+    scope_root: str | None = ""
 
 
 class ClearCleanupAuditsRequest(BaseModel):
-    scope_root: str = ""
+    scope_root: str | None = ""
     keep_pending: bool = True
     include_retained: bool = False
     dry_run: bool = False
-    expected_audit_version: str = ""
+    expected_audit_version: str | None = ""
 
 
 @router.get("/audit/directory-ledger")
@@ -302,7 +302,7 @@ async def preview_empty_shell_cleanup_endpoint(
 
     try:
         return await build_empty_shell_cleanup_preview(
-            db, paths=body.paths, scope_root=body.scope_root
+            db, paths=body.paths, scope_root=body.scope_root or ""
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -320,7 +320,7 @@ async def execute_empty_shell_cleanup_endpoint(
         db,
         plan_id=body.plan_id,
         selected_paths=body.selected_paths,
-        scope_root=body.scope_root,
+        scope_root=body.scope_root or "",
     )
 
 
@@ -334,11 +334,11 @@ async def clear_directory_cleanup_audits_endpoint(
 
     return await clear_completed_cleanup_audits(
         db,
-        scope_root=body.scope_root,
+        scope_root=body.scope_root or "",
         keep_pending=body.keep_pending,
         include_retained=body.include_retained,
         dry_run=body.dry_run,
-        expected_audit_version=body.expected_audit_version,
+        expected_audit_version=body.expected_audit_version or "",
     )
 
 

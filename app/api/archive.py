@@ -7517,7 +7517,7 @@ class ShowRootCleanupPreviewRequest(BaseModel):
 class ShowRootCleanupExecuteRequest(BaseModel):
     plan_id: str
     selected_show_paths: list[str] | None = None
-    scope_root: str = ""
+    scope_root: str | None = ""
 
 
 @router.post("/show-root-cleanup/preview")
@@ -7548,7 +7548,7 @@ async def execute_show_root_cleanup(
         db,
         plan_id=body.plan_id,
         selected_show_paths=body.selected_show_paths,
-        scope_root=body.scope_root,
+        scope_root=body.scope_root or "",
     )
 
 

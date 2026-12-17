@@ -3466,6 +3466,35 @@
 
     // ── 通用 fetch 封装 ─────────────────────────────────────
     async function api(path, opts = {}) {
+      const fmtDetail = (detail, fallback = '请求失败') => {
+        if (detail === null || detail === undefined) return fallback;
+        if (typeof detail === 'string') return detail.trim() || fallback;
+        if (Array.isArray(detail)) {
+          const parts = detail.map((item) => {
+            if (typeof item === 'string') return item.trim();
+            if (item && typeof item === 'object') {
+              const loc = Array.isArray(item.loc)
+                ? item.loc.filter((seg) => seg !== 'body' && seg !== 'query').join('.')
+                : '';
+              const msg = item.msg || item.message || item.detail || '';
+              if (loc && msg) return `${loc}: ${msg}`;
+              if (msg) return String(msg);
+              try { return JSON.stringify(item); } catch (_) { return ''; }
+            }
+            return String(item || '');
+          }).filter(Boolean);
+          return parts.length ? `参数校验失败（${parts.join('；')}）` : fallback;
+        }
+        if (typeof detail === 'object') {
+          const direct = detail.message || detail.error || detail.hint || detail.detail;
+          if (typeof direct === 'string' && direct.trim()) return direct.trim();
+          if (Array.isArray(direct) || (direct && typeof direct === 'object')) {
+            return fmtDetail(direct, fallback);
+          }
+          try { return JSON.stringify(detail); } catch (_) { return fallback; }
+        }
+        return String(detail) || fallback;
+      };
       try {
         const resp = await fetch(path, {
           headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
@@ -3473,8 +3502,13 @@
         });
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({ detail: resp.statusText }));
-          const httpErr = new Error(err.detail || err.message || `HTTP ${resp.status}`);
+          const errMsg = fmtDetail(
+            err && err.detail !== undefined ? err.detail : (err && err.message),
+            `HTTP ${resp.status}`,
+          );
+          const httpErr = new Error(errMsg);
           httpErr.status = resp.status;
+          httpErr.detail = err && err.detail;
           throw httpErr;
         }
         return resp.json();
@@ -21261,7 +21295,7 @@
       try {
         const prev = await api('/api/tasks/audit/directory-ledger/empty-shell/preview', {
           method: 'POST',
-          body: JSON.stringify({ paths, scope_root: reqScope || null }),
+          body: JSON.stringify({ paths, scope_root: reqScope || '' }),
         });
         if (rev !== ledgerPreviewRevision || _ledgerState.appliedScope !== reqScope) return;
         _ledgerState.activePreviewPlan = null;
@@ -21315,8 +21349,9 @@
       const checkedCount = _ledgerState.planCheckedEmptyPaths.size;
       const checkedItems = items.filter(x => x.executable && _ledgerState.planCheckedEmptyPaths.has(x.path));
       const totalFilesToRemove = checkedItems.reduce((s, it) => s + (it.files_to_delete || []).length, 0);
-      const totalBytes = checkedItems.every(it => it.estimated_bytes != null)
-        ? _formatBytesApprox(checkedItems.reduce((s, it) => s + Number(it.estimated_bytes || 0), 0))
+      const getItemBytes = (it) => (it && it.total_bytes != null ? it.total_bytes : it?.estimated_bytes);
+      const totalBytes = checkedItems.every(it => getItemBytes(it) != null)
+        ? _formatBytesApprox(checkedItems.reduce((s, it) => s + Number(getItemBytes(it) || 0), 0))
         : '大小未知';
 
       const rowsHtml = items.map(it => {
@@ -21342,9 +21377,10 @@
           ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
           : 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300';
 
+        const itemBytes = getItemBytes(it);
         const fileListHtml = files.length
           ? `<div class="text-[11px] text-slate-600 dark:text-slate-300 space-y-1">
-              <div>待移除文件（共 ${files.length} 项 · ${_formatBytesApprox(it.estimated_bytes)}）：</div>
+              <div>待移除文件（共 ${files.length} 项 · ${_formatBytesApprox(itemBytes)}）：</div>
               <div class="font-mono break-all bg-white/80 dark:bg-slate-900/60 p-2 rounded border border-slate-200/70 dark:border-slate-700 max-h-36 overflow-y-auto space-y-0.5">
                 ${shownFiles.map((f, i) => `<div>${i + 1}. ${escapeHtml(f.rel_path || f.name)}${f.size != null ? ` (${_formatBytesApprox(f.size)})` : ''}</div>`).join('')}
               </div>
@@ -21405,7 +21441,7 @@
           body: JSON.stringify({
             plan_id: planId,
             selected_paths: selectedPaths,
-            scope_root: _ledgerState.appliedScope || null,
+            scope_root: _ledgerState.appliedScope || '',
           }),
         });
         const results = Array.isArray(res.results) ? res.results : [];
@@ -21516,7 +21552,7 @@
           body: JSON.stringify({
             plan_id: planId,
             selected_show_paths: selectedShowPaths,
-            scope_root: _ledgerState.appliedScope || null,
+            scope_root: _ledgerState.appliedScope || '',
           }),
         });
         _ledgerState.lastExecReceipt = {
@@ -21618,7 +21654,7 @@
             keep_pending: true,
             include_retained: Boolean(prev.include_retained),
             dry_run: false,
-            expected_audit_version: prev.audit_version || null,
+            expected_audit_version: prev.audit_version || '',
           }),
         });
         _ledgerState.clearAuditPreview = null;

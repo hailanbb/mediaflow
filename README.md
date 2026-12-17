@@ -1,6 +1,6 @@
 # MediaFlow
 
-**当前版本 v2.6.37** · 2026-12-17 · [版本记录](VERSIONING.md) · [按版本恢复](RECOVERY.md) · [历史源码索引](VERSIONS.md)
+**当前版本 v2.6.38** · 2026-12-17 · [版本记录](VERSIONING.md) · [按版本恢复](RECOVERY.md) · [历史源码索引](VERSIONS.md)
 
 MediaFlow 连接 CloudDrive2（CD2）和 MoviePilot（MP），把源库与归档库中同一作品的不同季分开核对。你可以从初检开始，决定哪些文件留在源端、哪些移入归档库、哪些缺集需要补齐。归档目录可供 Emby 或 Jellyfin 扫描。
 
@@ -13,6 +13,10 @@ MediaFlow 连接 CloudDrive2（CD2）和 MoviePilot（MP），把源库与归档
 | 排查失联、错季、误报、未收尾 | [操作说明](OPERATIONS.md) |
 
 **仓库与个人数据分开保管。** 主仓 [hailanbb/mediaflow](https://github.com/hailanbb/mediaflow) 的 `master` 维护一套 Windows 和 Docker 共用源码。镜像 [hailanbb/media-tools](https://github.com/hailanbb/media-tools) 的 `main` 分为 `mediaflow-win` 和 `mediaflow-docker` 两个目录。下方命令以主仓为准。Git 只能取回已提交的程序、模板和文档。要恢复某天的任务、人工确认和操作记录，还需要你保存的对应数据快照、私有配置与相同挂载关系。
+
+## v2.6.38 更新要点
+
+- **修复全局模式实盘空壳清理预览 `HTTP 422` 与 `[object Object]` 报错**：全局范围下前端清理/回执清除请求统一传空串 `""` 而非 `null`，后端相关请求模型同步兼容 `str | None = ""` 防止旧缓存触发参数校验失败；通用 `api()` 内置 FastAPI `422` 校验数组与结构化错误对象可读格式化（彻底杜绝 `[object Object]`），并补齐空壳预览预估释放体积 `total_bytes`/`estimated_bytes` 字段对齐。
 
 ## v2.6.37 更新要点
 
@@ -55,7 +59,7 @@ MediaFlow 连接 CloudDrive2（CD2）和 MoviePilot（MP），把源库与归档
 先取得仓库源码。下面两种部署方式都从仓库根目录执行，已有工作副本可直接进入该目录。
 
 ```sh
-git clone --branch v2.6.37 https://github.com/hailanbb/mediaflow.git
+git clone --branch v2.6.38 https://github.com/hailanbb/mediaflow.git
 cd mediaflow
 ```
 

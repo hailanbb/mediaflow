@@ -1633,6 +1633,7 @@ async def build_empty_shell_cleanup_preview(
                 "shell_kind": "pure_empty",
                 "files_to_delete": [],
                 "total_bytes": 0,
+                "estimated_bytes": 0,
                 "dirs_inner_to_outer": [],
                 "archive_peer": {"matched": False, "archive_show_path": "", "path": "", "video_count": 0},
             }
@@ -1702,6 +1703,7 @@ async def build_empty_shell_cleanup_preview(
             item_plan["archive_peer"] = await _find_archive_peer_summary(cd2, top_path)
             item_plan["files_to_delete"] = files_to_delete
             item_plan["total_bytes"] = sum(int(f.get("size") or 0) for f in files_to_delete)
+            item_plan["estimated_bytes"] = item_plan["total_bytes"]
             item_plan["dirs_inner_to_outer"] = dirs_inner_to_outer
             item_plan["shell_kind"] = "pure_empty" if not files_to_delete else "scrape_only_shell"
 
