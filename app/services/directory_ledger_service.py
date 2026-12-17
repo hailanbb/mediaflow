@@ -54,6 +54,25 @@ _ACTIONABLE_LEDGER_STATUSES = {
     "read_failed",
     "unscanned",
 }
+_INCOMPLETE_LEDGER_STATUSES = {"read_failed", "unscanned"}
+_CLEARABLE_AUDIT_STATES_DEFAULT = ("root_cleaned",)
+_CLEARABLE_AUDIT_STATES_WITH_RETAINED = ("root_cleaned", "root_retained_expected")
+_PROTECTED_AUDIT_STATES = {
+    "root_cleanup_pending",
+    "cleanup_failed",
+    "unknown",
+    "partial",
+    "executing",
+}
+
+
+def _utc_iso(dt: datetime | None) -> str | None:
+    """将数据库中的 UTC datetime 转为显式带 +00:00 的 ISO 字符串，避免前端时区偏差。"""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc).isoformat(timespec="seconds")
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
 def _is_active_download_temp_file(name: str | None) -> bool:
@@ -320,32 +339,58 @@ async def sync_source_directory_ledger(
         if r.cd2_id and r.ledger_status != "deleted_verified"
     }
 
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_utc = datetime.now(timezone.utc)
+    now_naive = now_utc.replace(tzinfo=None)
+    now_iso = now_utc.isoformat(timespec="seconds")
     curr_items = list(ledger_payload.get("items") or [])
     curr_paths = {it["path"] for it in curr_items if it.get("path")}
 
     added_dirs: list[str] = []
     removed_dirs: list[str] = []
     renamed_dirs: list[dict[str, str]] = []
+    renamed_old_to_new: dict[str, str] = {}
 
     for it in curr_items:
         dp = it["path"]
         cid = str(it.get("cd2_id") or "")
         diff_tag = "unchanged"
+        renamed_from = ""
         if dp not in prev_active_by_path:
             if cid and cid in prev_by_cd2_id and prev_by_cd2_id[cid].dir_path != dp:
                 old_p = prev_by_cd2_id[cid].dir_path
                 diff_tag = "renamed"
+                renamed_from = old_p
+                renamed_old_to_new[old_p] = dp
                 renamed_dirs.append({"old_path": old_p, "new_path": dp, "cd2_id": cid})
             else:
                 diff_tag = "added"
                 added_dirs.append(dp)
+        else:
+            prev_r = prev_active_by_path[dp]
+            if (
+                prev_r.ledger_status != it["ledger_status"]
+                or int(prev_r.video_file_count or 0) != int(it.get("video_file_count") or 0)
+                or int(prev_r.total_file_count or 0) != int(it.get("total_file_count") or 0)
+                or int(prev_r.physical_season_count or 0) != int(it.get("physical_season_count") or 0)
+            ):
+                diff_tag = "changed"
 
-        detail_obj = {
+        detail_obj: dict[str, Any] = {
             "nested_children": it.get("nested_children") or [],
             "error": it.get("error") or "",
             "diff_status": diff_tag,
+            "changed_at": now_iso,
         }
+        if renamed_from:
+            detail_obj["renamed_from"] = renamed_from
+        if dp in prev_active_by_path:
+            prev_r = prev_active_by_path[dp]
+            detail_obj["prev_status"] = prev_r.ledger_status
+            detail_obj["prev_counts"] = {
+                "physical_season_count": int(prev_r.physical_season_count or 0),
+                "video_file_count": int(prev_r.video_file_count or 0),
+                "total_file_count": int(prev_r.total_file_count or 0),
+            }
         row = prev_by_all_path.get(dp)
         if row is None:
             row = SourceDirectoryLedger(
@@ -385,13 +430,60 @@ async def sync_source_directory_ledger(
             row.updated_at = now_naive
 
     # 仅在根读取成功且非局部重试时，将上次存在但本次已不在顶层列表中的目录标为 deleted_verified
+    # 若已被 cd2_id 识别为改名，则单列为 renamed，不重复计入 removed_dirs
     if not is_partial_scan and not ledger_payload.get("root_read_failed"):
         for old_p, old_row in prev_active_by_path.items():
             if old_p not in curr_paths:
-                removed_dirs.append(old_p)
+                old_det = {}
+                try:
+                    old_det = json.loads(old_row.detail_json or "{}")
+                except Exception:
+                    old_det = {}
+                if not isinstance(old_det, dict):
+                    old_det = {}
+                old_det["prev_status"] = old_row.ledger_status
+                old_det["prev_counts"] = {
+                    "physical_season_count": int(old_row.physical_season_count or 0),
+                    "video_file_count": int(old_row.video_file_count or 0),
+                    "total_file_count": int(old_row.total_file_count or 0),
+                }
+                old_det["changed_at"] = now_iso
+                if old_p in renamed_old_to_new:
+                    old_det["diff_status"] = "renamed_from"
+                    old_det["renamed_to"] = renamed_old_to_new[old_p]
+                else:
+                    old_det["diff_status"] = "removed"
+                    removed_dirs.append(old_p)
+                old_row.detail_json = json.dumps(old_det, ensure_ascii=False)
                 old_row.ledger_status = "deleted_verified"
                 old_row.checked_at = now_naive
                 old_row.updated_at = now_naive
+
+        # 记录分类级盘点结果（含“成功盘点为 0 个目录”状态，与“从未盘点/读取失败”严格区分，L09）
+        scan_marker_id = f"ledger_scan:{norm_scope}"
+        marker_payload = {
+            "scope_root": norm_scope,
+            "checked_at": now_iso,
+            "verified_empty": len(curr_items) == 0,
+            "top_level_dir_count": len(curr_items),
+            "origin_task_id": origin_task_id or "",
+        }
+        existing_marker = await db.get(OperationLog, scan_marker_id)
+        if existing_marker is not None:
+            existing_marker.status = "completed"
+            existing_marker.detail_json = json.dumps(marker_payload, ensure_ascii=False)
+            existing_marker.created_at = now_naive
+        else:
+            db.add(
+                OperationLog(
+                    id=scan_marker_id,
+                    task_id=origin_task_id,
+                    action="ledger_scope_scan",
+                    status="completed",
+                    detail_json=json.dumps(marker_payload, ensure_ascii=False),
+                    created_at=now_naive,
+                )
+            )
 
     return {
         "added_dirs": sorted(added_dirs),
@@ -415,17 +507,27 @@ async def query_directory_ledger_and_audits(
     scope_root: str = "",
     include_deleted: bool = False,
     summary_only: bool = False,
+    filter_status: str = "",
+    search: str = "",
+    archive_match: str = "",
+    sort_by: str = "default",
+    offset: int = 0,
+    limit: int = 0,
     audit_offset: int = 0,
+    audit_limit: int = 200,
     audit_state: str = "",
+    audit_search: str = "",
+    task_id: str | None = None,
 ) -> dict[str, Any]:
-    """读取独立实盘目录账本与跨任务清理审计记录（即使扫描任务已删除仍可完整查阅）."""
+    """读取独立实盘目录账本与跨任务清理审计记录（支持分页、搜索、去重待办、UTC 对齐与任务差异对照）."""
+    import hashlib
+
     settings = get_settings()
     norm_configured_root = (
         normalize_dir_path(settings.source_root) if settings.source_root else ""
     )
     norm_scope = normalize_dir_path(scope_root) if scope_root else ""
 
-    # 聚合全部已登记分类范围（供前端提供快捷切换，避免误拿总根做精确等值查出 0 条）
     ledger = SourceDirectoryLedger
     active = ledger.ledger_status != "deleted_verified"
     actionable = ledger.ledger_status.in_(_ACTIONABLE_LEDGER_STATUSES)
@@ -441,14 +543,46 @@ async def query_directory_ledger_and_audits(
         if norm_scope:
             totals = totals.where(_under(ledger.scope_root, norm_scope))
         total, actions = (await db.execute(totals)).one()
-        return {"counts": {"top_level_dir_count": total}, "actionable_count": actions or 0,
-                "pending_root_audit_count": pending_root_audit_count,
-                "total_actionable_count": (actions or 0) + pending_root_audit_count}
+        act_paths_q = select(ledger.dir_path).where(active, actionable)
+        if norm_scope:
+            act_paths_q = act_paths_q.where(_under(ledger.scope_root, norm_scope))
+        act_paths = {normalize_dir_path(p) for p in (await db.scalars(act_paths_q)).all() if p}
+        pend_paths = {
+            normalize_dir_path(p)
+            for p in (await db.scalars(audit_stmt.with_only_columns(DirectoryCleanupAudit.source_show_path).where(pending))).all()
+            if p
+        }
+        dedup_cnt = len(act_paths | pend_paths)
+        return {
+            "counts": {"top_level_dir_count": int(total or 0)},
+            "actionable_count": int(actions or 0),
+            "pending_root_audit_count": int(pending_root_audit_count or 0),
+            "dedup_actionable_count": dedup_cnt,
+            "total_actionable_count": int(actions or 0) + int(pending_root_audit_count or 0),
+        }
+
     all_scope_rows = (await db.execute(select(
-        ledger.scope_root, func.count(ledger.id).label("total"),
+        ledger.scope_root,
+        func.count(ledger.id).label("total"),
         func.sum(case((actionable, 1), else_=0)).label("actions"),
-        func.min(ledger.checked_at).label("checked_at"),
+        func.min(ledger.checked_at).label("oldest_checked_at"),
+        func.max(ledger.checked_at).label("latest_checked_at"),
     ).where(active).group_by(ledger.scope_root))).all()
+
+    # 检查是否存在已盘点为空的分类标记 (L09)
+    scan_markers_rows = list((await db.scalars(
+        select(OperationLog).where(OperationLog.action == "ledger_scope_scan")
+    )).all())
+    scope_scan_markers: dict[str, dict[str, Any]] = {}
+    for sm in scan_markers_rows:
+        try:
+            det = json.loads(sm.detail_json or "{}")
+            sk = normalize_dir_path(det.get("scope_root") or "")
+            if sk:
+                scope_scan_markers[sk] = det
+        except Exception:
+            continue
+
     scope_agg: dict[str, dict[str, Any]] = {}
     for sr in all_scope_rows:
         sk = normalize_dir_path(sr.scope_root)
@@ -466,13 +600,39 @@ async def query_directory_ledger_and_audits(
                 "total_dirs": 0,
                 "actionable_count": 0,
                 "checked_at": None,
+                "oldest_checked_at": None,
+                "latest_checked_at": None,
+                "verified_empty": False,
             },
         )
-        entry["total_dirs"] += sr.total
-        entry["actionable_count"] += sr.actions
-        sr_ts = sr.checked_at.isoformat() if sr.checked_at else None
-        if sr_ts and (entry["checked_at"] is None or sr_ts > entry["checked_at"]):
-            entry["checked_at"] = sr_ts
+        entry["total_dirs"] += int(sr.total or 0)
+        entry["actionable_count"] += int(sr.actions or 0)
+        old_ts = _utc_iso(sr.oldest_checked_at)
+        lat_ts = _utc_iso(sr.latest_checked_at)
+        if old_ts and (entry["oldest_checked_at"] is None or old_ts < entry["oldest_checked_at"]):
+            entry["oldest_checked_at"] = old_ts
+        if lat_ts and (entry["latest_checked_at"] is None or lat_ts > entry["latest_checked_at"]):
+            entry["latest_checked_at"] = lat_ts
+            entry["checked_at"] = lat_ts
+
+    # 纳入已核实盘点为空（0 目录）的分类标记
+    for sk, mdet in scope_scan_markers.items():
+        if sk not in scope_agg and mdet.get("verified_empty"):
+            scope_agg[sk] = {
+                "scope_root": sk,
+                "label": (
+                    sk[len(norm_configured_root) :].lstrip("/")
+                    if norm_configured_root and sk.startswith(norm_configured_root + "/")
+                    else sk
+                ),
+                "total_dirs": 0,
+                "actionable_count": 0,
+                "checked_at": mdet.get("checked_at"),
+                "oldest_checked_at": mdet.get("checked_at"),
+                "latest_checked_at": mdet.get("checked_at"),
+                "verified_empty": True,
+            }
+
     available_scopes = sorted(
         scope_agg.values(),
         key=lambda x: (-int(x["actionable_count"]), str(x["scope_root"])),
@@ -480,22 +640,53 @@ async def query_directory_ledger_and_audits(
 
     stmt = select(SourceDirectoryLedger)
     if norm_scope:
-        # 兼容总根聚合查询（如 /115/Library_incs/nas 匹配其下所有子分类账本）与精确子分类查询
         stmt = stmt.where(_under(ledger.scope_root, norm_scope))
     if not include_deleted:
         stmt = stmt.where(SourceDirectoryLedger.ledger_status != "deleted_verified")
-    stmt = stmt.order_by(SourceDirectoryLedger.dir_name)
+    stmt = stmt.order_by(SourceDirectoryLedger.dir_path, SourceDirectoryLedger.id)
     rows = list((await db.scalars(stmt)).all())
 
+    # 另查询当前目录下最近标记为 deleted_verified 的记录，用于任务差异解释与审计路径对照
+    all_scope_deleted_rows: list[SourceDirectoryLedger] = []
+    if norm_scope and not include_deleted:
+        all_scope_deleted_rows = list((await db.scalars(
+            select(SourceDirectoryLedger).where(
+                _under(ledger.scope_root, norm_scope),
+                SourceDirectoryLedger.ledger_status == "deleted_verified",
+            )
+        )).all())
+    elif include_deleted:
+        all_scope_deleted_rows = [r for r in rows if r.ledger_status == "deleted_verified"]
+
+    # 审计统计与查询（支持搜索与筛选）
     audit_counts = dict((await db.execute(audit_stmt.with_only_columns(
         DirectoryCleanupAudit.root_state, func.count(DirectoryCleanupAudit.id)
     ).group_by(DirectoryCleanupAudit.root_state))).all())
-    if audit_state:
-        audit_stmt = audit_stmt.where(DirectoryCleanupAudit.root_state == audit_state)
-    audit_total = await db.scalar(audit_stmt.with_only_columns(func.count(DirectoryCleanupAudit.id)))
-    audit_stmt = audit_stmt.order_by(pending.desc(), DirectoryCleanupAudit.updated_at.desc(),
-                                     DirectoryCleanupAudit.id).offset(max(0, audit_offset)).limit(200)
-    audits = list((await db.scalars(audit_stmt)).all())
+    filtered_audit_stmt = audit_stmt
+    norm_audit_state = str(audit_state or "").strip()
+    if norm_audit_state and norm_audit_state != "all":
+        if norm_audit_state == "failed_or_partial":
+            filtered_audit_stmt = filtered_audit_stmt.where(
+                DirectoryCleanupAudit.root_state.in_(("cleanup_failed", "partial", "unknown"))
+            )
+        else:
+            filtered_audit_stmt = filtered_audit_stmt.where(DirectoryCleanupAudit.root_state == norm_audit_state)
+    norm_audit_search = str(audit_search or "").strip().lower()
+    if norm_audit_search:
+        like_pat = f"%{norm_audit_search}%"
+        filtered_audit_stmt = filtered_audit_stmt.where(
+            func.lower(DirectoryCleanupAudit.show_name).like(like_pat)
+            | func.lower(DirectoryCleanupAudit.source_show_path).like(like_pat)
+            | func.lower(func.coalesce(DirectoryCleanupAudit.tmdb_id, "")).like(like_pat)
+        )
+    audit_total = int(await db.scalar(filtered_audit_stmt.with_only_columns(func.count(DirectoryCleanupAudit.id))) or 0)
+    eff_audit_limit = max(1, min(int(audit_limit or 200), 500))
+    eff_audit_offset = max(0, int(audit_offset or 0))
+    audits = list((await db.scalars(
+        filtered_audit_stmt.order_by(
+            pending.desc(), DirectoryCleanupAudit.updated_at.desc(), DirectoryCleanupAudit.id
+        ).offset(eff_audit_offset).limit(eff_audit_limit)
+    )).all())
 
     counts = {
         "top_level_dir_count": 0,
@@ -509,19 +700,29 @@ async def query_directory_ledger_and_audits(
         "empty_dir_count": 0,
         "read_failed_count": 0,
         "unscanned_count": 0,
+        "incomplete_count": 0,
+        "deleted_verified_count": len(all_scope_deleted_rows),
         "physical_season_dir_count": 0,
         "total_file_count": 0,
         "video_file_count": 0,
     }
-    ledger_items: list[dict[str, Any]] = []
+    all_ledger_items: list[dict[str, Any]] = []
     latest_checked: str | None = None
     oldest_checked: str | None = None
+    actionable_dir_paths: set[str] = set()
+    current_status_by_path: dict[str, dict[str, Any]] = {}
 
     for r in rows:
         det = json.loads(r.detail_json or "{}")
-        ts_str = r.checked_at.isoformat() if r.checked_at else None
+        ts_str = _utc_iso(r.checked_at)
         if ts_str and (latest_checked is None or ts_str > latest_checked):
             latest_checked = ts_str
+        norm_dp = normalize_dir_path(r.dir_path)
+        current_status_by_path[norm_dp] = {
+            "ledger_status": r.ledger_status,
+            "checked_at": ts_str,
+            "video_file_count": int(r.video_file_count or 0),
+        }
         if r.ledger_status != "deleted_verified":
             if ts_str and (not oldest_checked or ts_str < oldest_checked):
                 oldest_checked = ts_str
@@ -530,6 +731,8 @@ async def query_directory_ledger_and_audits(
             counts["total_file_count"] += int(r.total_file_count or 0)
             counts["video_file_count"] += int(r.video_file_count or 0)
             st = r.ledger_status
+            if st in _ACTIONABLE_LEDGER_STATUSES:
+                actionable_dir_paths.add(norm_dp)
             if st == "managed":
                 counts["managed_with_video_count"] += 1
             elif st == "attachment_shell":
@@ -551,8 +754,9 @@ async def query_directory_ledger_and_audits(
             elif st == "unscanned":
                 counts["unscanned_count"] += 1
 
-        ledger_items.append(
+        all_ledger_items.append(
             {
+                "id": r.id,
                 "path": r.dir_path,
                 "name": r.dir_name,
                 "scope_root": r.scope_root,
@@ -569,11 +773,115 @@ async def query_directory_ledger_and_audits(
                 "diff_status": det.get("diff_status") or "unchanged",
                 "origin_task_id": r.origin_task_id,
                 "checked_at": ts_str,
+                "last_scanned_at": ts_str,
+                "read_complete": r.ledger_status not in _INCOMPLETE_LEDGER_STATUSES,
             }
         )
 
+    counts["incomplete_count"] = counts["read_failed_count"] + counts["unscanned_count"]
+    for dr in all_scope_deleted_rows:
+        norm_dp = normalize_dir_path(dr.dir_path)
+        if norm_dp not in current_status_by_path:
+            current_status_by_path[norm_dp] = {
+                "ledger_status": "deleted_verified",
+                "checked_at": _utc_iso(dr.checked_at),
+                "video_file_count": 0,
+            }
+
+    # 若当前范围没有任何活动目录，但存在成功的“盘点为空”标记，标示 ledger_verified_empty=True (L09)
+    scope_marker = scope_scan_markers.get(norm_scope) if norm_scope else None
+    ledger_verified_empty = False
+    if counts["top_level_dir_count"] == 0:
+        if scope_marker and scope_marker.get("verified_empty"):
+            ledger_verified_empty = True
+            if not latest_checked and scope_marker.get("checked_at"):
+                latest_checked = scope_marker["checked_at"]
+                oldest_checked = scope_marker["checked_at"]
+        elif all_scope_deleted_rows:
+            ledger_verified_empty = True
+            for dr in all_scope_deleted_rows:
+                dts = _utc_iso(dr.checked_at)
+                if dts and (not latest_checked or dts > latest_checked):
+                    latest_checked = dts
+
+    # 稳定排序：未读全（read_failed / unscanned）最前，其次待核查异常，其次其余，最后按 path + id 稳定分页 (L01)
+    _status_rank = {
+        "read_failed": 0,
+        "unscanned": 1,
+        "nested_same_id": 2,
+        "attachment_shell": 3,
+        "season_attachment_only": 4,
+        "empty_dir": 5,
+        "category_container": 6,
+        "managed": 7,
+        "deleted_verified": 8,
+    }
+    if sort_by == "name":
+        all_ledger_items.sort(key=lambda x: (str(x["name"]).lower(), str(x["path"]), str(x["id"])))
+    elif sort_by == "checked_at":
+        all_ledger_items.sort(key=lambda x: (str(x["checked_at"] or ""), str(x["path"]), str(x["id"])), reverse=True)
+    else:
+        all_ledger_items.sort(key=lambda x: (_status_rank.get(x["ledger_status"], 9), str(x["path"]), str(x["id"])))
+
+    # 目录筛选 + 搜索 + 分页
+    fs = str(filter_status or "").strip()
+    filtered_items = all_ledger_items
+    if fs and fs != "all":
+        if fs == "actionable":
+            filtered_items = [x for x in filtered_items if x["ledger_status"] in _ACTIONABLE_LEDGER_STATUSES]
+        elif fs == "incomplete":
+            filtered_items = [x for x in filtered_items if x["ledger_status"] in _INCOMPLETE_LEDGER_STATUSES]
+        else:
+            filtered_items = [x for x in filtered_items if x["ledger_status"] == fs]
+    am = str(archive_match or "").strip()
+    if am == "matched":
+        filtered_items = [x for x in filtered_items if x["archive_matched"]]
+    elif am == "unmatched":
+        filtered_items = [x for x in filtered_items if not x["archive_matched"]]
+    kw = str(search or "").strip().lower()
+    if kw:
+        filtered_items = [
+            x for x in filtered_items
+            if kw in str(x["name"]).lower()
+            or kw in str(x["path"]).lower()
+            or kw in str(x["tmdb_id"]).lower()
+            or kw in str(x["scope_root"]).lower()
+        ]
+
+    items_total = len(all_ledger_items)
+    filtered_total = len(filtered_items)
+    eff_offset = max(0, int(offset or 0))
+    eff_limit = max(0, int(limit or 0))
+    if eff_limit > 0:
+        ledger_items = filtered_items[eff_offset : eff_offset + eff_limit]
+        has_more = (eff_offset + len(ledger_items)) < filtered_total
+    else:
+        ledger_items = filtered_items[eff_offset:] if eff_offset else filtered_items
+        has_more = False
+
+    # 校验回执原任务是否存在，补充事件流水与当前账本状态 (P07)
+    origin_tids = {a.origin_task_id for a in audits if a.origin_task_id}
+    existing_task_ids: set[str] = set()
+    if origin_tids:
+        existing_task_ids = set(
+            (await db.scalars(select(Task.id).where(Task.id.in_(list(origin_tids))))).all()
+        )
+    pending_audit_paths: set[str] = set()
+    if pending_root_audit_count > 0:
+        pending_audit_paths = {
+            normalize_dir_path(p)
+            for p in (await db.scalars(audit_stmt.with_only_columns(DirectoryCleanupAudit.source_show_path).where(pending))).all()
+            if p
+        }
+
     audit_items = []
     for a in audits:
+        det_a = json.loads(a.detail_json or "{}")
+        if not isinstance(det_a, dict):
+            det_a = {}
+        ev_list = [e for e in (det_a.get("events") or []) if isinstance(e, dict)] if isinstance(det_a.get("events"), list) else []
+        norm_sp = normalize_dir_path(a.source_show_path)
+        cur_led = current_status_by_path.get(norm_sp)
         audit_items.append(
             {
                 "id": a.id,
@@ -586,9 +894,14 @@ async def query_directory_ledger_and_audits(
                 "root_state": a.root_state,
                 "archive_target_path": a.archive_target_path,
                 "associated_seasons": json.loads(a.associated_seasons_json or "[]"),
-                "detail": json.loads(a.detail_json or "{}"),
+                "detail": det_a,
                 "origin_task_id": a.origin_task_id,
-                "last_verified_at": a.last_verified_at.isoformat() if a.last_verified_at else None,
+                "origin_task_exists": bool(a.origin_task_id and a.origin_task_id in existing_task_ids),
+                "history_mode": "timeline" if ev_list else "latest_only",
+                "events": ev_list,
+                "current_ledger_status": cur_led["ledger_status"] if cur_led else "",
+                "current_path_checked_at": cur_led["checked_at"] if cur_led else None,
+                "last_verified_at": _utc_iso(a.last_verified_at),
             }
         )
 
@@ -600,19 +913,152 @@ async def query_directory_ledger_and_audits(
         + counts["read_failed_count"]
         + counts["unscanned_count"]
     )
+    dedup_actionable_count = len(actionable_dir_paths | pending_audit_paths)
+    ver_src = f"{norm_scope}|{items_total}|{latest_checked}|{audit_total}|{pending_root_audit_count}|{counts['deleted_verified_count']}"
+    snapshot_version = hashlib.sha1(ver_src.encode("utf-8")).hexdigest()[:12]
+
+    # 任务入口专属：对照任务保存摘要与当前独立账本差异 (L02)
+    task_context: dict[str, Any] | None = None
+    task_ledger_diff: dict[str, Any] | None = None
+    if task_id:
+        t_obj = await db.get(Task, task_id)
+        if t_obj is not None:
+            t_sum = {}
+            try:
+                t_sum = json.loads(t_obj.summary_json or "{}") if t_obj.summary_json else {}
+            except Exception:
+                t_sum = {}
+            if not isinstance(t_sum, dict):
+                t_sum = {}
+            t_updated_iso = _utc_iso(t_obj.updated_at)
+            snap_dirs = int(t_sum.get("top_level_dir_count") or t_sum.get("source_dir_count") or 0)
+            snap_seasons = int(t_sum.get("physical_season_dir_count") or 0)
+            snap_files = int(t_sum.get("total_file_count") or 0)
+            snap_videos = int(t_sum.get("video_file_count") or 0)
+            dir_delta = counts["top_level_dir_count"] - snap_dirs
+            season_delta = counts["physical_season_dir_count"] - snap_seasons
+            file_delta = counts["total_file_count"] - snap_files
+            video_delta = counts["video_file_count"] - snap_videos
+
+            diff_groups: dict[str, list[dict[str, Any]]] = {
+                "added": [],
+                "removed": [],
+                "renamed": [],
+                "changed": [],
+                "read_failed": [],
+            }
+            t_cut = t_obj.updated_at
+            for dr in all_scope_deleted_rows:
+                dd = json.loads(dr.detail_json or "{}")
+                if not isinstance(dd, dict):
+                    dd = {}
+                is_after = bool(t_cut and dr.updated_at and dr.updated_at >= t_cut) or dd.get("diff_status") in ("removed", "renamed_from")
+                if not is_after:
+                    continue
+                prev_c = dd.get("prev_counts") or {
+                    "physical_season_count": int(dr.physical_season_count or 0),
+                    "video_file_count": int(dr.video_file_count or 0),
+                    "total_file_count": int(dr.total_file_count or 0),
+                }
+                changed_ts = dd.get("changed_at") or _utc_iso(dr.updated_at or dr.checked_at)
+                entry_info = {
+                    "path": dr.dir_path,
+                    "name": dr.dir_name,
+                    "prev_status": dd.get("prev_status") or "",
+                    "curr_status": "deleted_verified",
+                    "current_status": "deleted_verified",
+                    "changed_at": changed_ts,
+                    "updated_at": changed_ts,
+                    "prev_counts": prev_c,
+                    "prev_season_count": int(prev_c.get("physical_season_count") or prev_c.get("season_count") or 0),
+                    "prev_file_count": int(prev_c.get("total_file_count") or prev_c.get("file_count") or 0),
+                    "prev_video_count": int(prev_c.get("video_file_count") or prev_c.get("video_count") or 0),
+                    "renamed_to": dd.get("renamed_to") or "",
+                }
+                if dd.get("diff_status") == "renamed_from":
+                    diff_groups["renamed"].append(entry_info)
+                else:
+                    diff_groups["removed"].append(entry_info)
+            for item in all_ledger_items:
+                if item["ledger_status"] == "read_failed":
+                    diff_groups["read_failed"].append({
+                        "path": item["path"],
+                        "name": item["name"],
+                        "error": item["error"],
+                        "checked_at": item["checked_at"],
+                    })
+                elif item["diff_status"] == "added":
+                    diff_groups["added"].append({"path": item["path"], "name": item["name"], "checked_at": item["checked_at"]})
+                elif item["diff_status"] == "changed":
+                    diff_groups["changed"].append({"path": item["path"], "name": item["name"], "curr_status": item["ledger_status"], "checked_at": item["checked_at"]})
+
+            has_any_diff = any(v != 0 for v in (dir_delta, season_delta, file_delta, video_delta))
+            has_detailed = any(len(v) > 0 for v in diff_groups.values())
+            task_context = {
+                "task_id": t_obj.id,
+                "task_name": t_obj.name,
+                "task_source_path": t_obj.source_path,
+                "task_status": t_obj.status,
+                "task_updated_at": t_updated_iso,
+                "work_season_count": int(t_sum.get("total_seasons") or 0),
+                "summary_snapshot": {
+                    "top_level_dir_count": snap_dirs,
+                    "physical_season_dir_count": snap_seasons,
+                    "total_file_count": snap_files,
+                    "video_file_count": snap_videos,
+                    "source_dir_count": int(t_sum.get("source_dir_count") or 0),
+                },
+            }
+            task_ledger_diff = {
+                "has_diff": has_any_diff,
+                "task_dir_count": snap_dirs,
+                "ledger_dir_count": counts["top_level_dir_count"],
+                "task_season_dir_count": snap_seasons,
+                "ledger_season_dir_count": counts["physical_season_dir_count"],
+                "task_file_count": snap_files,
+                "ledger_file_count": counts["total_file_count"],
+                "task_video_count": snap_videos,
+                "ledger_video_count": counts["video_file_count"],
+                "dir_delta": dir_delta,
+                "season_dir_delta": season_delta,
+                "file_delta": file_delta,
+                "video_delta": video_delta,
+                "has_detailed_history": has_detailed,
+                "no_detail_note": "" if (has_detailed or not has_any_diff) else "旧明细未保存，仅展示汇总差额，不可据此倒推逐项变化。",
+                "groups": diff_groups,
+                "summary_text": (
+                    f"账本现存 {counts['top_level_dir_count']} 个目录，比任务摘要"
+                    + (f"少 {abs(dir_delta)} 个" if dir_delta < 0 else (f"多 {dir_delta} 个" if dir_delta > 0 else "一致"))
+                    + ("，视频数未变" if video_delta == 0 else f"，视频 {video_delta:+d}")
+                ),
+            }
+
     return {
         "scope_root": norm_scope,
         "source_root": norm_configured_root,
+        "snapshot_version": snapshot_version,
         "checked_at": latest_checked,
+        "latest_checked_at": latest_checked,
         "oldest_checked_at": oldest_checked,
+        "ledger_verified_empty": ledger_verified_empty,
+        "items_total": items_total,
+        "filtered_total": filtered_total,
+        "offset": eff_offset,
+        "limit": eff_limit,
+        "has_more": has_more,
         "audit_total": audit_total,
         "audit_counts": audit_counts,
-        "audit_offset": max(0, audit_offset),
+        "audit_offset": eff_audit_offset,
+        "audit_limit": eff_audit_limit,
         "counts": counts,
         "actionable_count": actionable_count,
-        "pending_root_audit_count": pending_root_audit_count,
-        "total_actionable_count": actionable_count + pending_root_audit_count,
+        "incomplete_count": counts["incomplete_count"],
+        "pending_root_audit_count": int(pending_root_audit_count or 0),
+        "dedup_actionable_count": dedup_actionable_count,
+        "total_actionable_count": actionable_count + int(pending_root_audit_count or 0),
         "available_scopes": available_scopes,
+        "task_context": task_context,
+        "task_ledger_diff": task_ledger_diff,
         "items": ledger_items,
         "audits": audit_items,
     }
@@ -934,18 +1380,25 @@ async def _find_archive_peer_summary(
                 )
     except Exception:
         pass
-    return {"matched": True, "archive_show_path": matched_arc, "video_count": vid_cnt}
+    return {"matched": True, "archive_show_path": matched_arc, "path": matched_arc, "video_count": vid_cnt}
 
 
 async def inspect_directory_contents(
     *,
     dir_path: str,
+    child_offset: int = 0,
+    child_limit: int = 80,
+    subdir_path: str = "",
     cd2_client: CloudDrive2Client | None = None,
 ) -> dict[str, Any]:
-    """实时只读透视单个实盘目录及其直接子目录内的文件构成（不写盘）。"""
+    """实时只读透视单个实盘目录及其直接子目录内的完整文件构成：先全量计数再分页，绝不截断漏算视频 (L04/L05)."""
     norm_path = _validate_managed_show_dir_path(dir_path)
+    norm_sub = normalize_dir_path(subdir_path) if subdir_path else ""
+    eff_offset = max(0, int(child_offset or 0))
+    eff_limit = max(1, min(int(child_limit or 80), 500))
     owns_cd2 = cd2_client is None
     cd2 = cd2_client or CloudDrive2Client()
+    inspected_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     try:
         root_entries = checked_listing(
             await cd2.list_files(norm_path, force_refresh=True), norm_path
@@ -957,79 +1410,142 @@ async def inspect_directory_contents(
         temp_dl_count = 0
         other_file_count = 0
         subdir_count = 0
+        failed_subdirs: list[dict[str, str]] = []
+        deeper_uninspected_dirs: list[str] = []
 
-        def _classify_file(fname: str) -> str:
-            nonlocal video_count, subtitle_count, scrape_count, temp_dl_count, other_file_count
+        def _classify_kind(fname: str) -> str:
             if _is_active_download_temp_file(fname):
-                temp_dl_count += 1
                 return "active_download"
             if is_video_file(fname):
-                video_count += 1
                 return "video"
             if is_subtitle_file(fname):
-                subtitle_count += 1
                 return "subtitle"
             if _is_deletable_shell_file(fname):
-                scrape_count += 1
                 return "scrape_asset"
-            other_file_count += 1
             return "other"
+
+        def _tally_global(kind: str) -> None:
+            nonlocal video_count, subtitle_count, scrape_count, temp_dl_count, other_file_count
+            if kind == "active_download":
+                temp_dl_count += 1
+            elif kind == "video":
+                video_count += 1
+            elif kind == "subtitle":
+                subtitle_count += 1
+            elif kind == "scrape_asset":
+                scrape_count += 1
+            else:
+                other_file_count += 1
 
         for ent in root_entries:
             name = str(ent.get("name") or "")
             epath = normalize_dir_path(ent.get("path") or f"{norm_path}/{name}")
             if ent.get("isDirectory"):
                 subdir_count += 1
-                sub_children_out: list[dict[str, Any]] = []
+                sub_all_out: list[dict[str, Any]] = []
+                sub_counts = {
+                    "video": 0,
+                    "subtitle": 0,
+                    "scrape_asset": 0,
+                    "active_download": 0,
+                    "other": 0,
+                    "dir": 0,
+                }
                 sub_error = ""
                 try:
                     sub_raw = checked_listing(
                         await cd2.list_files(epath, force_refresh=True), epath
                     )
-                    for se in sub_raw[:80]:
+                    # 必须完整遍历分类所有条目后再做分页，绝不可切片 [:80] 导致漏算第 81+ 项的视频 (L04)
+                    for se in sub_raw:
                         sname = str(se.get("name") or "")
+                        sepath = normalize_dir_path(se.get("path") or f"{epath}/{sname}")
                         if se.get("isDirectory"):
-                            sub_children_out.append(
-                                {"name": sname, "is_dir": True, "kind": "dir", "size": 0}
-                            )
-                        else:
-                            sub_children_out.append(
+                            sub_counts["dir"] += 1
+                            deeper_uninspected_dirs.append(sepath)
+                            sub_all_out.append(
                                 {
                                     "name": sname,
+                                    "rel_path": f"{name}/{sname}",
+                                    "path": sepath,
+                                    "is_dir": True,
+                                    "kind": "dir",
+                                    "size": 0,
+                                }
+                            )
+                        else:
+                            k = _classify_kind(sname)
+                            _tally_global(k)
+                            sub_counts[k] += 1
+                            sub_all_out.append(
+                                {
+                                    "name": sname,
+                                    "rel_path": f"{name}/{sname}",
+                                    "path": sepath,
                                     "is_dir": False,
-                                    "kind": _classify_file(sname),
+                                    "kind": k,
                                     "size": int(se.get("size") or 0),
                                 }
                             )
-                    if len(sub_raw) > 80:
-                        sub_children_out.append(
-                            {
-                                "name": f"...其余 {len(sub_raw) - 80} 项已省略",
-                                "is_dir": False,
-                                "kind": "truncated",
-                                "size": 0,
-                            }
-                        )
                 except Exception as exc:
-                    sub_error = str(exc)
+                    sub_error = str(exc) or type(exc).__name__
+                    failed_subdirs.append({"path": epath, "name": name, "error": sub_error})
+
+                total_kids = len(sub_all_out)
+                # 若调用方请求特定子目录翻页，则对该子目录使用传入偏移；否则从 0 取前 eff_limit 项（绝不把省略文案塞进 children）
+                use_offset = eff_offset if (norm_sub and norm_sub == epath) else 0
+                page_kids = sub_all_out[use_offset : use_offset + eff_limit]
+                sub_file_total = (
+                    sub_counts["video"]
+                    + sub_counts["subtitle"]
+                    + sub_counts["scrape_asset"]
+                    + sub_counts["active_download"]
+                    + sub_counts["other"]
+                )
+                sub_completeness = (
+                    "partial_error"
+                    if sub_error
+                    else ("deeper_uninspected" if sub_counts["dir"] > 0 else "complete")
+                )
                 entries_out.append(
                     {
                         "name": name,
+                        "rel_path": name,
                         "path": epath,
                         "is_dir": True,
                         "kind": "dir",
-                        "child_count": len(sub_children_out),
-                        "children": sub_children_out,
+                        "child_count": total_kids,
+                        "total_child_count": total_kids,
+                        "total_children": total_kids,
+                        "has_deeper_subdirs": sub_counts["dir"] > 0,
+                        "file_count": sub_file_total,
+                        "subdir_count": sub_counts["dir"],
+                        "video_count": sub_counts["video"],
+                        "subtitle_count": sub_counts["subtitle"],
+                        "scrape_asset_count": sub_counts["scrape_asset"],
+                        "active_download_count": sub_counts["active_download"],
+                        "other_file_count": sub_counts["other"],
+                        "returned_count": len(page_kids),
+                        "child_offset": use_offset,
+                        "child_limit": eff_limit,
+                        "has_more": (use_offset + len(page_kids)) < total_kids,
+                        "has_nested_subdirs": sub_counts["dir"] > 0,
+                        "is_empty_dir": (not sub_error) and total_kids == 0,
+                        "completeness": sub_completeness,
+                        "children": page_kids,
                         "error": sub_error,
                     }
                 )
             else:
+                k = _classify_kind(name)
+                _tally_global(k)
                 entries_out.append(
                     {
                         "name": name,
+                        "rel_path": name,
                         "path": epath,
                         "is_dir": False,
-                        "kind": _classify_file(name),
+                        "kind": k,
                         "size": int(ent.get("size") or 0),
                     }
                 )
@@ -1039,8 +1555,25 @@ async def inspect_directory_contents(
         if owns_cd2:
             await cd2.close()
 
+    has_read_errors = len(failed_subdirs) > 0
+    deeper_uninspected = len(deeper_uninspected_dirs) > 0
+    completeness = (
+        "partial_error"
+        if has_read_errors
+        else ("deeper_uninspected" if deeper_uninspected else "complete")
+    )
+    total_files = video_count + subtitle_count + scrape_count + temp_dl_count + other_file_count
     return {
-        "ok": True,
+        "ok": not has_read_errors,
+        "read_complete": not has_read_errors and not deeper_uninspected,
+        "completeness": completeness,
+        "has_read_errors": has_read_errors,
+        "failed_subdir_count": len(failed_subdirs),
+        "failed_subdirs": failed_subdirs,
+        "deeper_uninspected": deeper_uninspected,
+        "deeper_uninspected_dirs": deeper_uninspected_dirs[:20],
+        "scope_note": "本次查看作品目录及其直接子目录（更深层级需单独展开，清理预览将重新全树复核）",
+        "inspected_at": inspected_at,
         "path": norm_path,
         "summary": {
             "subdir_count": subdir_count,
@@ -1049,7 +1582,9 @@ async def inspect_directory_contents(
             "scrape_asset_count": scrape_count,
             "active_download_count": temp_dl_count,
             "other_file_count": other_file_count,
-            "total_file_count": video_count + subtitle_count + scrape_count + temp_dl_count + other_file_count,
+            "total_file_count": total_files,
+            "total_files": total_files,
+            "failed_subdir_count": len(failed_subdirs),
         },
         "archive_peer": archive_peer,
         "entries": entries_out,
@@ -1060,6 +1595,7 @@ async def build_empty_shell_cleanup_preview(
     db: AsyncSession,
     *,
     paths: list[str],
+    scope_root: str = "",
     cd2_client: CloudDrive2Client | None = None,
 ) -> dict[str, Any]:
     """为纯空目录 / 无视频残壳（含 season_attachment_only、empty_dir、未匹配归档外壳）生成零视频硬保护两阶段清理预览。"""
@@ -1073,11 +1609,15 @@ async def build_empty_shell_cleanup_preview(
     if not unique_paths:
         raise ValueError("请先选择至少一个需要预览清理的空目录或残壳路径")
 
+    norm_scope = normalize_dir_path(scope_root) if scope_root else ""
     owns_cd2 = cd2_client is None
     cd2 = cd2_client or CloudDrive2Client()
     preview_items: list[dict[str, Any]] = []
     executable_paths: list[str] = []
     blocked_paths: list[str] = []
+    read_failed_paths: list[str] = []
+    estimated_bytes = 0
+    total_file_count = 0
 
     try:
         for top_path in unique_paths:
@@ -1086,16 +1626,28 @@ async def build_empty_shell_cleanup_preview(
                 "name": posixpath.basename(top_path),
                 "tmdb_id": extract_dir_tmdb_id(posixpath.basename(top_path)) or "",
                 "executable": False,
+                "status_kind": "blocked",
+                "read_failed": False,
                 "block_reason": "",
+                "all_block_reasons": [],
                 "shell_kind": "pure_empty",
                 "files_to_delete": [],
+                "total_bytes": 0,
                 "dirs_inner_to_outer": [],
-                "archive_peer": {"matched": False, "archive_show_path": "", "video_count": 0},
+                "archive_peer": {"matched": False, "archive_show_path": "", "path": "", "video_count": 0},
             }
+            if norm_scope and top_path != norm_scope and not top_path.startswith(norm_scope + "/"):
+                msg_sc = f"目录超出当前已应用范围 ({norm_scope})，已拒绝纳入清理"
+                item_plan["block_reason"] = msg_sc
+                item_plan["all_block_reasons"] = [msg_sc]
+                blocked_paths.append(top_path)
+                preview_items.append(item_plan)
+                continue
             try:
                 _validate_managed_show_dir_path(top_path)
             except ValueError as val_err:
                 item_plan["block_reason"] = str(val_err)
+                item_plan["all_block_reasons"] = [str(val_err)]
                 blocked_paths.append(top_path)
                 preview_items.append(item_plan)
                 continue
@@ -1104,8 +1656,10 @@ async def build_empty_shell_cleanup_preview(
             dirs_inner_to_outer: list[str] = []
             files_to_delete: list[dict[str, Any]] = []
             blocking_reasons: list[str] = []
+            saw_read_error = False
 
             async def _walk(cur_dir: str, depth: int) -> None:
+                nonlocal saw_read_error
                 if depth > 3:
                     blocking_reasons.append(f"目录层级过深（>3层），受保护不自动清理：{cur_dir}")
                     return
@@ -1114,6 +1668,7 @@ async def build_empty_shell_cleanup_preview(
                         await cd2.list_files(cur_dir, force_refresh=True), cur_dir
                     )
                 except Exception as exc:
+                    saw_read_error = True
                     blocking_reasons.append(f"读取目录失败 ({cur_dir}): {exc}")
                     return
                 for ent in entries:
@@ -1146,15 +1701,25 @@ async def build_empty_shell_cleanup_preview(
             await _walk(top_path, 0)
             item_plan["archive_peer"] = await _find_archive_peer_summary(cd2, top_path)
             item_plan["files_to_delete"] = files_to_delete
+            item_plan["total_bytes"] = sum(int(f.get("size") or 0) for f in files_to_delete)
             item_plan["dirs_inner_to_outer"] = dirs_inner_to_outer
             item_plan["shell_kind"] = "pure_empty" if not files_to_delete else "scrape_only_shell"
 
             if blocking_reasons:
-                item_plan["block_reason"] = blocking_reasons[0]
+                dedup_reasons = list(dict.fromkeys(blocking_reasons))
+                item_plan["block_reason"] = dedup_reasons[0]
+                item_plan["all_block_reasons"] = dedup_reasons
+                item_plan["read_failed"] = saw_read_error
+                item_plan["status_kind"] = "read_failed" if saw_read_error else "blocked"
                 blocked_paths.append(top_path)
+                if saw_read_error:
+                    read_failed_paths.append(top_path)
             else:
                 item_plan["executable"] = True
+                item_plan["status_kind"] = "executable"
                 executable_paths.append(top_path)
+                estimated_bytes += item_plan["total_bytes"]
+                total_file_count += len(files_to_delete)
             preview_items.append(item_plan)
     finally:
         if owns_cd2:
@@ -1164,7 +1729,8 @@ async def build_empty_shell_cleanup_preview(
     if executable_paths:
         plan_id = media_plans.new_plan_id()
         payload = {
-            "created_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "scope_root": norm_scope,
             "items_by_path": {
                 it["path"]: it for it in preview_items if it["executable"]
             },
@@ -1172,13 +1738,23 @@ async def build_empty_shell_cleanup_preview(
         await media_plans.save_plans(db, "empty_shell_cleanup", [(plan_id, None, payload)])
         await db.commit()
 
+    protected_cnt = len(blocked_paths) - len(read_failed_paths)
     return {
         "ok": len(executable_paths) > 0,
         "plan_type": "empty_shell_cleanup",
-        "message": f"空壳安全清理预览完成：{len(executable_paths)} 个可执行，{len(blocked_paths)} 个受阻保护",
+        "scope_root": norm_scope,
+        "message": (
+            f"已选 {len(unique_paths)} 个目录：可执行 {len(executable_paths)} 个，受保护 {protected_cnt} 个"
+            + (f"，读取失败 {len(read_failed_paths)} 个" if read_failed_paths else "")
+        ),
         "plan_id": plan_id,
+        "selected_count": len(unique_paths),
         "executable_count": len(executable_paths),
         "blocked_count": len(blocked_paths),
+        "protected_count": protected_cnt,
+        "read_failed_count": len(read_failed_paths),
+        "total_file_count": total_file_count,
+        "estimated_bytes": estimated_bytes,
         "items": preview_items,
     }
 
@@ -1188,6 +1764,7 @@ async def execute_empty_shell_cleanup_plan(
     *,
     plan_id: str,
     selected_paths: list[str] | None = None,
+    scope_root: str = "",
     cd2_client: CloudDrive2Client | None = None,
 ) -> dict[str, Any]:
     """按预览令牌执行零视频空壳/纯空目录的由内到外安全清理，并更新实盘账本与审计回执。"""
@@ -1200,17 +1777,33 @@ async def execute_empty_shell_cleanup_plan(
         }
 
     items_by_path: dict[str, dict[str, Any]] = saved["items_by_path"]
-    target_paths = (
-        [normalize_dir_path(p) for p in selected_paths if p]
-        if selected_paths is not None
-        else list(items_by_path.keys())
-    )
+    if selected_paths is not None:
+        target_paths = [normalize_dir_path(p) for p in selected_paths if p]
+        if not target_paths:
+            return {
+                "ok": False,
+                "message": "未选择任何可执行清理目录，未执行清理",
+                "results": [],
+            }
+    else:
+        target_paths = list(items_by_path.keys())
     if not target_paths or not (set(target_paths) <= set(items_by_path.keys())):
         return {
             "ok": False,
             "message": "所选路径超出预览计划范围，请重新预览",
             "results": [],
         }
+    req_scope = normalize_dir_path(scope_root) if scope_root else ""
+    saved_scope = normalize_dir_path(saved.get("scope_root") or "")
+    eff_scope = req_scope or saved_scope
+    if eff_scope:
+        for tp in target_paths:
+            if tp != eff_scope and not tp.startswith(eff_scope + "/"):
+                return {
+                    "ok": False,
+                    "message": "所选路径超出已锁定范围，已拒绝执行，请重新预览",
+                    "results": [],
+                }
 
     settings = get_settings()
     norm_source_root = (
@@ -1400,22 +1993,82 @@ async def clear_completed_cleanup_audits(
     *,
     scope_root: str = "",
     keep_pending: bool = True,
+    include_retained: bool = False,
+    dry_run: bool = False,
+    expected_audit_version: str = "",
 ) -> dict[str, Any]:
-    """清理本地已完结的历史目录清理审计回执（绝不触碰网盘文件，默认保留待收尾项）。"""
-    norm_scope = normalize_dir_path(scope_root) if scope_root else ""
-    stmt = delete(DirectoryCleanupAudit)
-    if norm_scope:
-        stmt = stmt.where(_audit_scope(norm_scope))
-    if keep_pending:
-        stmt = stmt.where(DirectoryCleanupAudit.root_state != "root_cleanup_pending")
-    res = await db.execute(stmt)
-    deleted_count = int(res.rowcount or 0)
-    await db.commit()
+    """安全清除本地已完结的历史目录清理审计回执（服务端白名单强保护待收尾/失败/未知，绝不触碰网盘文件，P06）。"""
+    import hashlib
 
-    remaining = await db.scalar(select(func.count(DirectoryCleanupAudit.id)))
+    norm_scope = normalize_dir_path(scope_root) if scope_root else ""
+    base_sel = select(DirectoryCleanupAudit)
+    if norm_scope:
+        base_sel = base_sel.where(_audit_scope(norm_scope))
+    scope_rows = list((await db.scalars(base_sel.order_by(DirectoryCleanupAudit.id))).all())
+
+    # 服务端硬白名单：无论客户端传什么 keep_pending，待收尾、失败、未知、部分完成与执行中记录均强制排除；
+    # 预期保留记录默认保留，仅在用户显式勾选 include_retained=True 时一并清除。
+    allowed_states = set(
+        _CLEARABLE_AUDIT_STATES_WITH_RETAINED if include_retained else _CLEARABLE_AUDIT_STATES_DEFAULT
+    )
+    clearable_rows = [
+        r for r in scope_rows
+        if r.root_state in allowed_states and r.root_state not in _PROTECTED_AUDIT_STATES
+    ]
+    protected_rows = [r for r in scope_rows if r.root_state in _PROTECTED_AUDIT_STATES]
+    kept_rows = [r for r in scope_rows if r not in clearable_rows]
+
+    ver_payload = "|".join(f"{r.id}:{r.root_state}:{_utc_iso(r.updated_at)}" for r in scope_rows)
+    audit_version = hashlib.sha1(f"{norm_scope}|{ver_payload}".encode("utf-8")).hexdigest()[:12]
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "scope_root": norm_scope,
+            "audit_version": audit_version,
+            "clearable_states": sorted(allowed_states),
+            "would_delete_count": len(clearable_rows),
+            "removable_count": len(clearable_rows),
+            "would_keep_count": len(kept_rows),
+            "protected_count": len(protected_rows),
+            "scope_total_count": len(scope_rows),
+            "message": (
+                f"预览完成：预计清除 {len(clearable_rows)} 条已完结回执，保留 {len(kept_rows)} 条"
+                + (f"（含 {len(protected_rows)} 条受保护待收尾/异常回执）" if protected_rows else "")
+                + "；仅移除本地回执，不操作网盘，删除后无法从当前账本还原。"
+            ),
+        }
+
+    if expected_audit_version and expected_audit_version != audit_version:
+        return {
+            "ok": False,
+            "version_mismatch": True,
+            "scope_root": norm_scope,
+            "audit_version": audit_version,
+            "deleted_count": 0,
+            "remaining_count": len(scope_rows),
+            "scope_remaining_count": len(scope_rows),
+            "message": "预览后当前范围的审计回执已发生变化（如新增待收尾或失败记录），请重新预览后再确认清除。",
+        }
+
+    clear_ids = [r.id for r in clearable_rows]
+    deleted_count = 0
+    if clear_ids:
+        res = await db.execute(delete(DirectoryCleanupAudit).where(DirectoryCleanupAudit.id.in_(clear_ids)))
+        deleted_count = int(res.rowcount or 0)
+        await db.commit()
+
+    scope_remaining = int(await db.scalar(base_sel.with_only_columns(func.count(DirectoryCleanupAudit.id))) or 0)
+    global_remaining = int(await db.scalar(select(func.count(DirectoryCleanupAudit.id))) or 0)
     return {
         "ok": True,
+        "dry_run": False,
+        "scope_root": norm_scope,
         "deleted_count": deleted_count,
-        "remaining_count": remaining,
-        "message": f"已清理 {deleted_count} 条已完成历史审计回执（不触碰网盘任何文件）",
+        "remaining_count": scope_remaining,
+        "scope_remaining_count": scope_remaining,
+        "global_remaining_count": global_remaining,
+        "protected_count": len(protected_rows),
+        "message": f"已清除 {deleted_count} 条本地已完结历史回执，当前范围剩余 {scope_remaining} 条（绝不触碰网盘文件）",
     }

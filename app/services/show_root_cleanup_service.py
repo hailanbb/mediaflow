@@ -685,6 +685,7 @@ async def build_show_root_cleanup_preview(
                                 "files": [
                                     f for f in in_s_files if not f.get("isDirectory")
                                 ],
+                                "all_items": list(in_s_files),
                                 "sync_to_archive_root": False,
                             }
                         )
@@ -696,6 +697,7 @@ async def build_show_root_cleanup_preview(
                             "files": [
                                 f for f in inner_items if not f.get("isDirectory")
                             ],
+                            "all_items": list(inner_items),
                             "sync_to_archive_root": True,
                         }
                     )
@@ -732,6 +734,7 @@ async def build_show_root_cleanup_preview(
                     "layer_kind": "outer_show_root",
                     "path": top_show_path,
                     "files": [f for f in outer_items if not f.get("isDirectory")],
+                    "all_items": list(outer_items),
                     "sync_to_archive_root": True,
                 }
             )
@@ -820,8 +823,9 @@ async def build_show_root_cleanup_preview(
                 item_plan["cleanup_layers"].append(
                     {"layer_kind": layer["layer_kind"], "path": layer["path"]}
                 )
+                layer_entries = layer.get("all_items") if isinstance(layer.get("all_items"), list) else layer["files"]
                 item_plan["layer_snapshots"][layer["path"]] = _directory_inventory_snapshot(
-                    layer["files"]
+                    layer_entries
                 )
 
             item_plan["blocking_items"] = blocking_items
@@ -869,9 +873,10 @@ async def execute_show_root_cleanup_plan(
     *,
     plan_id: str,
     selected_show_paths: list[str] | None = None,
+    scope_root: str = "",
     cd2_client: CloudDrive2Client | None = None,
 ) -> dict[str, Any]:
-    """按用户确认的剧根收尾计划逐层核验执行（绝不复用过期/已删任务计划令牌，A04/A05/A06/A08/A11）."""
+    """按用户确认的剧根收尾计划逐层快照核验执行（绝不复用过期/已删任务计划令牌，A04/A05/A06/A08/A11/P03）."""
     saved = await media_plans.load_plan(db, plan_id, "show_root_cleanup")
     if not saved or not isinstance(saved.get("items_by_path"), dict):
         return {
@@ -881,17 +886,33 @@ async def execute_show_root_cleanup_plan(
         }
 
     items_by_path: dict[str, dict[str, Any]] = saved["items_by_path"]
-    target_paths = (
-        [posixpath.normpath(p) for p in selected_show_paths if p]
-        if selected_show_paths is not None
-        else list(items_by_path.keys())
-    )
-    if not target_paths or not (set(target_paths) <= set(items_by_path.keys())):
+    if selected_show_paths is not None:
+        target_paths = [normalize_dir_path(p) for p in selected_show_paths if p]
+        if not target_paths:
+            return {
+                "ok": False,
+                "message": "未选择任何待收尾剧根目录，未执行清理",
+                "results": [],
+            }
+    else:
+        target_paths = list(items_by_path.keys())
+    norm_keys = {normalize_dir_path(k): k for k in items_by_path.keys()}
+    if not target_paths or not (set(target_paths) <= set(norm_keys.keys())):
         return {
             "ok": False,
             "message": "所选目录超出已确认预览计划范围，请重新生成预览",
             "results": [],
         }
+    norm_req_scope = normalize_dir_path(scope_root) if scope_root else ""
+    if norm_req_scope:
+        for tp in target_paths:
+            if tp != norm_req_scope and not tp.startswith(norm_req_scope + "/"):
+                return {
+                    "ok": False,
+                    "message": "所选目录超出当前范围限制，已拒绝执行，请重新预览",
+                    "results": [],
+                }
+    target_paths = [norm_keys[tp] for tp in target_paths]
 
     settings = get_settings()
     norm_source_root = (
@@ -914,10 +935,11 @@ async def execute_show_root_cleanup_plan(
             arc_show_path = plan_item["target_show_path"]
             layers = list(plan_item.get("cleanup_layers") or [])
             layer_snapshots = plan_item.get("layer_snapshots") or {}
+            planned_arc_seasons = plan_item.get("archived_season_videos") or {}
 
-            # 1. 执行前复查所有层文件快照（防止预览后新写入视频、字幕、子目录或下载临时文件 - A04）
+            # 1. 执行前复查所有层文件快照（比对文件身份/大小/修改时间/子目录）与归档目标季视频存续 (A04 / P03)
             drift_reason = ""
-            expected_layer_paths = {l["path"] for l in layers}
+            expected_layer_paths = {normalize_dir_path(l["path"]) for l in layers}
             for layer in layers:
                 l_path = layer["path"]
                 try:
@@ -933,7 +955,7 @@ async def execute_show_root_cleanup_plan(
                     if d.get("isDirectory")
                     and d.get("name") != "合并保留"
                     and not is_scrape_artwork_subdir(str(d.get("name") or ""))
-                    and posixpath.normpath(d["path"]) not in expected_layer_paths
+                    and normalize_dir_path(d["path"]) not in expected_layer_paths
                 ]
                 if live_subdirs:
                     drift_reason = f"预览后新增未预期子目录 ({live_subdirs[0].get('name')})，阻断删根"
@@ -955,6 +977,106 @@ async def execute_show_root_cleanup_plan(
                     drift_reason = "预览后目录内出现视频、字幕、活跃下载或未知文件，阻断删根"
                     break
 
+                # 与预览保存的 layer_snapshots 执行逐项对象身份校验（防止同名替换、悄悄新增文件或增删子目录）
+                saved_snap = layer_snapshots.get(l_path)
+                if isinstance(saved_snap, list):
+                    exp_files_by_path = {
+                        normalize_dir_path(x.get("path", "")): x
+                        for x in saved_snap
+                        if not x.get("isDirectory")
+                    }
+                    has_dir_snap = any(x.get("isDirectory") for x in saved_snap)
+                    exp_dirs_set = {
+                        normalize_dir_path(x.get("path", ""))
+                        for x in saved_snap
+                        if x.get("isDirectory")
+                    }
+                    live_dirs_set = {
+                        normalize_dir_path(d.get("path") or f"{l_path}/{d.get('name', '')}")
+                        for d in live_items
+                        if d.get("isDirectory")
+                    }
+                    if has_dir_snap:
+                        added_dirs = live_dirs_set - exp_dirs_set
+                        if added_dirs:
+                            drift_reason = f"预览后新增子目录 ({posixpath.basename(next(iter(added_dirs)))})，请重新预览"
+                            break
+                        removed_dirs = exp_dirs_set - live_dirs_set
+                        if removed_dirs:
+                            drift_reason = f"预览后子目录结构已变动 ({posixpath.basename(next(iter(removed_dirs)))})，请重新预览"
+                            break
+                    else:
+                        # 兼容仅含文件快照的旧计划：放行已知层级子目录及合法刮削附图目录
+                        unexpected_live_dirs = [
+                            dp for dp in live_dirs_set
+                            if dp not in expected_layer_paths
+                            and posixpath.basename(dp) != "合并保留"
+                            and not is_scrape_artwork_subdir(posixpath.basename(dp))
+                        ]
+                        if unexpected_live_dirs:
+                            drift_reason = f"预览后新增子目录 ({posixpath.basename(unexpected_live_dirs[0])})，请重新预览"
+                            break
+                    for lf in live_files:
+                        lfp = normalize_dir_path(lf.get("path") or f"{l_path}/{lf.get('name', '')}")
+                        lfname = str(lf.get("name") or "")
+                        before = exp_files_by_path.get(lfp)
+                        if before is None:
+                            drift_reason = f"预览后新增未确认文件 ({lfname})，请重新预览"
+                            break
+                        if (
+                            str(before.get("id") or "") != str(lf.get("id") or "")
+                            or int(before.get("size") or 0) != int(lf.get("size") or 0)
+                            or str(before.get("modified") or "") != str(lf.get("modified") or "")
+                        ):
+                            drift_reason = f"预览后文件内容已变更或被同名替换 ({lfname})，请重新预览"
+                            break
+                    if drift_reason:
+                        break
+
+            # 复核归档目标目录及已确认的归档季视频依然完好存在 (P03)
+            if not drift_reason and arc_show_path:
+                try:
+                    arc_root_items = checked_listing(
+                        await cd2.list_files(arc_show_path, force_refresh=True), arc_show_path
+                    )
+                    if planned_arc_seasons:
+                        arc_subdirs_by_name = {
+                            str(d.get("name") or ""): normalize_dir_path(d.get("path") or f"{arc_show_path}/{d.get('name', '')}")
+                            for d in arc_root_items
+                            if d.get("isDirectory")
+                        }
+                        arc_subdirs_by_sn: dict[int, str] = {}
+                        for d_name, d_path in arc_subdirs_by_name.items():
+                            sn_val = _parse_season_number(d_name)
+                            if sn_val is not None and sn_val not in arc_subdirs_by_sn:
+                                arc_subdirs_by_sn[sn_val] = d_path
+                        for season_lbl, min_vid_cnt in planned_arc_seasons.items():
+                            if int(min_vid_cnt or 0) <= 0:
+                                continue
+                            s_arc_path = arc_subdirs_by_name.get(str(season_lbl))
+                            if not s_arc_path:
+                                req_sn = _parse_season_number(str(season_lbl))
+                                if req_sn is not None:
+                                    s_arc_path = arc_subdirs_by_sn.get(req_sn)
+                            if not s_arc_path:
+                                drift_reason = f"归档目标季目录已消失 ({season_lbl})，阻断清理源端，请重新预览"
+                                break
+                            s_arc_files = checked_listing(
+                                await cd2.list_files(s_arc_path, force_refresh=True), s_arc_path
+                            )
+                            live_vids = sum(
+                                1
+                                for xf in s_arc_files
+                                if not xf.get("isDirectory")
+                                and is_video_file(str(xf.get("name") or ""))
+                                and int(xf.get("size") or 0) > 0
+                            )
+                            if live_vids == 0:
+                                drift_reason = f"归档目标季目录已无有效视频 ({season_lbl})，阻断清理源端，请重新预览"
+                                break
+                except Exception as arc_err:
+                    drift_reason = f"归档目标核验失败 ({arc_show_path}): {arc_err}"
+
             if drift_reason:
                 await record_directory_cleanup_audit(
                     db,
@@ -966,7 +1088,7 @@ async def execute_show_root_cleanup_plan(
                     season_state="season_archived",
                     root_state="root_cleanup_pending",
                     archive_target_path=arc_show_path,
-                    detail={"reason": drift_reason, "plan_id": plan_id},
+                    detail={"reason": drift_reason, "plan_id": plan_id, "status": "blocked_drift"},
                     origin_task_id=saved.get("task_id") or None,
                 )
                 results.append(
@@ -974,6 +1096,7 @@ async def execute_show_root_cleanup_plan(
                         "source_show_path": top_path,
                         "show_name": plan_item.get("show_name") or "",
                         "cleaned": False,
+                        "status": "blocked_drift",
                         "root_state": "root_cleanup_pending",
                         "reason": drift_reason,
                         "migrated_assets": [],
@@ -1023,9 +1146,32 @@ async def execute_show_root_cleanup_plan(
                         s_live = checked_listing(
                             await cd2.list_files(l_path, force_refresh=True), l_path
                         )
+                        saved_s_snap = layer_snapshots.get(l_path)
+                        exp_s_map = (
+                            {
+                                normalize_dir_path(x.get("path", "")): x
+                                for x in saved_s_snap
+                                if not x.get("isDirectory")
+                            }
+                            if isinstance(saved_s_snap, list)
+                            else None
+                        )
                         for sf in s_live:
                             if sf.get("isDirectory"):
                                 raise ValueError(f"内层季含子目录: {sf.get('name')}")
+                            sf_name = str(sf.get("name") or "")
+                            if is_video_file(sf_name) or is_subtitle_file(sf_name) or is_active_download_temp_file(sf_name):
+                                raise ValueError(f"内层季出现受保护文件: {sf_name}")
+                            if exp_s_map is not None:
+                                sf_norm = normalize_dir_path(sf.get("path") or f"{l_path}/{sf_name}")
+                                exp_sf = exp_s_map.get(sf_norm)
+                                if (
+                                    exp_sf is None
+                                    or str(exp_sf.get("id") or "") != str(sf.get("id") or "")
+                                    or int(exp_sf.get("size") or 0) != int(sf.get("size") or 0)
+                                    or str(exp_sf.get("modified") or "") != str(sf.get("modified") or "")
+                                ):
+                                    raise ValueError(f"内层季文件相对预览已变化: {sf_name}")
                             del_r = await cd2.delete_file(sf["path"])
                             if not isinstance(del_r, dict) or del_r.get("success") is not True:
                                 raise ValueError(f"删除内层季刮削失败: {sf.get('name')}")

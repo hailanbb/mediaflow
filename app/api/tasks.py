@@ -187,16 +187,21 @@ class DirectoryLedgerRefreshRequest(BaseModel):
 
 class EmptyShellPreviewRequest(BaseModel):
     paths: list[str] = []
+    scope_root: str = ""
 
 
 class EmptyShellExecuteRequest(BaseModel):
     plan_id: str
     selected_paths: list[str] | None = None
+    scope_root: str = ""
 
 
 class ClearCleanupAuditsRequest(BaseModel):
     scope_root: str = ""
     keep_pending: bool = True
+    include_retained: bool = False
+    dry_run: bool = False
+    expected_audit_version: str = ""
 
 
 @router.get("/audit/directory-ledger")
@@ -204,16 +209,36 @@ async def get_global_directory_ledger(
     scope_root: str = "",
     include_deleted: bool = False,
     summary_only: bool = False,
+    filter_status: str = "",
+    search: str = "",
+    archive_match: str = "",
+    sort_by: str = "default",
+    offset: int = 0,
+    limit: int = 0,
     audit_offset: int = 0,
+    audit_limit: int = 200,
     audit_state: str = "",
+    audit_search: str = "",
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """读取独立于初检任务的实盘物理目录账本与清理审计回执（即使任务删除后仍可查阅，R5/R6/P2）."""
+    """读取独立于初检任务的实盘物理目录账本与清理审计回执（支持分页、搜索、排序与过滤）."""
     from app.services.directory_ledger_service import query_directory_ledger_and_audits
 
     return await query_directory_ledger_and_audits(
-        db, scope_root=scope_root, include_deleted=include_deleted,
-        summary_only=summary_only, audit_offset=audit_offset, audit_state=audit_state
+        db,
+        scope_root=scope_root,
+        include_deleted=include_deleted,
+        summary_only=summary_only,
+        filter_status=filter_status,
+        search=search,
+        archive_match=archive_match,
+        sort_by=sort_by,
+        offset=offset,
+        limit=limit,
+        audit_offset=audit_offset,
+        audit_limit=audit_limit,
+        audit_state=audit_state,
+        audit_search=audit_search,
     )
 
 
@@ -247,12 +272,20 @@ async def refresh_global_directory_ledger_endpoint(
 @router.get("/audit/directory-ledger/inspect")
 async def inspect_directory_ledger_item(
     path: str,
+    child_offset: int = 0,
+    child_limit: int = 80,
+    subdir_path: str = "",
 ) -> dict[str, Any]:
-    """实时只读透视单个实盘目录及其直接子目录内容（排查残壳/季仅附件/空目录）."""
+    """实时只读透视单个实盘目录及其直接子目录内容（先全量计数再分页，完整汇报读取错误与深度边界）."""
     from app.services.directory_ledger_service import inspect_directory_contents
 
     try:
-        return await inspect_directory_contents(dir_path=path)
+        return await inspect_directory_contents(
+            dir_path=path,
+            child_offset=child_offset,
+            child_limit=child_limit,
+            subdir_path=subdir_path,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -268,7 +301,9 @@ async def preview_empty_shell_cleanup_endpoint(
     from app.services.directory_ledger_service import build_empty_shell_cleanup_preview
 
     try:
-        return await build_empty_shell_cleanup_preview(db, paths=body.paths)
+        return await build_empty_shell_cleanup_preview(
+            db, paths=body.paths, scope_root=body.scope_root
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -282,7 +317,10 @@ async def execute_empty_shell_cleanup_endpoint(
     from app.services.directory_ledger_service import execute_empty_shell_cleanup_plan
 
     return await execute_empty_shell_cleanup_plan(
-        db, plan_id=body.plan_id, selected_paths=body.selected_paths
+        db,
+        plan_id=body.plan_id,
+        selected_paths=body.selected_paths,
+        scope_root=body.scope_root,
     )
 
 
@@ -291,11 +329,16 @@ async def clear_directory_cleanup_audits_endpoint(
     body: ClearCleanupAuditsRequest,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """清理已完成的历史目录清理审计回执（绝不删网盘文件，默认保留待收尾项）."""
+    """安全清除本地已完结的历史目录清理审计回执（支持干跑预览与版本核验，绝不删网盘文件）."""
     from app.services.directory_ledger_service import clear_completed_cleanup_audits
 
     return await clear_completed_cleanup_audits(
-        db, scope_root=body.scope_root, keep_pending=body.keep_pending
+        db,
+        scope_root=body.scope_root,
+        keep_pending=body.keep_pending,
+        include_retained=body.include_retained,
+        dry_run=body.dry_run,
+        expected_audit_version=body.expected_audit_version,
     )
 
 
@@ -374,16 +417,41 @@ async def delete_task(
 async def get_task_directory_ledger(
     task_id: str,
     include_deleted: bool = False,
+    filter_status: str = "",
+    search: str = "",
+    archive_match: str = "",
+    sort_by: str = "default",
+    offset: int = 0,
+    limit: int = 0,
+    audit_offset: int = 0,
+    audit_limit: int = 200,
+    audit_state: str = "",
+    audit_search: str = "",
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """读取当前任务范围的独立实盘物理目录账本与清理审计记录."""
+    """读取当前任务范围的独立实盘物理目录账本、任务差异对照与清理审计记录（范围由服务端锁定）."""
     task = await db.get(Task, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
+    if not str(task.source_path or "").strip():
+        raise HTTPException(status_code=400, detail="当前任务未绑定有效源目录路径，无法定位任务实盘范围")
     from app.services.directory_ledger_service import query_directory_ledger_and_audits
 
     return await query_directory_ledger_and_audits(
-        db, scope_root=task.source_path, include_deleted=include_deleted
+        db,
+        scope_root=task.source_path,
+        include_deleted=include_deleted,
+        filter_status=filter_status,
+        search=search,
+        archive_match=archive_match,
+        sort_by=sort_by,
+        offset=offset,
+        limit=limit,
+        audit_offset=audit_offset,
+        audit_limit=audit_limit,
+        audit_state=audit_state,
+        audit_search=audit_search,
+        task_id=task.id,
     )
 
 
@@ -612,6 +680,134 @@ async def _serialize_season_record(
     }
 
 
+async def _load_task_work_plans(
+    db: AsyncSession,
+    task: Task,
+) -> tuple[list[dict[str, Any]], set[str], set[str]]:
+    """加载任务下全部非终态作品季归并计划，供整表与单季核对共用同一套分组与外层收尾口径。"""
+    from app.core.season_classifier import plan_work_season_groups
+    from app.models.directory_group import DirectoryGroup
+    from app.services.source_cleanup_state import pending_root_cleanup_ids
+
+    terminal_tuple = ("manually_handled", "verified_complete", "cleaned_redundant", "source_absent", "archived")
+    stmt = (
+        select(SeasonRecord)
+        .where(
+            SeasonRecord.task_id == task.id,
+            SeasonRecord.status.not_in(tuple(s for s in terminal_tuple if s != "cleaned_redundant")),
+        )
+        .order_by(SeasonRecord.show_name, SeasonRecord.season_number)
+    )
+    records = list((await db.execute(stmt)).scalars().all())
+    if not records:
+        return [], set(), set()
+
+    pending_roots = await pending_root_cleanup_ids(db, records)
+    records = [r for r in records if r.status != "cleaned_redundant" or r.id in pending_roots]
+    if not records:
+        return [], set(), pending_roots
+
+    pending_dg = (
+        await db.execute(
+            select(DirectoryGroup.id).where(
+                DirectoryGroup.task_id == task.id,
+                DirectoryGroup.status == "pending_confirm",
+            )
+        )
+    ).scalars().all()
+    pending_dir_group_ids = {str(x) for x in pending_dg if x}
+
+    light_records = [
+        _PendingRootSeasonView(r, force_pending_root=(r.id in pending_roots))
+        for r in records
+    ]
+    matched_plans = plan_work_season_groups(light_records, pending_dir_group_ids)
+    return matched_plans, pending_dir_group_ids, pending_roots
+
+
+async def _materialize_work_plans(
+    db: AsyncSession,
+    task: Task,
+    matched_plans: list[dict[str, Any]],
+    pending_dir_group_ids: set[str],
+    pending_roots: set[str],
+    *,
+    gap_views_by_id: dict[str, dict[str, Any]] | None = None,
+    ledger: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """整表与单季核对共用的卡片构卡函数：保证同一时点逐字段完全一致。"""
+    from app.core.season_classifier import (
+        materialize_work_season_group,
+        prefetch_gap_preferences,
+    )
+    from app.services.gap_fill_tracker import compute_inspection_integrity_summary
+
+    if not matched_plans:
+        return []
+
+    gap_views = dict(gap_views_by_id or {})
+    need_gap_by_id: dict[str, SeasonRecord] = {}
+    primary_raw_list: list[SeasonRecord] = []
+    seen_primary_ids: set[str] = set()
+
+    for p in matched_plans:
+        raw_primary = getattr(p["primary_rec"], "raw", p["primary_rec"])
+        if raw_primary.id not in seen_primary_ids:
+            seen_primary_ids.add(raw_primary.id)
+            primary_raw_list.append(raw_primary)
+        if raw_primary.id not in gap_views:
+            need_gap_by_id[raw_primary.id] = raw_primary
+        if p["best_cat"] in ("download", "airing") or p["airing_protected"]:
+            for it_rec, _, _ in p["active_items"]:
+                raw_it = getattr(it_rec, "raw", it_rec)
+                if raw_it.id not in gap_views:
+                    need_gap_by_id[raw_it.id] = raw_it
+        else:
+            for it_rec, it_cat, _ in p["items"]:
+                if it_cat == "download":
+                    raw_it = getattr(it_rec, "raw", it_rec)
+                    if raw_it.id not in gap_views:
+                        need_gap_by_id[raw_it.id] = raw_it
+
+    if need_gap_by_id:
+        missing_gap_list = list(need_gap_by_id.values())
+        ledger = await prefetch_gap_fill_state(db, task.id, missing_gap_list)
+        for raw_r in missing_gap_list:
+            gap_views[raw_r.id] = await compute_season_gap_fill_view(db, raw_r, prefetched=ledger)
+
+    preferences = await prefetch_gap_preferences(db, primary_raw_list)
+
+    work_records: list[dict[str, Any]] = []
+    for p in matched_plans:
+        raw_primary = getattr(p["primary_rec"], "raw", p["primary_rec"])
+        ser = await _serialize_season_record(
+            db,
+            raw_primary,
+            ledger=ledger,
+            preferences=preferences,
+            task=task,
+            precomputed_gap_view=gap_views.get(raw_primary.id),
+        )
+        if raw_primary.id in pending_roots:
+            ser["status"] = "already_archived"
+            ser["status_detail"] = "本季已清理，旧回执显示剧集外层未清完；可继续核验并收尾"
+            ser["evidence"]["source_root_followup"] = True
+        work_records.append(
+            materialize_work_season_group(
+                p,
+                pending_dir_group_ids,
+                primary_serialized=ser,
+                gap_views_by_id=gap_views,
+            )
+        )
+
+    raw_summary = _safe_json(task.summary_json, {})
+    if isinstance(raw_summary, dict) and isinstance(raw_summary.get("inspection_integrity"), dict):
+        compute_inspection_integrity_summary(work_records, raw_summary.get("inspection_integrity"))
+
+    return work_records
+
+
 @router.get("/{task_id}/seasons")
 async def get_task_seasons(
     task_id: str,
@@ -629,46 +825,12 @@ async def get_task_seasons(
     if status and status in terminal_tuple:
         return []
 
-    stmt = select(SeasonRecord).where(
-        SeasonRecord.task_id == task_id,
-        SeasonRecord.status.not_in(tuple(s for s in terminal_tuple if s != "cleaned_redundant")),
-    )
-    stmt = stmt.order_by(SeasonRecord.show_name, SeasonRecord.season_number)
-    result = await db.execute(stmt)
-    records = list(result.scalars().all())
-    if not records:
-        return []
-
-    from app.services.source_cleanup_state import pending_root_cleanup_ids
-    pending_roots = await pending_root_cleanup_ids(db, records)
-    records = [r for r in records if r.status != "cleaned_redundant" or r.id in pending_roots]
-    if not records:
-        return []
-
-    from app.models.directory_group import DirectoryGroup
-    from app.core.season_classifier import (
-        materialize_work_season_group,
-        plan_work_season_groups,
-        prefetch_gap_preferences,
-        resolve_group_download_gap_state,
-    )
-
-    pending_dg = (
-        await db.execute(
-            select(DirectoryGroup.id).where(
-                DirectoryGroup.task_id == task_id,
-                DirectoryGroup.status == "pending_confirm",
-            )
-        )
-    ).scalars().all()
-    pending_dir_group_ids = set(pending_dg)
+    from app.core.season_classifier import resolve_group_download_gap_state
 
     # ── 阶段 1：轻量分类与跨目录全局归并（不执行 _serialize_season_record 重明细生成） ──
-    light_records = [
-        _PendingRootSeasonView(r, force_pending_root=(r.id in pending_roots))
-        for r in records
-    ]
-    matched_plans = plan_work_season_groups(light_records, pending_dir_group_ids)
+    matched_plans, pending_dir_group_ids, pending_roots = await _load_task_work_plans(db, task)
+    if not matched_plans:
+        return []
 
     if status:
         status_to_cat = {
@@ -723,68 +885,44 @@ async def get_task_seasons(
     if not matched_plans:
         return []
 
-    # ── 阶段 2：仅对页签命中作品季预取台账/偏好并生成完整卡片明细 ──
-    need_gap_by_id: dict[str, SeasonRecord] = {}
-    primary_raw_list: list[SeasonRecord] = []
-    seen_primary_ids: set[str] = set()
+    # ── 阶段 2：仅对页签命中作品季预取台账/偏好并生成完整卡片明细（与单季核对共用） ──
+    return await _materialize_work_plans(
+        db,
+        task,
+        matched_plans,
+        pending_dir_group_ids,
+        pending_roots,
+        gap_views_by_id=gap_views_by_id,
+        ledger=ledger,
+    )
 
-    for p in matched_plans:
-        raw_primary = getattr(p["primary_rec"], "raw", p["primary_rec"])
-        if raw_primary.id not in seen_primary_ids:
-            seen_primary_ids.add(raw_primary.id)
-            primary_raw_list.append(raw_primary)
-        if raw_primary.id not in gap_views_by_id:
-            need_gap_by_id[raw_primary.id] = raw_primary
-        if p["best_cat"] in ("download", "airing") or p["airing_protected"]:
-            for it_rec, _, _ in p["active_items"]:
-                raw_it = getattr(it_rec, "raw", it_rec)
-                if raw_it.id not in gap_views_by_id:
-                    need_gap_by_id[raw_it.id] = raw_it
-        else:
-            for it_rec, it_cat, _ in p["items"]:
-                if it_cat == "download":
-                    raw_it = getattr(it_rec, "raw", it_rec)
-                    if raw_it.id not in gap_views_by_id:
-                        need_gap_by_id[raw_it.id] = raw_it
 
-    if need_gap_by_id:
-        missing_gap_list = list(need_gap_by_id.values())
-        ledger = await prefetch_gap_fill_state(db, task_id, missing_gap_list)
-        for raw_r in missing_gap_list:
-            gap_views_by_id[raw_r.id] = await compute_season_gap_fill_view(db, raw_r, prefetched=ledger)
-
-    preferences = await prefetch_gap_preferences(db, primary_raw_list)
-
-    work_records: list[dict[str, Any]] = []
-    for p in matched_plans:
-        raw_primary = getattr(p["primary_rec"], "raw", p["primary_rec"])
-        ser = await _serialize_season_record(
-            db,
-            raw_primary,
-            ledger=ledger,
-            preferences=preferences,
-            task=task,
-            precomputed_gap_view=gap_views_by_id.get(raw_primary.id),
-        )
-        if raw_primary.id in pending_roots:
-            ser["status"] = "already_archived"
-            ser["status_detail"] = "本季已清理，旧回执显示剧集外层未清完；可继续核验并收尾"
-            ser["evidence"]["source_root_followup"] = True
-        work_records.append(
-            materialize_work_season_group(
-                p,
-                pending_dir_group_ids,
-                primary_serialized=ser,
-                gap_views_by_id=gap_views_by_id,
-            )
-        )
-
-    from app.services.gap_fill_tracker import compute_inspection_integrity_summary
-    raw_summary = _safe_json(task.summary_json, {})
-    if isinstance(raw_summary, dict) and isinstance(raw_summary.get("inspection_integrity"), dict):
-        compute_inspection_integrity_summary(work_records, raw_summary.get("inspection_integrity"))
-
-    return work_records
+@router.get("/{task_id}/seasons/card")
+async def get_single_work_season_card(
+    task_id: str,
+    record_id: str,
+    record_ids: str = "",
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """只读读取单张已保存作品季卡片与最新任务摘要，用于构卡异常后的无副作用重载（不触发重查）。"""
+    task = await db.get(Task, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    extra_ids = [x.strip() for x in str(record_ids or "").split(",") if x.strip()]
+    all_ids = list(dict.fromkeys([str(record_id).strip(), *extra_ids]))
+    meta = await _serialize_single_work_record(
+        db, task_id, str(record_id).strip(), record_ids=all_ids, return_meta=True
+    )
+    summary = _safe_json(task.summary_json, {}) if task.summary_json else {}
+    return {
+        "ok": True,
+        "task_id": task_id,
+        "record_id": str(record_id).strip(),
+        "primary_record_id": meta.get("primary_record_id") or str(record_id).strip(),
+        "disposition": meta.get("disposition") or "reload_required",
+        "updated_record": meta.get("work_card"),
+        "summary": summary if isinstance(summary, dict) else {},
+    }
 
 
 class RecalculateRequest(BaseModel):
@@ -3557,65 +3695,86 @@ def _public_recheck_job(job: dict[str, Any], *, deduplicated: bool = False) -> d
 
 
 async def _serialize_single_work_record(
-    db: AsyncSession, task_id: str, primary_record_id: str
+    db: AsyncSession,
+    task_id: str,
+    primary_record_id: str,
+    *,
+    record_ids: list[str] | None = None,
+    return_meta: bool = False,
 ) -> dict[str, Any] | None:
-    """仅构造目标作品季的最新卡片视图，供前端定点更新而不必整任务重拉。"""
-    from app.core.season_classifier import (
-        materialize_work_season_group,
-        plan_work_season_groups,
-        prefetch_gap_preferences,
-        resolve_group_download_gap_state,
-    )
+    """复用完整列表构卡流程构造目标作品季的最新卡片视图，确保与整表逐字段完全一致。"""
     task = await db.get(Task, task_id)
     if not task:
-        return None
-    terminal_tuple = ("manually_handled", "verified_complete", "cleaned_redundant", "source_absent", "archived")
-    rows = list((await db.scalars(
+        return {"work_card": None, "disposition": "reload_required", "primary_record_id": primary_record_id} if return_meta else None
+
+    target_ids = [str(x) for x in ([primary_record_id] + list(record_ids or [])) if x]
+    target_id_set = set(target_ids)
+    plans, pending_dg, pending_roots = await _load_task_work_plans(db, task)
+
+    def _plan_contains(plan: dict[str, Any], ids: set[str]) -> bool:
+        for r, _, _ in plan.get("active_items") or []:
+            raw_r = getattr(r, "raw", r)
+            if str(getattr(raw_r, "id", "")) in ids:
+                return True
+        for r, _, _ in plan.get("items") or []:
+            raw_r = getattr(r, "raw", r)
+            if str(getattr(raw_r, "id", "")) in ids:
+                return True
+        return False
+
+    target_plan = next((p for p in plans if _plan_contains(p, {str(primary_record_id)})), None)
+    if target_plan is None and target_id_set:
+        target_plan = next((p for p in plans if _plan_contains(p, target_id_set)), None)
+
+    if target_plan is not None:
+        cards = await _materialize_work_plans(db, task, [target_plan], pending_dg, pending_roots)
+        work_card = cards[0] if cards else None
+        raw_prim = getattr(target_plan["primary_rec"], "raw", target_plan["primary_rec"])
+        new_prim_id = str(getattr(raw_prim, "id", "") or primary_record_id)
+        if return_meta:
+            return {
+                "work_card": work_card,
+                "disposition": "updated" if work_card is not None else "reload_required",
+                "primary_record_id": new_prim_id,
+            }
+        return work_card
+
+    # 目标分组不在活跃计划中时，核实数据库真实状态以区分「明确已结案」与「需重载」
+    db_rows = list((await db.scalars(
         select(SeasonRecord).where(
             SeasonRecord.task_id == task_id,
-            SeasonRecord.status.not_in(tuple(s for s in terminal_tuple if s != "cleaned_redundant")),
+            SeasonRecord.id.in_(list(target_id_set)),
         )
     )).all())
-    if not rows:
-        return None
-    pending_dg = {
-        str(x)
-        for x in (await db.execute(
-            select(DirectoryGroup.id).where(
-                DirectoryGroup.task_id == task_id,
-                DirectoryGroup.status == "pending_confirm",
-            )
-        )).scalars().all()
-        if x
-    }
-    plans = plan_work_season_groups(rows, pending_dg)
-    target_plan = next(
-        (p for p in plans if any(getattr(r, "id", None) == primary_record_id for r, _, _ in p["active_items"])),
-        None,
+    terminal_statuses = {"manually_handled", "verified_complete", "source_absent", "archived"}
+    all_terminal = bool(db_rows) and all(
+        (r.status in terminal_statuses)
+        or (r.status == "cleaned_redundant" and r.id not in pending_roots)
+        for r in db_rows
     )
-    if not target_plan:
-        return None
-    group_recs = [r for r, _, _ in target_plan["active_items"]]
-    ledger = await prefetch_gap_fill_state(db, group_recs)
-    prefs = await prefetch_gap_preferences(db, group_recs)
-    gap_views = {
-        r.id: await compute_season_gap_fill_view(db, r, prefetched=ledger)
-        for r in group_recs
+    disp = "closed" if all_terminal else "reload_required"
+    if return_meta:
+        return {"work_card": None, "disposition": disp, "primary_record_id": primary_record_id}
+    return None
+
+
+def _build_recheck_diagnostic(
+    job_id: str,
+    failed_step: str,
+    error_code: str,
+    exc: BaseException | None = None,
+    *,
+    hint: str = "",
+) -> dict[str, Any]:
+    """构造脱敏诊断对象：不包含 Python 堆栈、完整 URL 或凭据，仅提供可复制短编号与排障指引。"""
+    return {
+        "diagnostic_id": f"{job_id}:{failed_step or 'unknown'}",
+        "job_id": job_id,
+        "failed_step": failed_step or "unknown",
+        "error_code": error_code or "INTERNAL_ERROR",
+        "exception_type": type(exc).__name__ if exc is not None else "",
+        "hint": hint or "可复制诊断编号联系排查，或先点击重载最新结果。",
     }
-    work = materialize_work_season_group(target_plan, pending_dg, gap_views_by_id=gap_views)
-    best_rec = target_plan["best_rec"]
-    ser = await _serialize_season_record(
-        db,
-        best_rec,
-        ledger=ledger,
-        preferences=prefs,
-        task=task,
-        precomputed_gap_view=gap_views.get(best_rec.id),
-    )
-    merged = {**ser, **work}
-    if work.get("main_category") == "download":
-        merged["gap_fill_state"] = resolve_group_download_gap_state(target_plan, gap_views)
-    return merged
 
 
 async def _run_season_recheck_job(job_id: str, *, session_factory=None) -> None:
@@ -3635,13 +3794,14 @@ async def _run_season_recheck_job(job_id: str, *, session_factory=None) -> None:
     mode = job["mode"]
     expected_version = job["input_version"]
     dedup_key = job.get("_dedup_key")
+    current_step = "read_snapshot"
 
     try:
         job["timings_ms"]["queue_ms"] = round((time.monotonic() - t0_wall) * 1000, 1)
         job["status"] = "checking"
         job["stage"] = "files_and_primary"
         job["stage_label"] = (
-            "正在强读本季文件" if mode == "files_only" else "正在读取本季文件与主源排期"
+            "正在强读本季文件" if mode == "files_only" else "正在核对本季文件和排期"
         )
 
         # 阶段 1：短只读会话读取目标记录快照（不持锁执行远程 I/O）
@@ -3654,7 +3814,18 @@ async def _run_season_recheck_job(job_id: str, *, session_factory=None) -> None:
             )).all())
             if not rows:
                 job["status"] = "failed"
+                job["stage"] = "failed"
+                job["commit_state"] = "not_committed"
+                job["view_state"] = "retained"
+                job["record_disposition"] = "retained"
+                job["failed_step"] = "read_snapshot"
+                job["error_code"] = "RECORD_NOT_FOUND"
+                job["stage_label"] = "未找到目标剧季记录"
                 job["error"] = "目标剧季记录已不存在"
+                job["message"] = "目标剧季记录已不存在，请刷新任务列表。"
+                job["diagnostic"] = _build_recheck_diagnostic(
+                    job_id, "read_snapshot", "RECORD_NOT_FOUND", hint="请先刷新任务列表确认该季最新状态。"
+                )
                 job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 return
             primary_before = next((r for r in rows if r.id == primary_id), rows[0])
@@ -3669,6 +3840,7 @@ async def _run_season_recheck_job(job_id: str, *, session_factory=None) -> None:
             job["before_status"] = before_status
 
         # 阶段 2：只读远程采集（独立会话 + 单调计时；files_only 直接完成，deep 模式下先发布 partial）
+        current_step = "fetch_remote"
         rec_timings: dict[str, Any] = {}
         from app.clients.clouddrive2 import CloudDrive2Client
         from app.clients.moviepilot import MoviePilotClient
@@ -3719,14 +3891,16 @@ async def _run_season_recheck_job(job_id: str, *, session_factory=None) -> None:
                             )
                             fast_diag = next((s for s in fast_res.seasons if s.season_path == rec.season_path), None)
                             if fast_diag is not None:
+                                first_ms = round((time.monotonic() - t0_wall) * 1000, 1)
                                 job["status"] = "partial"
                                 job["stage"] = "supplemental_sources"
-                                job["stage_label"] = "文件已核对，正在后台补查豆瓣 / NeoDB / 站点参考"
+                                job["stage_label"] = "文件已核对，仍在等待补充资料"
+                                job["timings_ms"]["first_result_ms"] = first_ms
                                 job["partial_result"] = {
                                     "record_id": rec.id,
                                     "local_episode_count": fast_diag.local_episode_count,
                                     "recognized_episodes": list(fast_diag.recognized_episodes or []),
-                                    "first_result_ms": round((time.monotonic() - t0_wall) * 1000, 1),
+                                    "first_result_ms": first_ms,
                                 }
                         except Exception:
                             pass
@@ -3758,35 +3932,48 @@ async def _run_season_recheck_job(job_id: str, *, session_factory=None) -> None:
                                 if season_hit is None:
                                     absent_by_id[rec.id] = False
                         if diag is not None and (diag.evidence or {}).get("meta_status") == "fetch_failed":
-                            errors_by_id[rec.id] = (diag.evidence or {}).get("meta_error") or "资料源查询失败"
+                            errors_by_id[rec.id] = "资料源查询未完成"
                         elif diag is not None:
                             diags_by_id[rec.id] = diag
                         elif rec.id not in absent_by_id:
                             errors_by_id[rec.id] = "未取得本季最新核查结果"
                     except Exception as exc:
-                        errors_by_id[rec.id] = f"{type(exc).__name__}: {exc}"
+                        log.warning("单季采集异常 [job=%s rec=%s]: %s", job_id, rec.id, exc)
+                        errors_by_id[rec.id] = f"目录或资料源读取失败（{type(exc).__name__}）"
         finally:
             await cd2.close()
             await mp.close()
             await tmdb.close()
 
         job["timings_ms"].update(rec_timings)
+        checked_cnt = len(diags_by_id) + len(absent_by_id)
+        failed_cnt = len(errors_by_id)
         job["stage_results"] = {
-            "checked_count": len(diags_by_id) + len(absent_by_id),
-            "failed_count": len(errors_by_id),
+            "checked_count": checked_cnt,
+            "failed_count": failed_cnt,
             "errors": errors_by_id,
         }
 
         if not diags_by_id and not absent_by_id:
             job["status"] = "failed"
             job["stage"] = "failed"
-            job["stage_label"] = "核对未完成，已保留上次有效结论"
+            job["commit_state"] = "not_committed"
+            job["view_state"] = "retained"
+            job["record_disposition"] = "retained"
+            job["failed_step"] = "fetch_remote"
+            job["error_code"] = "FETCH_FAILED"
+            job["stage_label"] = "本次未取得有效结果，仍显示上次核查记录"
             job["error"] = "；".join(errors_by_id.values()) or "远程核对未返回有效结果"
+            job["message"] = "本次未取得有效结果，仍显示上次核查记录。"
+            job["diagnostic"] = _build_recheck_diagnostic(
+                job_id, "fetch_remote", "FETCH_FAILED", hint="采集阶段未写入数据库，确认服务连通后可重试核对。"
+            )
             job["timings_ms"]["total_ms"] = round((time.monotonic() - t0_wall) * 1000, 1)
             job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
             return
 
         # 阶段 3：短事务写回前的乐观并发版本校验 (C03：防止迟到结果覆盖人工确认或最新变动)
+        current_step = "db_commit"
         t0_commit = time.monotonic()
         async with sf() as db_write:
             fresh_rows = list((await db_write.scalars(
@@ -3799,8 +3986,11 @@ async def _run_season_recheck_job(job_id: str, *, session_factory=None) -> None:
             if current_version != expected_version:
                 job["status"] = "superseded"
                 job["stage"] = "superseded"
+                job["commit_state"] = "superseded"
+                job["view_state"] = "reload_required"
+                job["record_disposition"] = "retained"
                 job["stage_label"] = "已有新核查结果"
-                job["message"] = "核查期间本季已有更新（如人工确认、映射调整或文件变动），本次旧结果已作废，未覆盖最新记录。"
+                job["message"] = "核对期间资料发生变化，已保留较新结果。"
                 job["timings_ms"]["total_ms"] = round((time.monotonic() - t0_wall) * 1000, 1)
                 job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
                 return
@@ -3833,9 +4023,48 @@ async def _run_season_recheck_job(job_id: str, *, session_factory=None) -> None:
             await db_write.commit()
             job["timings_ms"]["db_commit_ms"] = round((time.monotonic() - t0_commit) * 1000, 1)
 
-            updated_work = await _serialize_single_work_record(db_write, task_id, primary_id)
+            # 提交成功即刻固定保存状态，后续构卡失败绝不得误报“资料未变更” (R03)
+            job["commit_state"] = "saved"
+            job["summary"] = summary
+            job["result_version"] = _compute_recheck_input_version(fresh_rows)
             primary_after = next((r for r in fresh_rows if r.id == primary_id), fresh_rows[0])
-            after_module = str((updated_work or {}).get("main_category") or ("closed" if primary_after.status == "source_absent" else ""))
+            job["after_status"] = str(primary_after.status or "")
+
+            # 阶段 4：构建最新单卡视图（异常完全与提交结果隔离）
+            current_step = "serialize_card"
+            try:
+                card_meta = await _serialize_single_work_record(
+                    db_write, task_id, primary_id, record_ids=record_ids, return_meta=True
+                )
+            except Exception as ser_exc:
+                log.warning("单季核对已提交但构卡异常 [job=%s task=%s]: %s", job_id, task_id, ser_exc, exc_info=True)
+                job["status"] = "completed"
+                job["stage"] = "serialize_failed"
+                job["stage_label"] = "本季核对结果已保存，卡片未能更新"
+                job["view_state"] = "reload_required"
+                job["record_disposition"] = "reload_required"
+                job["failed_step"] = "serialize_card"
+                job["error_code"] = "CARD_BUILD_ERROR"
+                job["updated_record"] = None
+                job["error"] = ""
+                job["message"] = "本季核对结果已保存，卡片未能更新。无需再次核对。"
+                job["diagnostic"] = _build_recheck_diagnostic(
+                    job_id,
+                    "serialize_card",
+                    "CARD_BUILD_ERROR",
+                    ser_exc,
+                    hint="核对数据已写入数据库，请点击「重新加载卡片」读取最新状态，无需再次核对。",
+                )
+                job["timings_ms"]["total_ms"] = round((time.monotonic() - t0_wall) * 1000, 1)
+                job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                return
+
+            updated_work = card_meta.get("work_card")
+            card_disp = str(card_meta.get("disposition") or "reload_required")
+            new_primary_id = str(card_meta.get("primary_record_id") or primary_id)
+            job["primary_record_id"] = new_primary_id
+
+            after_module = str((updated_work or {}).get("main_category") or ("closed" if card_disp == "closed" else ""))
             after_rec_eps = sorted({
                 int(x) for x in _safe_json(primary_after.recognized_episodes_json, [])
                 if str(x).isdigit() and int(x) > 0
@@ -3847,34 +4076,83 @@ async def _run_season_recheck_job(job_id: str, *, session_factory=None) -> None:
                 diff_parts.append("新增 " + "、".join(f"E{e:02d}" for e in added_eps[:6]))
             if removed_eps:
                 diff_parts.append("减少 " + "、".join(f"E{e:02d}" for e in removed_eps[:6]))
-            if before_module and after_module and before_module != after_module:
-                diff_parts.append(f"已移至{MODULE_LABELS.get(after_module, after_module)}")
+            moved_module = bool(before_module and after_module and before_module != after_module)
+            if moved_module:
+                after_lbl = MODULE_LABELS.get(after_module, "已结案" if after_module == "closed" else after_module)
+                diff_parts.append(f"已移至「{after_lbl}」")
             elif primary_after.status != before_status:
-                diff_parts.append(f"状态更新为 {primary_after.status}")
+                diff_parts.append("状态已更新")
             diff_summary = "，".join(diff_parts) if diff_parts else "没有变化"
+
+            if card_disp == "closed":
+                final_disp = "closed"
+                view_state = "closed"
+            elif card_disp == "reload_required":
+                final_disp = "reload_required"
+                view_state = "reload_required"
+            elif moved_module:
+                final_disp = "moved"
+                view_state = "ready"
+            else:
+                final_disp = "updated"
+                view_state = "ready"
+
+            partial_note = (
+                f"已核对 {checked_cnt} 个目录，另 {failed_cnt} 个未读全（保留原判断）"
+                if failed_cnt > 0
+                else ""
+            )
+            if view_state == "reload_required":
+                msg = "本季核对结果已保存，卡片未能定位最新分组。无需再次核对，请重新加载卡片。"
+            elif partial_note:
+                msg = f"{partial_note}；{diff_summary}"
+            else:
+                msg = f"核对完成：{diff_summary}"
 
             job["status"] = "completed"
             job["stage"] = "completed"
-            job["stage_label"] = "核对完成"
+            job["stage_label"] = "核对完成" if view_state != "reload_required" else "结果已保存，请重新加载"
+            job["view_state"] = view_state
+            job["record_disposition"] = final_disp
             job["after_module"] = after_module
             job["after_module_label"] = MODULE_LABELS.get(after_module, "已结案" if after_module == "closed" else after_module)
-            job["after_status"] = str(primary_after.status or "")
             job["diff_summary"] = diff_summary
             job["updated_record"] = updated_work
-            job["summary"] = summary
-            job["result_version"] = _compute_recheck_input_version(fresh_rows)
-            job["message"] = (
-                f"核对完成：{diff_summary}"
-                + (f"（另有 {len(errors_by_id)} 个关联目录未读全，保留原判断）" if errors_by_id else "")
-            )
+            job["message"] = msg
             job["timings_ms"]["total_ms"] = round((time.monotonic() - t0_wall) * 1000, 1)
             job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     except Exception as exc:
-        log.warning("单季异步核对异常 [job=%s task=%s]: %s", job_id, task_id, exc, exc_info=True)
-        job["status"] = "failed"
-        job["stage"] = "failed"
-        job["stage_label"] = "核对失败，已保留原记录"
-        job["error"] = f"{type(exc).__name__}: {exc}"
+        log.warning("单季异步核对异常 [job=%s task=%s step=%s]: %s", job_id, task_id, current_step, exc, exc_info=True)
+        already_saved = job.get("commit_state") == "saved"
+        if already_saved:
+            job["status"] = "completed"
+            job["stage"] = "serialize_failed"
+            job["view_state"] = "reload_required"
+            job["record_disposition"] = "reload_required"
+            job["failed_step"] = current_step
+            job["error_code"] = "POST_COMMIT_ERROR"
+            job["stage_label"] = "本季核对结果已保存，卡片未能更新"
+            job["error"] = ""
+            job["message"] = "本季核对结果已保存，卡片未能更新。无需再次核对。"
+            job["diagnostic"] = _build_recheck_diagnostic(
+                job_id, current_step, "POST_COMMIT_ERROR", exc,
+                hint="核对数据已写入数据库，请点击「重新加载卡片」读取最新结果。",
+            )
+        else:
+            job["status"] = "failed"
+            job["stage"] = "failed"
+            job["commit_state"] = "not_committed"
+            job["view_state"] = "retained"
+            job["record_disposition"] = "retained"
+            job["failed_step"] = current_step
+            job["error_code"] = "COMMIT_ERROR" if current_step == "db_commit" else "RECHECK_ERROR"
+            job["stage_label"] = "本次未取得有效结果，仍显示上次核查记录"
+            job["error"] = "核对处理异常，未写入更改"
+            job["message"] = "本次核对未完成且未保存修改，仍显示上次核查记录。"
+            job["diagnostic"] = _build_recheck_diagnostic(
+                job_id, current_step, job["error_code"], exc,
+                hint="原记录未被改写，可查看诊断编号或稍后重试核对。",
+            )
         job["timings_ms"]["total_ms"] = round((time.monotonic() - t0_wall) * 1000, 1)
         job["finished_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     finally:
@@ -3933,6 +4211,13 @@ async def create_season_recheck_job(
         "status": "queued",
         "stage": "queued",
         "stage_label": "已受理，正在排队",
+        "commit_state": "not_committed",
+        "view_state": "pending",
+        "record_disposition": "pending",
+        "failed_step": "",
+        "error_code": "",
+        "diagnostic": None,
+        "result_version": "",
         "created_at": now_iso,
         "finished_at": None,
         "before_module": "",

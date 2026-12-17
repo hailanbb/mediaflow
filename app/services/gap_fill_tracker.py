@@ -1649,14 +1649,15 @@ async def refresh_task_summary(task_id: str, db: AsyncSession) -> dict[str, Any]
         if prev_summary.get("ledger_diffs"):
             summary["ledger_diffs"] = prev_summary["ledger_diffs"]
 
-    # 若数据库已维护本任务源路径的独立实盘账本，实时同步最新顶层物理目录计数（如清理外壳后 228 -> 213）
+    # 若数据库已维护本任务源路径的独立实盘账本，实时同步最新顶层物理目录计数（支持合法清空为 0，区分未盘点）
     if task and getattr(task, "source_path", None) and isinstance(db, AsyncSession):
         try:
             from app.services.directory_ledger_service import query_directory_ledger_and_audits
 
             live_led = await query_directory_ledger_and_audits(db, scope_root=task.source_path)
             lc = live_led.get("counts") or {}
-            if int(lc.get("top_level_dir_count") or 0) > 0 or live_led.get("checked_at"):
+            verified_empty = bool(live_led.get("ledger_verified_empty"))
+            if int(lc.get("top_level_dir_count") or 0) > 0 or live_led.get("checked_at") or verified_empty:
                 summary["top_level_dir_count"] = int(lc.get("top_level_dir_count") or 0)
                 summary["physical_season_dir_count"] = int(lc.get("physical_season_dir_count") or 0)
                 summary["total_file_count"] = int(lc.get("total_file_count") or 0)
@@ -1669,6 +1670,7 @@ async def refresh_task_summary(task_id: str, db: AsyncSession) -> dict[str, Any]
                 summary["season_attachment_only_count"] = int(lc.get("season_attachment_only_count") or 0)
                 summary["read_failed_dir_count"] = int(lc.get("read_failed_count") or 0)
                 summary["unscanned_dir_count"] = int(lc.get("unscanned_count") or 0)
+                summary["ledger_verified_empty"] = verified_empty
                 if live_led.get("checked_at"):
                     summary["ledger_checked_at"] = live_led["checked_at"]
         except Exception:

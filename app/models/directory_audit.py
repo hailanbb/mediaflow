@@ -141,9 +141,28 @@ async def record_directory_cleanup_audit(
     if not norm_show:
         return None
     norm_scope = _norm_audit_path(source_scope_root)
-    now_naive = datetime.now(timezone.utc).replace(tzinfo=None)
+    now_utc = datetime.now(timezone.utc)
+    now_naive = now_utc.replace(tzinfo=None)
+    now_iso = now_utc.isoformat(timespec="seconds")
     seasons_clean = sorted({int(s) for s in (associated_seasons or []) if str(s).lstrip("-").isdigit()})
     tid_str = str(tmdb_id).strip() if tmdb_id is not None and str(tmdb_id).strip() else None
+    detail_dict = dict(detail or {}) if isinstance(detail, dict) else {}
+    event_entry = {
+        "event_id": uuid4().hex[:12],
+        "timestamp": now_iso,
+        "action": action,
+        "season_state": season_state,
+        "root_state": root_state,
+        "source_show_path": norm_show,
+        "archive_target_path": _norm_audit_path(archive_target_path),
+        "associated_seasons": list(seasons_clean),
+        "plan_id": str(detail_dict.get("plan_id") or ""),
+        "origin_task_id": origin_task_id or "",
+        "reason": str(detail_dict.get("reason") or detail_dict.get("error") or ""),
+        "deleted_files": int(detail_dict.get("deleted_files") or 0),
+        "deleted_dirs": int(detail_dict.get("deleted_dirs") or 0),
+        "migrated_assets": list(detail_dict.get("migrated_assets") or [])[:20],
+    }
 
     existing = (
         await db.scalars(
@@ -162,6 +181,15 @@ async def record_directory_cleanup_audit(
                 )
         except Exception:
             pass
+        prev_events: list[dict[str, Any]] = []
+        try:
+            prev_det = json.loads(existing.detail_json or "{}")
+            if isinstance(prev_det, dict) and isinstance(prev_det.get("events"), list):
+                prev_events = [e for e in prev_det["events"] if isinstance(e, dict)]
+        except Exception:
+            prev_events = []
+        merged_detail = dict(detail_dict)
+        merged_detail["events"] = [*prev_events, event_entry][-50:]
         existing.action = action
         existing.season_state = season_state
         existing.root_state = root_state
@@ -174,13 +202,15 @@ async def record_directory_cleanup_audit(
         if archive_target_path:
             existing.archive_target_path = _norm_audit_path(archive_target_path)
         existing.associated_seasons_json = json.dumps(seasons_clean, ensure_ascii=False)
-        existing.detail_json = json.dumps(detail or {}, ensure_ascii=False)
+        existing.detail_json = json.dumps(merged_detail, ensure_ascii=False)
         if origin_task_id:
             existing.origin_task_id = origin_task_id
         existing.last_verified_at = now_naive
         existing.updated_at = now_naive
         return existing
 
+    init_detail = dict(detail_dict)
+    init_detail["events"] = [event_entry]
     entry = DirectoryCleanupAudit(
         id=uuid4().hex,
         source_show_path=norm_show,
@@ -192,7 +222,7 @@ async def record_directory_cleanup_audit(
         root_state=root_state,
         archive_target_path=_norm_audit_path(archive_target_path),
         associated_seasons_json=json.dumps(seasons_clean, ensure_ascii=False),
-        detail_json=json.dumps(detail or {}, ensure_ascii=False),
+        detail_json=json.dumps(init_detail, ensure_ascii=False),
         origin_task_id=origin_task_id,
         last_verified_at=now_naive,
     )
