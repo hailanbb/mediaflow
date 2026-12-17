@@ -301,7 +301,7 @@ assert(!rendered.includes('openDeleteSourceSeasonModal'), '等待回执页严禁
 
 
     def test_05_gap_fill_spec_doc_upgraded_to_v2599(self) -> None:
-        new_doc, = ROOT_DIR.glob("MediaFlow缺集待补模块需求与交互方案-v*.md")
+        new_doc, = (ROOT_DIR / "docs" / "requirements").glob("MediaFlow缺集待补模块需求与交互方案-v*.md")
         old_doc = ROOT_DIR / "MediaFlow缺集待补模块需求与交互方案-v2.5.95.md"
         self.assertTrue(new_doc.exists(), "应存在当前版本的缺集待补方案文档")
         self.assertFalse(old_doc.exists(), "旧版 v2.5.95 缺集待补方案文档应已重命名移除")
@@ -309,7 +309,9 @@ assert(!rendered.includes('openDeleteSourceSeasonModal'), '等待回执页严禁
         self.assertIn("partial_exhausted", text)
         self.assertIn("D17", text)
         readme = (ROOT_DIR / "README.md").read_text(encoding="utf-8")
-        self.assertIn(new_doc.name, readme)
+        self.assertIn(f"](docs/requirements/{new_doc.name})", readme)
+        index = (ROOT_DIR / "docs" / "requirements" / "README.md").read_text(encoding="utf-8")
+        self.assertIn(f"]({new_doc.name})", index)
 
 
 if __name__ == "__main__":

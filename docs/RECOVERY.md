@@ -1,6 +1,6 @@
 # MediaFlow 版本恢复手册
 
-适用于主仓 [hailanbb/mediaflow](https://github.com/hailanbb/mediaflow)。[版本索引](VERSIONS.md) · [操作说明](OPERATIONS.md) · [首页](README.md)
+适用于主仓 [hailanbb/mediaflow](https://github.com/hailanbb/mediaflow)。[版本索引](VERSIONS.md) · [操作说明](OPERATIONS.md) · [首页](../README.md) · [首次安装](INSTALL.md)
 
 **恢复的基本单位是一份源码、一份匹配的数据快照、一套私有配置和原来的挂载关系。** 例如要回到 2.6.30，请使用 2.6.30 的源码和升级前的 2.6.30 数据。下载旧程序不会自动得到那天的任务记录，也不会撤销已经执行的网盘删除、移动、MP 退订和下载。
 

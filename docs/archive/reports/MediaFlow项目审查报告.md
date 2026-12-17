@@ -22,7 +22,7 @@
 
 ### F01 · P0：归档后“空壳”判断不成立，可能连带删除未迁移文件
 
-位置：[archive.py:170](E:/GoogleAI/ls/mediaflow/app/api/archive.py:170)、[archive.py:181](E:/GoogleAI/ls/mediaflow/app/api/archive.py:181)、[archive.py:528](E:/GoogleAI/ls/mediaflow/app/api/archive.py:528)。
+位置：archive.py:170、archive.py:181、archive.py:528。
 
 代码只检查有没有可识别的 Season 子目录或根层视频。`Extras`、未识别季名、自定义附件目录都不会阻止删除父目录。归档过程迁移海报等文件失败后只记录警告，随后仍删除源剧目录；迁移返回 `success:false` 也未检查。残留清理中的父目录删除同样只看 Season/视频，不保护其他资产。
 
@@ -32,7 +32,7 @@
 
 ### F02 · P0：源端残留清理缺少后端安全门禁，上游错误还能生成删除资格
 
-位置：[inspector.py:374](E:/GoogleAI/ls/mediaflow/app/core/inspector.py:374)、[archive.py:460](E:/GoogleAI/ls/mediaflow/app/api/archive.py:460)、[frontend/index.html:1831](E:/GoogleAI/ls/mediaflow/frontend/index.html:1831)。
+位置：inspector.py:374、archive.py:460、frontend/index.html:1831。
 
 读取归档季目录失败时，初检仍把源记录设成 `already_archived`；源端集号为空时也可能走同一状态。这相当于把“无法验证”当成“已验证可删”。`clean_source_redundant()` 拿到任意 SeasonRecord 就执行删除，没有限制记录状态、校验源目录边界、重新读取目标并验证覆盖关系。
 
@@ -44,7 +44,7 @@
 
 ### F03 · P1：补缺流水线请求与响应均不符合后端契约
 
-位置：[frontend/index.html:2572](E:/GoogleAI/ls/mediaflow/frontend/index.html:2572)、[moviepilot.py:444](E:/GoogleAI/ls/mediaflow/app/api/moviepilot.py:444)、[download_service.py:422](E:/GoogleAI/ls/mediaflow/app/services/download_service.py:422)。
+位置：frontend/index.html:2572、moviepilot.py:444、download_service.py:422。
 
 前端提交 `{record_ids:[...]}`，后端必需字段是 `season_record_ids`，会返回 422。前端读取 `res.details[0].success` 等字段，但后端返回 `submitted`、`ok`、`errors`。即使只修正请求字段，后端返回 `ok:false` 且没有 details 时，前端仍落入“处理完成/成功”分支，日志和计数继续失真。
 
@@ -54,7 +54,7 @@
 
 ### F04 · P1：删除已执行并提交，审计日志字段错误却向用户报告删除失败
 
-位置：[archive.py:621](E:/GoogleAI/ls/mediaflow/app/api/archive.py:621)、[archive.py:645](E:/GoogleAI/ls/mediaflow/app/api/archive.py:645)、[operation.py:27](E:/GoogleAI/ls/mediaflow/app/models/operation.py:27)。
+位置：archive.py:621、archive.py:645、operation.py:27。
 
 `delete_source_show()` 先删除网盘目录、删除季记录并 commit，随后构造 OperationLog 时使用不存在的 `operation_type`、`details_json`；模型字段实际为 `action`、`detail_json`。结果必然在该构造阶段报错，返回 `ok:false`，但先前的删除已经完成。
 
@@ -64,7 +64,7 @@
 
 ### F05 · P1：多处忽略外部业务失败，状态和成功计数会作假
 
-位置：[archive.py:291](E:/GoogleAI/ls/mediaflow/app/api/archive.py:291)、[archive.py:497](E:/GoogleAI/ls/mediaflow/app/api/archive.py:497)、[moviepilot.py:353](E:/GoogleAI/ls/mediaflow/app/api/moviepilot.py:353)、[moviepilot.py:221](E:/GoogleAI/ls/mediaflow/app/api/moviepilot.py:221)。
+位置：archive.py:291、archive.py:497、moviepilot.py:353、moviepilot.py:221。
 
 CD2 的 `delete_file()` 返回包含 success 的字典，并不保证业务失败一定抛异常，但删除调用方普遍只 await；MP 手工下载和订阅删除也存在“HTTP 没抛异常即成功”的处理。复核清理接口最终还固定返回 `ok=True`，即便没有删除成功或全部列目录失败。
 
@@ -74,7 +74,7 @@ CD2 的 `delete_file()` 返回包含 success 的字典，并不保证业务失�
 
 ### F06 · P1：清理计划违背字幕保护承诺，也会误删保留视频的缩略图
 
-位置：[review_engine.py:375](E:/GoogleAI/ls/mediaflow/app/core/review_engine.py:375)、[review_engine.py:399](E:/GoogleAI/ls/mediaflow/app/core/review_engine.py:399)、[archive.py:225](E:/GoogleAI/ls/mediaflow/app/api/archive.py:225)。
+位置：review_engine.py:375、review_engine.py:399、archive.py:225。
 
 README、API 注释与前端承诺字幕不删除，但引擎明确把被淘汰版本的同名字幕加入删除计划。另一个不对称匹配：判定删除视频的缩略图时支持 `-thumb`，判定保留视频的附件却不支持，所以正在保留的视频缩略图也被当作孤儿。
 
@@ -84,7 +84,7 @@ README、API 注释与前端承诺字幕不删除，但引擎明确把被淘汰�
 
 ### F07 · P1：初检和清理使用两套集号模型，多集文件处理不一致
 
-位置：[episode_parser.py:115](E:/GoogleAI/ls/mediaflow/app/core/episode_parser.py:115)、[review_engine.py:106](E:/GoogleAI/ls/mediaflow/app/core/review_engine.py:106)、[review_engine.py:231](E:/GoogleAI/ls/mediaflow/app/core/review_engine.py:231)。
+位置：episode_parser.py:115、review_engine.py:106、review_engine.py:231。
 
 初检支持 `S01E01-E02` 覆盖两集，清理引擎只提取第一个集号。文件格式支持也不一致：清理引擎含 strm/webm/iso 等，初检视频白名单不含这些格式。
 
@@ -94,7 +94,7 @@ README、API 注释与前端承诺字幕不删除，但引擎明确把被淘汰�
 
 ### F08 · P1：跨库增量被判为可归档，却被实际执行器拦截；缺集清单仍只反映源库
 
-位置：[inspector.py:365](E:/GoogleAI/ls/mediaflow/app/core/inspector.py:365)、[archive.py:139](E:/GoogleAI/ls/mediaflow/app/api/archive.py:139)、[inspector.py:393](E:/GoogleAI/ls/mediaflow/app/core/inspector.py:393)。
+位置：inspector.py:365、archive.py:139、inspector.py:393。
 
 源 E02 + 目标 E01、总数为 2，初检会标记 `archive_ready` 并提示增量归档；归档执行器发现目标 Season 1 已存在就统一标记 conflict、拒绝执行，没有文件级合并分支。同时 missing 在跨库合并前计算，未用联合集合重算，后续补缺仍可能重复补目标已有集。
 
@@ -104,7 +104,7 @@ README、API 注释与前端承诺字幕不删除，但引擎明确把被淘汰�
 
 ### F09 · P1：初检生命周期缺少互斥、持久恢复和安全结果替换
 
-位置：[inspection.py:34](E:/GoogleAI/ls/mediaflow/app/api/inspection.py:34)、[task_service.py:24](E:/GoogleAI/ls/mediaflow/app/services/task_service.py:24)、[task_service.py:184](E:/GoogleAI/ls/mediaflow/app/services/task_service.py:184)、[frontend/index.html:1281](E:/GoogleAI/ls/mediaflow/frontend/index.html:1281)。
+位置：inspection.py:34、task_service.py:24、task_service.py:184、frontend/index.html:1281。
 
 只拦截数据库和内存都为 running 的重复启动，paused/stopped 仍可再次启动，旧 worker 可能尚未退出。没有受管理的后台 Task 句柄、运行代次或互斥；进度、暂停/停止事件全在进程内，重启后丢失，多进程也不共享。
 
@@ -116,7 +116,7 @@ README、API 注释与前端承诺字幕不删除，但引擎明确把被淘汰�
 
 ### F10 · P1：元数据失败被当作“已完结”，搜索候选也缺少足够身份校验
 
-位置：[inspector.py:618](E:/GoogleAI/ls/mediaflow/app/core/inspector.py:618)、[inspector.py:983](E:/GoogleAI/ls/mediaflow/app/core/inspector.py:983)。
+位置：inspector.py:618、inspector.py:983。
 
 季集详情为空或调用异常时直接 `finished=True`。标题兜底会遍历前五条候选，只要某季集数大于 0 就填入缺失季并标成 finished，不确认它与指定剧目/年份是否同一实体。不同候选的不同季可能拼进一份结果；解析到的新 TMDB 身份没有随完整元数据返回给调用者。
 
@@ -126,7 +126,7 @@ README、API 注释与前端承诺字幕不删除，但引擎明确把被淘汰�
 
 ### F11 · P1：前端直接拼接 HTML 和内联事件，既有注入风险也有普通文件名兼容问题
 
-位置：[frontend/index.html:1933](E:/GoogleAI/ls/mediaflow/frontend/index.html:1933)、[frontend/index.html:2407](E:/GoogleAI/ls/mediaflow/frontend/index.html:2407)、[frontend/index.html:2657](E:/GoogleAI/ls/mediaflow/frontend/index.html:2657)。
+位置：frontend/index.html:1933、frontend/index.html:2407、frontend/index.html:2657。
 
 网盘目录名、剧名、资源标题、错误消息等未经上下文转义进入 innerHTML。目录路径又被插进 `onclick="drillDownFolder('...')"`，普通 `O'Brien` 路径即可破坏事件字符串。攻击者若能影响目录名或上游返回内容，可能构造脚本执行内容，在当前页面权限下调用写接口。
 
@@ -136,7 +136,7 @@ README、API 注释与前端承诺字幕不删除，但引擎明确把被淘汰�
 
 ### F12 · P1：启用鉴权后首页和 API 无法正常配合；路径边界也不足以保护删除
 
-位置：[main.py:91](E:/GoogleAI/ls/mediaflow/app/main.py:91)、[frontend/index.html:938](E:/GoogleAI/ls/mediaflow/frontend/index.html:938)、[archive.py:614](E:/GoogleAI/ls/mediaflow/app/api/archive.py:614)、[schemas/task.py:22](E:/GoogleAI/ls/mediaflow/app/schemas/task.py:22)。
+位置：main.py:91、frontend/index.html:938、archive.py:614、schemas/task.py:22。
 
 启用 MF_AUTH_TOKEN 时 `/` 不在静态白名单；前端没有登录/令牌输入流程，api() 也不携带 Authorization。虽然 `/static/index.html` 能加载静态页面，业务请求仍会 401。
 
@@ -148,7 +148,7 @@ README、API 注释与前端承诺字幕不删除，但引擎明确把被淘汰�
 
 ### F13 · P2：逐项 HTTP 解决了批量累计等待，但没有解决单项超时与可靠执行
 
-位置：[clouddrive2.py:153](E:/GoogleAI/ls/mediaflow/app/clients/clouddrive2.py:153)、[frontend/index.html:2351](E:/GoogleAI/ls/mediaflow/frontend/index.html:2351)。
+位置：clouddrive2.py:153、frontend/index.html:2351。
 
 CD2 通用 RPC 有 30 秒超时和重试，单季归档还会串行迁移多项公共资产；MP 请求单次可等 60 秒并串行处理多个下载/历史操作。单项仍可能超过网关时限。浏览器关闭后后续项不再调度，当前请求是否执行完成则可能不明。前端没有请求超时和可查询的服务端操作 ID；停止按钮只能停止下一项，不能保证当前项在短时间内结束。进度在单项开始时就前进，最后一项未完成也可显示 100%。
 
@@ -158,7 +158,7 @@ CD2 通用 RPC 有 30 秒超时和重试，单季归档还会串行迁移多项�
 
 ### F14 · P2：补缺防重主要依赖即时队列与宽松字符串匹配
 
-位置：[download_service.py:255](E:/GoogleAI/ls/mediaflow/app/services/download_service.py:255)、[download_service.py:376](E:/GoogleAI/ls/mediaflow/app/services/download_service.py:376)。
+位置：download_service.py:255、download_service.py:376。
 
 下载队列匹配采用剧名包含或 TMDB 数字串包含，季号缺失也接受匹配；若 episode 字段为空，会把包含季号、年份、分辨率的整个标题交给数字解析。OperationLog 虽记录提交，但未参与查询去重，也没有待处理覆盖集的持久化唯一约束。提交后 MP 队列尚未同步时重复点击/另一页面提交仍可能重复下载；队列读取失败时继续无防重提交。
 
@@ -166,7 +166,7 @@ CD2 通用 RPC 有 30 秒超时和重试，单季归档还会串行迁移多项�
 
 ### F15 · P2：健康检查存在假阳性，且不适合直接承担容器存活探针
 
-位置：[system.py:32](E:/GoogleAI/ls/mediaflow/app/api/system.py:32)、[clouddrive2.py:281](E:/GoogleAI/ls/mediaflow/app/clients/clouddrive2.py:281)、[system.py:66](E:/GoogleAI/ls/mediaflow/app/api/system.py:66)、[Dockerfile:24](E:/GoogleAI/ls/mediaflow/Dockerfile:24)。
+位置：system.py:32、clouddrive2.py:281、system.py:66、Dockerfile:24。
 
 CD2 的 get_file_info('/') 直接返回本地根目录对象，不发网络请求；只要配置了地址/令牌，健康检查就可能显示 CD2 online。TMDB 只要有 key 就显示 online，也没有真实探测。另一方面该接口又会串行请求 MP/豆瓣；容器探针超时仅 5 秒，外部慢请求可能使正常进程被标 unhealthy。各探测异常路径的客户端 close 不在 finally 中，存在连接泄漏窗口。
 
@@ -174,7 +174,7 @@ CD2 的 get_file_info('/') 直接返回本地根目录对象，不发网络请�
 
 ### F16 · P2：状态、计数和前端显示没有统一状态机
 
-位置：[archive.py:140](E:/GoogleAI/ls/mediaflow/app/api/archive.py:140)、[archive.py:150](E:/GoogleAI/ls/mediaflow/app/api/archive.py:150)、[archive.py:46](E:/GoogleAI/ls/mediaflow/app/api/archive.py:46)、[frontend/index.html:1312](E:/GoogleAI/ls/mediaflow/frontend/index.html:1312)。
+位置：archive.py:140、archive.py:150、archive.py:46、frontend/index.html:1312。
 
 后端会生成 archived、conflict、cleaned_redundant，但汇总只统计五个原分类，前端未认识的状态默认放入 airing，导致已归档或冲突记录显示成连载、分类数字与列表不一致。清理后重新诊断更新 recognized/duplicate，却不更新 missing_episodes_json。批量退订日志取 `s.title`，预览返回的是 `name`，因而会丢失真实剧名。
 
@@ -182,7 +182,7 @@ CD2 的 get_file_info('/') 直接返回本地根目录对象，不发网络请�
 
 ### F17 · P2：测试通过并不能证明核心调用链正确
 
-位置：[test_frontend_logic.js:23](E:/GoogleAI/ls/mediaflow/tests/test_frontend_logic.js:23)、[test_archiver.py:47](E:/GoogleAI/ls/mediaflow/tests/test_archiver.py:47)、[audit_frontend.js:14](E:/GoogleAI/ls/mediaflow/tests/audit_frontend.js:14)、[run_all_tests.py:30](E:/GoogleAI/ls/mediaflow/tests/run_all_tests.py:30)。
+位置：test_frontend_logic.js:23、test_archiver.py:47、audit_frontend.js:14、run_all_tests.py:30。
 
 前端测试说明宣称动态提取逻辑，实际重新写了 classifySeason；归档若干测试也在测试里重写判断条件，没有执行真实路由。专项 cross_diff 测试主要验证集合运算，无法发现真实增量执行器拒绝的问题。现有主运行器未纳入该专项脚本，静态审计没有执行规范要求的 node --check。
 
@@ -245,6 +245,6 @@ full_system_test.py 固定指向 127.0.0.1:8080 和真实媒体目录，会创�
 | 新增隔离复现 | 15 个探针记录了上述异常行为 |
 | 真实服务端到端测试 / Docker / 移动端视觉 | 未执行，不能宣称通过 |
 
-复现脚本：[reproduce.py](E:/GoogleAI/ls/outputs/mediaflow-audit-20261109/reproduce.py)。机器可读证据：[reproduction-results.json](E:/GoogleAI/ls/outputs/mediaflow-audit-20261109/reproduction-results.json)。脚本只使用占位配置和模拟操作，不连接真实网盘；可从工作区根目录运行 `python outputs/mediaflow-audit-20261109/reproduce.py`。
+复现脚本：reproduce.py。机器可读证据：reproduction-results.json。脚本只使用占位配置和模拟操作，不连接真实网盘；可从工作区根目录运行 `python outputs/mediaflow-audit-20261109/reproduce.py`。
 
 建议实施顺序：先修 F01/F02 的删除保护，再修 F03/F04/F05 的真实结果和接口契约，随后处理 F06–F12 的模型/生命周期/鉴权问题，最后补完持久操作与前端模块化。先把本报告复现场景变成执行真实实现的回归测试，再用其验收修改。

@@ -94,4 +94,4 @@ MoviePilot 的空媒体对象可能默认返回 type=电影 且 title=null；这
 | 圆环 (2020) [tmdbid=97083] | 核验并对齐目标记录 | 0 |
 | 奔跑吧 (2014) [tmdbid=98031] | 保全附件后清理实际空目录 | 4 |
 
-只读核查脚本：[audit_current_task.py](scripts/audit_current_task.py)。完整本地核查快照：[current-task-v2553.json](data/audits/current-task-v2553.json)。
+只读核查脚本：[audit_current_task.py](../../../scripts/audit_current_task.py)。完整本地核查快照：current-task-v2553.json。

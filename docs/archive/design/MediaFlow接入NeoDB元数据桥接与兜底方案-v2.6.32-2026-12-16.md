@@ -52,18 +52,18 @@
 
 | 优先级 | 基线位置与核查结果 | 对接要求 |
 | --- | --- | --- |
-| P0 | [解析顺序](app/core/inspector.py#L4835) 中 `is_complete()` 主要检查有无正总数。豆瓣在 5044 行，MoviePilot 的 TMDB 兜底在 5071 行，整季包在 5081 行 | 查到估计数就写 `total` 会改变 Pass 4 的执行条件。主链保持原顺序，补查不参与 `is_complete()` |
-| P0 | [整季包识别](app/core/inspector.py#L5271) 可以借用 `existing_total`。两个站点均写 `Complete` 时可能构成共识。[探针](app/core/inspector.py#L5134) 成功后会设置 `finished=True` | 候选数永不作为 `existing_total`。后续若需证明独立性，显式保留计数来源、`explicit_hits` 和是否借用了主源数，旧证据缺标记时不能作为新候选的独立佐证 |
-| P0 | [豆瓣绑定写入](app/core/inspector.py#L1301) 读取顶层 `douban_id`，[季快照写入](app/core/inspector.py#L1539) 读取 `total`，[绑定判定](app/core/inspector.py#L2715) 使用有效总数。[已核实缓存写入器](app/core/identity_resolver.py#L799) 会将记录标为 `verified=True` | 候选严禁填到上述字段或键。否则下一轮可能把旧候选当成已核实资料，影响[补缺后复核](app/services/post_download_review.py#L193) |
-| P0 | [豆瓣详情读取](app/core/inspector.py#L4326) 的 `read()` 是局部函数。[身份校验](app/core/inspector.py#L4220) 对已有 `bound_season` 放宽标题和年份。[融合函数](app/core/inspector.py#L4727) 会重建 `source_fusion`，无主源数时还会带入豆瓣的 `finished` | 提取可复用的详情读取能力，分开“想查哪季”和“已确认绑定哪季”。新 ID 作为未绑定候选，前两阶段不调用正式融合函数 |
-| P1 | [元数据解析](app/core/inspector.py#L1255) 早于[文件识别](app/core/inspector.py#L1611)、[归属判断](app/core/inspector.py#L1727)、[越界复查](app/core/inspector.py#L1839)和[人工确认](app/core/inspector.py#L2788)。[自愈调用](app/core/inspector.py#L1761) 要求无总数、无显式 TMDB 匹配等条件 | 原方案想在解析内读取 `local_max`，或只在自愈末尾处理“已有 2 集、本地 8 集”，两个位置都不能完整覆盖 |
-| P1 | [TMDB 客户端](app/clients/tmdb.py#L32) 区分 `not_found` 与 `error`，但[剧摘要](app/core/inspector.py#L3586) 可被 MP 补全，季详情在 [3761 行](app/core/inspector.py#L3761) 忽略状态，查询失败另见 [4001 行](app/core/inspector.py#L4001) | 留存每个渠道的原始结果。季表未列、明确 404、集数待定、网络错误、未执行查询必须分开。不能由空字典反推 404 |
-| P1 | [分类器](app/core/season_classifier.py#L262) 会优先判断部分待复核清理场景，再处理异常和播期待核实。[本地重算](app/api/tasks.py#L1176) 也会重新解释证据 | 只写 `evidence_pending` 无法保证所有入口安全。前两阶段用“接入前后业务结果完全相同”作验收，而非强制把所有案例改成同一分类 |
-| P1 | [人工保存](app/api/tasks.py#L2766) 中填写豆瓣 ID 也可能替换现有季映射。[初检补扫](app/core/inspector.py#L3046) 可能替换第一次的诊断 | 候选不能默认填入提交字段。只针对补扫合并后的最终记录发起查询，迟到结果不得覆盖用户刚保存的决定 |
+| P0 | [解析顺序](../../../app/core/inspector.py#L4835) 中 `is_complete()` 主要检查有无正总数。豆瓣在 5044 行，MoviePilot 的 TMDB 兜底在 5071 行，整季包在 5081 行 | 查到估计数就写 `total` 会改变 Pass 4 的执行条件。主链保持原顺序，补查不参与 `is_complete()` |
+| P0 | [整季包识别](../../../app/core/inspector.py#L5271) 可以借用 `existing_total`。两个站点均写 `Complete` 时可能构成共识。[探针](../../../app/core/inspector.py#L5134) 成功后会设置 `finished=True` | 候选数永不作为 `existing_total`。后续若需证明独立性，显式保留计数来源、`explicit_hits` 和是否借用了主源数，旧证据缺标记时不能作为新候选的独立佐证 |
+| P0 | [豆瓣绑定写入](../../../app/core/inspector.py#L1301) 读取顶层 `douban_id`，[季快照写入](../../../app/core/inspector.py#L1539) 读取 `total`，[绑定判定](../../../app/core/inspector.py#L2715) 使用有效总数。[已核实缓存写入器](../../../app/core/identity_resolver.py#L799) 会将记录标为 `verified=True` | 候选严禁填到上述字段或键。否则下一轮可能把旧候选当成已核实资料，影响[补缺后复核](../../../app/services/post_download_review.py#L193) |
+| P0 | [豆瓣详情读取](../../../app/core/inspector.py#L4326) 的 `read()` 是局部函数。[身份校验](../../../app/core/inspector.py#L4220) 对已有 `bound_season` 放宽标题和年份。[融合函数](../../../app/core/inspector.py#L4727) 会重建 `source_fusion`，无主源数时还会带入豆瓣的 `finished` | 提取可复用的详情读取能力，分开“想查哪季”和“已确认绑定哪季”。新 ID 作为未绑定候选，前两阶段不调用正式融合函数 |
+| P1 | [元数据解析](../../../app/core/inspector.py#L1255) 早于[文件识别](../../../app/core/inspector.py#L1611)、[归属判断](../../../app/core/inspector.py#L1727)、[越界复查](../../../app/core/inspector.py#L1839)和[人工确认](../../../app/core/inspector.py#L2788)。[自愈调用](../../../app/core/inspector.py#L1761) 要求无总数、无显式 TMDB 匹配等条件 | 原方案想在解析内读取 `local_max`，或只在自愈末尾处理“已有 2 集、本地 8 集”，两个位置都不能完整覆盖 |
+| P1 | [TMDB 客户端](../../../app/clients/tmdb.py#L32) 区分 `not_found` 与 `error`，但[剧摘要](../../../app/core/inspector.py#L3586) 可被 MP 补全，季详情在 [3761 行](../../../app/core/inspector.py#L3761) 忽略状态，查询失败另见 [4001 行](../../../app/core/inspector.py#L4001) | 留存每个渠道的原始结果。季表未列、明确 404、集数待定、网络错误、未执行查询必须分开。不能由空字典反推 404 |
+| P1 | [分类器](../../../app/core/season_classifier.py#L262) 会优先判断部分待复核清理场景，再处理异常和播期待核实。[本地重算](../../../app/api/tasks.py#L1176) 也会重新解释证据 | 只写 `evidence_pending` 无法保证所有入口安全。前两阶段用“接入前后业务结果完全相同”作验收，而非强制把所有案例改成同一分类 |
+| P1 | [人工保存](../../../app/api/tasks.py#L2766) 中填写豆瓣 ID 也可能替换现有季映射。[初检补扫](../../../app/core/inspector.py#L3046) 可能替换第一次的诊断 | 候选不能默认填入提交字段。只针对补扫合并后的最终记录发起查询，迟到结果不得覆盖用户刚保存的决定 |
 
 ### 基线离线复现
 
-从 `3a61561` 导出 `app/`、`frontend/` 和 `tests/` 到临时目录，以独立 `MF_DATA_DIR`、`MEDIAFLOW_ISOLATED_TEST=1` 和 [offline_suite.py](tests/offline_suite.py) 运行。下列均为合成输入，便于开发时复跑。
+从 `3a61561` 导出 `app/`、`frontend/` 和 `tests/` 到临时目录，以独立 `MF_DATA_DIR`、`MEDIAFLOW_ISOLATED_TEST=1` 和 [offline_suite.py](../../../tests/offline_suite.py) 运行。下列均为合成输入，便于开发时复跑。
 
 | 输入 | 当前函数实际输出 | 回归要求 |
 | --- | --- | --- |
@@ -78,7 +78,7 @@
 
 ### 4.1 接入点与执行顺序
 
-`_resolve_show_metadata()` 的 Pass 1 至 5 以及 `auto_recalibrate_season()` 保持原有决策。仅在启用时收集补查所需的最少上下文。建议在 [execute_inspection](app/services/task_service.py#L641) 正常提交结果后，交给独立、限量的补查任务。初检已经保存即可返回，不等待 NeoDB。用户也可在疑难季详情主动补查。
+`_resolve_show_metadata()` 的 Pass 1 至 5 以及 `auto_recalibrate_season()` 保持原有决策。仅在启用时收集补查所需的最少上下文。建议在 [execute_inspection](../../../app/services/task_service.py#L641) 正常提交结果后，交给独立、限量的补查任务。初检已经保存即可返回，不等待 NeoDB。用户也可在疑难季详情主动补查。
 
 ```mermaid
 flowchart TD
@@ -179,8 +179,8 @@ flowchart TD
 | --- | --- | --- |
 | 作品 ID | 本地显式 ID 与候选唯一 TMDB 季外链的剧 ID 一致，或有可信名称线索可继续比对 | 候选有不同剧 ID、外链相互矛盾或与已确认豆瓣 ID 冲突，直接拒绝。搜索推断的 ID 不能升级为目录显式 ID |
 | 季号 | 先读季外链、`season_number`，再从原始标题和本地化标题提取明确季号。所有能识别的季号必须一致且等于目标 | `0` 是特别篇，不能按空值处理。无季号只允许进入 S01 候选池，再按标题和年份定级，不能给 S02+。季外链与标题不同，即使同剧也拒绝 |
-| 标题 | 先提季号，再用 [`_series_title`](app/core/inspector.py#L4203) 比较非空标题。可信集合限目录清洗标题、同一已核实主 ID 的名称、原名、英文名及别名 | “第 1 季”“Season 1”归一后为空，不能互相匹配。仅有词片段、紧连数字、搜索排名、其他候选提供的别名都不能单独证明身份。没有同季 ID 锚点时必须有精确名称交集 |
-| 年份 | 优先用主源本季年份。仅 S01 可退回明确的剧首播年或目录年份。S01 要求同年，续季允许相差 1 年但记录偏差 | 明确超出范围则拒绝，任一方缺失记 `unknown`。S23 不与 S01 的年份比。仅有缺年同名时只留弱线索，不因 [`_years_compatible`](app/core/inspector.py#L4212) 返回真就当作同年 |
+| 标题 | 先提季号，再用 [`_series_title`](../../../app/core/inspector.py#L4203) 比较非空标题。可信集合限目录清洗标题、同一已核实主 ID 的名称、原名、英文名及别名 | “第 1 季”“Season 1”归一后为空，不能互相匹配。仅有词片段、紧连数字、搜索排名、其他候选提供的别名都不能单独证明身份。没有同季 ID 锚点时必须有精确名称交集 |
+| 年份 | 优先用主源本季年份。仅 S01 可退回明确的剧首播年或目录年份。S01 要求同年，续季允许相差 1 年但记录偏差 | 明确超出范围则拒绝，任一方缺失记 `unknown`。S23 不与 S01 的年份比。仅有缺年同名时只留弱线索，不因 [`_years_compatible`](../../../app/core/inspector.py#L4212) 返回真就当作同年 |
 
 **证据级别**
 
@@ -207,7 +207,7 @@ flowchart TD
 
 ### 6.3 豆瓣 ID 桥接
 
-**回读前**，仅 `bridge` 模式可执行。排除已有人工或静态绑定、主链已试过的 ID 和当前处于退避中的渠道。对同一部剧选定一个目标季和一个唯一 ID。统一复用 [详情归一化](app/core/douban_lookup.py#L38)、[MoviePilot 详情方法](app/clients/moviepilot.py#L172) 和[豆瓣网关](app/clients/douban_gateway.py#L706)的已有能力，不将 NeoDB 当成豆瓣访问通道。
+**回读前**，仅 `bridge` 模式可执行。排除已有人工或静态绑定、主链已试过的 ID 和当前处于退避中的渠道。对同一部剧选定一个目标季和一个唯一 ID。统一复用 [详情归一化](../../../app/core/douban_lookup.py#L38)、[MoviePilot 详情方法](../../../app/clients/moviepilot.py#L172) 和[豆瓣网关](../../../app/clients/douban_gateway.py#L706)的已有能力，不将 NeoDB 当成豆瓣访问通道。
 
 **回读中**，将局部 `read()` 拆成传输、标准化、身份校验三部分。常规 Pass 3 行为保持不变。给补查分支传递剩余时间和剩余请求数，在实际发送前扣减请求额度，包括重试与备用通道切换。若现有封装无法控制内部请求次数，先只启用可计数的详情调用，不能用两次函数调用冒充两次 HTTP 请求。渠道不可用时保留线索，不新增账号、授权或代理配置。
 
@@ -226,7 +226,7 @@ flowchart TD
 
 ### 7.1 只保存一份候选，分开表示查询和采信
 
-建议复用 [metadata_cache](app/models/metadata_cache.py#L13) 表，独立封装候选读写。保存 `source=neodb_lookup`、`verified=False`、`status=reference`，键形如 `neodb:v1:{record_id}:{context_hash}`，`media_id` 使用记录 ID。**不调用** `save_verified_metadata_snapshot()`。缓存的事实与展示时组装的 `neodb_lookup` 来自同一份数据，避免重复写回正式 `evidence_json.source_fusion` 和意外改变 `SeasonRecord.updated_at`。
+建议复用 [metadata_cache](../../../app/models/metadata_cache.py#L13) 表，独立封装候选读写。保存 `source=neodb_lookup`、`verified=False`、`status=reference`，键形如 `neodb:v1:{record_id}:{context_hash}`，`media_id` 使用记录 ID。**不调用** `save_verified_metadata_snapshot()`。缓存的事实与展示时组装的 `neodb_lookup` 来自同一份数据，避免重复写回正式 `evidence_json.source_fusion` 和意外改变 `SeasonRecord.updated_at`。
 
 - `context_hash` 包含实例、规则版本、任务与季记录、显式 ID、季号、可信标题及季年、主源总数和播期、实物指纹、映射、人工确认与本轮诊断标识。只在本地计算，绝不发送给第三方。读取时校验任务与记录归属、当前指纹和有效期，输入变化就隐藏旧结果。
 - 网络请求前后各校验一次。写入时以短事务复核，用户改过映射、重新初检、撤销或删除记录则丢弃迟到结果。相同上下文的较旧请求不能覆盖较新结果。成功、最后一次尝试和失败时间分别存储，不将失败刷新为成功有效期。
@@ -284,7 +284,7 @@ flowchart TD
 
 ### 7.2 详情抽屉
 
-与 [openGapFillDetail](frontend/index.html#L9366) 及 [renderDoubanLookup 下方](frontend/index.html#L9813) 对齐。只在符合条件时显示“NeoDB 补充资料”。展开后按来源列出标题、季号、日期精度、集数、外链、核查时间及未采纳原因。前端转义所有外部文本，外链用已验证的站点和标识生成，新窗口使用 `noopener noreferrer`。切换季或关闭抽屉后丢弃旧请求结果。
+与 [openGapFillDetail](../../../frontend/index.html#L9366) 及 [renderDoubanLookup 下方](../../../frontend/index.html#L9813) 对齐。只在符合条件时显示“NeoDB 补充资料”。展开后按来源列出标题、季号、日期精度、集数、外链、核查时间及未采纳原因。前端转义所有外部文本，外链用已验证的站点和标识生成，新窗口使用 `noopener noreferrer`。切换季或关闭抽屉后丢弃旧请求结果。
 
 | 情况 | 建议显示文案 | 可用操作 |
 | --- | --- | --- |
@@ -295,7 +295,7 @@ flowchart TD
 | 详情独立通过 | “豆瓣详情已核对，共 8 集。尚未保存为本季资料。” | 查看核对依据，进入手动复核 |
 | 无结果、失败、退避 | “本次未找到相符条目”或“补查暂不可用，原有资料已保留” | 诊断区显示原因和可重查时间，不弹全局错误 |
 
-**用户确认路径。** 查看候选 → 对照原名、年份、季号和本地正片 → 进入现有手动复核 → 用户明确选择要保存的事实 → [预览影响](app/api/tasks.py#L2483) → [确认保存](app/api/tasks.py#L2577) → 查看新分类和依据。默认不勾选身份、总数、已完结或文件修正，不自动填充豆瓣提交字段。若用户输入豆瓣 ID，预览要说明受影响的同季目录和映射变化。取消预览不改变任何正式记录。人工纠正后原候选失效。
+**用户确认路径。** 查看候选 → 对照原名、年份、季号和本地正片 → 进入现有手动复核 → 用户明确选择要保存的事实 → [预览影响](../../../app/api/tasks.py#L2483) → [确认保存](../../../app/api/tasks.py#L2577) → 查看新分类和依据。默认不勾选身份、总数、已完结或文件修正，不自动填充豆瓣提交字段。若用户输入豆瓣 ID，预览要说明受影响的同季目录和映射变化。取消预览不改变任何正式记录。人工纠正后原候选失效。
 
 <a id="delivery"></a>
 ## 八、实施顺序、配置与回退
@@ -305,12 +305,12 @@ flowchart TD
 | 阶段 | 工作和代码位置 | 交付判据 |
 | --- | --- | --- |
 | 0 · 固定基线 | 在 `tests/fixtures/neodb/` 保存脱敏最小样本。按第九节为旧流程录制分类、集数、播期、映射和动作对照 | 不连接真实媒体库或外站即可复现六组样本和第三节的边界 |
-| 1 · `observe` | 新建 `app/clients/neodb.py` 负责匿名查询、响应解析和限流，`app/core/neodb_evidence.py` 负责无网络的匹配与冲突判定。修改 [inspector.py](app/core/inspector.py) 只采集上下文 | 命中快照、发现 ID、展示差异。默认不开外链抓取，不回读豆瓣，所有正式结论与基线一致 |
-| 1 · 调度与展示 | 新建 `app/services/neodb_lookup_service.py` 负责任务、预算和缓存。在 [task_service.py](app/services/task_service.py) 提交后调度，[main.py](app/main.py#L60) 管理关闭，[tasks.py](app/api/tasks.py) 提供本地查询和主动补查，[index.html](frontend/index.html) 展示 | 不阻塞主链。刷新和多次点击不重复出网。任务重跑、取消、应用退出均无迟到覆盖 |
-| 2 · `bridge` | 提取 [inspector.py](app/core/inspector.py#L4326) 中可复用的详情获取能力，与 [douban_lookup.py](app/core/douban_lookup.py)、[douban_gateway.py](app/clients/douban_gateway.py) 衔接。外链反查仍单独关闭 | 仅唯一候选可以有限回读，已有 Pass 3 的行为和请求顺序不变。读不到时仍能查看合法链接 |
-| 3 · 独立评估 | 按 6.4 试算，对照[待复核清理](MediaFlow待复核清理模块需求与交互方案-v2.6.31.md)、[异常剧集](MediaFlow异常剧集模块需求与交互方案-v2.6.32.md)、[缺集待补](MediaFlow缺集待补模块需求与交互方案-v2.6.31.md)、[齐全可归档](MediaFlow齐全可归档模块需求与交互方案-v2.6.34.md)与[连载留源](MediaFlow连载留源模块需求与交互方案-v2.6.31.md)规则 | 先审核所有会改变业务动作的差异，建立可撤销、可追溯的正式采纳流程。未通过前无自动采纳开关 |
+| 1 · `observe` | 新建 `app/clients/neodb.py` 负责匿名查询、响应解析和限流，`app/core/neodb_evidence.py` 负责无网络的匹配与冲突判定。修改 [inspector.py](../../../app/core/inspector.py) 只采集上下文 | 命中快照、发现 ID、展示差异。默认不开外链抓取，不回读豆瓣，所有正式结论与基线一致 |
+| 1 · 调度与展示 | 新建 `app/services/neodb_lookup_service.py` 负责任务、预算和缓存。在 [task_service.py](../../../app/services/task_service.py) 提交后调度，[main.py](../../../app/main.py#L60) 管理关闭，[tasks.py](../../../app/api/tasks.py) 提供本地查询和主动补查，[index.html](../../../frontend/index.html) 展示 | 不阻塞主链。刷新和多次点击不重复出网。任务重跑、取消、应用退出均无迟到覆盖 |
+| 2 · `bridge` | 提取 [inspector.py](../../../app/core/inspector.py#L4326) 中可复用的详情获取能力，与 [douban_lookup.py](../../../app/core/douban_lookup.py)、[douban_gateway.py](../../../app/clients/douban_gateway.py) 衔接。外链反查仍单独关闭 | 仅唯一候选可以有限回读，已有 Pass 3 的行为和请求顺序不变。读不到时仍能查看合法链接 |
+| 3 · 独立评估 | 按 6.4 试算，对照待复核清理（[现行方案](../../requirements/README.md)）、异常剧集（[现行方案](../../requirements/README.md)）、缺集待补（[现行方案](../../requirements/README.md)）、齐全可归档（[现行方案](../../requirements/README.md)）与连载留源（[现行方案](../../requirements/README.md)）规则 | 先审核所有会改变业务动作的差异，建立可撤销、可追溯的正式采纳流程。未通过前无自动采纳开关 |
 
-**拟新增本地接口**　沿用 [任务路由](app/api/router.py#L9) 和现有访问控制，服务端检查记录属于对应任务。以下路径在 v2.6.32 尚不存在。
+**拟新增本地接口**　沿用 [任务路由](../../../app/api/router.py#L9) 和现有访问控制，服务端检查记录属于对应任务。以下路径在 v2.6.32 尚不存在。
 
 | 请求 | 行为 |
 | --- | --- |
@@ -319,7 +319,7 @@ flowchart TD
 
 ### 8.2 拟议设置
 
-[Settings](app/config.py#L18) 已使用 `MF_` 前缀。后续实现同步更新 `.env.example`、部署说明和相关模块方案。以下值描述建议默认行为，本次没有修改任何配置。
+[Settings](../../../app/config.py#L18) 已使用 `MF_` 前缀。后续实现同步更新 `.env.example`、部署说明和相关模块方案。以下值描述建议默认行为，本次没有修改任何配置。
 
 | 环境变量 | 建议默认值 | 含义 |
 | --- | --- | --- |
@@ -332,7 +332,7 @@ flowchart TD
 
 **试用与回退**　实现后先在隔离副本启用 `observe`，用相同输入对照 `off`，再小范围开启 `bridge`。打开任一联网模式前应说明将向所选 NeoDB 实例发送剧名及可能的季名。开启可选 `fetch` 还会发送 TMDB 季链接。无需新增 NeoDB 凭据。
 
-若出现错季、人工记录被覆盖、分类漂移、无关入口出网或请求失控，立即停止补查，设 `MF_NEODB_MODE=off`、`MF_NEODB_ALLOW_FETCH=false`。现有 [get_settings](app/config.py#L64) 带缓存，Windows 需重启对应进程，Docker 需按[现有 Compose](docker-compose.yml) 重新创建应用容器以读取新环境，保留原数据挂载。验证旧结果隐藏、新扫描零新增外部请求、原有五模块结果不变。前两阶段无需回滚业务数据库。用户主动保存的人工事实仍有效，关闭不会撤销它们。若需回退应用版本，遵循[恢复手册](RECOVERY.md)并匹配数据备份。
+若出现错季、人工记录被覆盖、分类漂移、无关入口出网或请求失控，立即停止补查，设 `MF_NEODB_MODE=off`、`MF_NEODB_ALLOW_FETCH=false`。现有 [get_settings](../../../app/config.py#L64) 带缓存，Windows 需重启对应进程，Docker 需按[现有 Compose](../../../docker-compose.yml) 重新创建应用容器以读取新环境，保留原数据挂载。验证旧结果隐藏、新扫描零新增外部请求、原有五模块结果不变。前两阶段无需回滚业务数据库。用户主动保存的人工事实仍有效，关闭不会撤销它们。若需回退应用版本，遵循[恢复手册](../../RECOVERY.md)并匹配数据备份。
 
 ### 8.3 如何判断值得继续
 
@@ -348,9 +348,9 @@ flowchart TD
 <a id="tests"></a>
 ## 九、离线回归与上线验收
 
-**本次实际执行**　[身份与映射](tests/test_identity_and_mapping.py) 7 项、[综艺与整季包](tests/test_v2598_variety_anomalies_and_cd2_links.py) 8 项、[豆瓣网关](tests/test_douban_gateway.py) 12 项，共 **27 项基线测试通过**。另做了第三节所列函数级实验。没有运行生产扫描、完整测试矩阵或 Docker 联调。下列 N01–N24 为未来实现的验收用例，尚未执行。
+**本次实际执行**　[身份与映射](../../../tests/test_identity_and_mapping.py) 7 项、[综艺与整季包](../../../tests/test_v2598_variety_anomalies_and_cd2_links.py) 8 项、[豆瓣网关](../../../tests/test_douban_gateway.py) 12 项，共 **27 项基线测试通过**。另做了第三节所列函数级实验。没有运行生产扫描、完整测试矩阵或 Docker 联调。下列 N01–N24 为未来实现的验收用例，尚未执行。
 
-建议新增 `tests/test_neodb_fallback.py`、`tests/test_neodb_integration.py` 和 `tests/test_neodb_ui.js`，登记到 [run_all_tests.py](tests/run_all_tests.py#L23) 的 `SUITES`。用临时数据目录、`httpx.MockTransport`、固定时间和虚拟时钟测试。未登记的专项默认不进入常规套件。实现后运行 `python -B -X utf8 tests/run_all_tests.py --jobs 4`，不加 `--live`。
+建议新增 `tests/test_neodb_fallback.py`、`tests/test_neodb_integration.py` 和 `tests/test_neodb_ui.js`，登记到 [run_all_tests.py](../../../tests/run_all_tests.py#L23) 的 `SUITES`。用临时数据目录、`httpx.MockTransport`、固定时间和虚拟时钟测试。未登记的专项默认不进入常规套件。实现后运行 `python -B -X utf8 tests/run_all_tests.py --jobs 4`，不加 `--live`。
 
 | 编号 | 输入或操作 | 必须验证的结果 |
 | --- | --- | --- |
