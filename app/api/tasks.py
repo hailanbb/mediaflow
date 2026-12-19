@@ -1931,6 +1931,15 @@ async def confirm_task_directory_group(
     summary = await refresh_task_summary(task_id, db)
     await db.commit()
     await db.refresh(updated)
+    from app.services.open_issue_service import resolve_linked_external_issues
+    raw_grp_paths = _safe_json(updated.paths_json, [])
+    grp_show_paths = [
+        (p.get("show_path") or p.get("path") or "") if isinstance(p, dict) else str(p)
+        for p in (raw_grp_paths if isinstance(raw_grp_paths, list) else [])
+    ]
+    await resolve_linked_external_issues(
+        db, show_paths=grp_show_paths, summary_note="已在内部工作台完成同 TMDB 多目录组确认"
+    )
     enriched = await enrich_directory_groups_from_db(
         db, task_id, [serialize_directory_group(updated)]
     )
@@ -2065,6 +2074,16 @@ async def execute_task_directory_group_merge(
             plan_id=plan.get("plan_id", ""),
             cd2_client=cd2,
         )
+        if isinstance(res, dict) and res.get("ok"):
+            from app.services.open_issue_service import resolve_linked_external_issues
+            raw_grp_paths = _safe_json(group.paths_json, [])
+            grp_show_paths = [
+                (p.get("show_path") or p.get("path") or "") if isinstance(p, dict) else str(p)
+                for p in (raw_grp_paths if isinstance(raw_grp_paths, list) else [])
+            ]
+            await resolve_linked_external_issues(
+                db, show_paths=grp_show_paths, summary_note="已在内部工作台完成同 TMDB 多目录合并清理"
+            )
         return res
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2361,6 +2380,10 @@ async def upsert_season_mapping(
     rec.mapping_json = json.dumps(mapping_payload, ensure_ascii=False)
     task_summary = await refresh_task_summary(task_id, db)
     await db.commit()
+    from app.services.open_issue_service import resolve_linked_external_issues
+    await resolve_linked_external_issues(
+        db, season_paths=[rec.season_path], summary_note="已在内部工作台确认跨条目/作品季映射"
+    )
 
     return {
         "ok": True,
@@ -2651,6 +2674,11 @@ async def mark_season_handled(task_id: str, record_id: str, db: AsyncSession = D
     from app.api.archive import _refresh_task_summary
     await _refresh_task_summary(task_id, db)
     await db.commit()
+    from app.services.open_issue_service import resolve_linked_external_issues
+    handled_paths = [pr.season_path for pr in part_rows] if changed.rowcount else [rec.season_path]
+    await resolve_linked_external_issues(
+        db, season_paths=handled_paths, summary_note="已在内部工作台标记为手动处理完成"
+    )
     return StatusResponse(ok=True, message="已标记为手动处理，并从任务清单中移除")
 
 
@@ -3146,6 +3174,10 @@ async def _save_manual_season_confirmation(
     task_summary = await refresh_task_summary(task_id, db)
     await db.commit()
     await db.refresh(rec)
+    from app.services.open_issue_service import resolve_linked_external_issues
+    await resolve_linked_external_issues(
+        db, season_paths=[rec.season_path], summary_note="已在内部工作台保存人工确认与集数/身份校准"
+    )
 
     from app.core.season_classifier import get_record_work_context
     updated_work = await get_record_work_context(db, rec)

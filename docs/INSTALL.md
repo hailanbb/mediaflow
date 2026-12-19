@@ -6,11 +6,11 @@ Windows 和 Docker 共用主仓源码。选一种方式即可。已有服务时�
 
 ## 取得程序
 
-准备 Git。运行以下命令可固定到 v2.6.38。也可以从 [v2.6.38 源码页](https://github.com/hailanbb/mediaflow/tree/v2.6.38) 下载 ZIP，解压后进入包含 `app/` 和 `docker-compose.yml` 的目录。固定标签中的说明沿用发布当时的布局，本文档在主仓默认分支更新。
+准备 Git。运行以下命令可固定到 v2.6.39。也可以从 [v2.6.39 源码页](https://github.com/hailanbb/mediaflow/tree/v2.6.39) 下载 ZIP，解压后进入包含 `app/` 和 `docker-compose.yml` 的目录。固定标签中的说明沿用发布当时的布局，本文档在主仓默认分支更新。
 
 ```sh
-git clone --branch v2.6.38 --single-branch https://github.com/hailanbb/mediaflow.git MediaFlow-2.6.38
-cd MediaFlow-2.6.38
+git clone --branch v2.6.39 --single-branch https://github.com/hailanbb/mediaflow.git MediaFlow-2.6.39
+cd MediaFlow-2.6.39
 ```
 
 ## Windows
@@ -60,6 +60,7 @@ docker compose ps
 | 补缺、订阅、整理修复 | `MF_MP_URL`、`MF_MP_TOKEN` | 查询能返回 MP 的结果。提交资源前还需在 MP 配置站点和下载器。 |
 | 使用自己的 TMDB 配置 | `MF_TMDB_API_KEY` | 能查到对应作品和季的资料。 |
 | 保存任务和回执 | `MF_DATA_DIR` | 重启后仍看到原任务。Windows 和容器的取值见上文。 |
+| 开放外部系统接口（可选） | `MF_OPEN_API_KEYS` 或 `data/open_api_keys.json` | 默认未配置即返回 `503` 关闭。按 SHA-256 哈希和 `read:all / pt:search / issue:submit` 最小权限授权外部系统调用 `/api/open/v1/*`。 |
 
 [环境变量模板](../.env.example) · [配置定义](../app/config.py) · [可选的豆瓣代理](../cloudflare-douban-proxy/README.md)
 

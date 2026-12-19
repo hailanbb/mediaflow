@@ -5,7 +5,7 @@
 | 你要解决的问题 | 看哪一份 |
 | --- | --- |
 | 第一次装到 Windows 或 NAS | [安装与配置](INSTALL.md) |
-| 不懂卡片上的判断，想知道点击后会发生什么 | [11 个模块的操作与验收](requirements/README.md) |
+| 不懂卡片上的判断，想知道点击后会发生什么 | [12 个模块的操作与验收](requirements/README.md) |
 | 数量对不上、操作超时、回执没更新 | [操作与排错](OPERATIONS.md) |
 | 换机器、升级或回到旧版 | 按[版本索引](VERSIONS.md)取源码，再按[恢复手册](RECOVERY.md)匹配数据 |
 | 想知道某版改了哪些功能 | [按版本查更新](VERSIONING.md) |

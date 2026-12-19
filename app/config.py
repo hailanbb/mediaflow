@@ -8,7 +8,7 @@ import os
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.6.38"
+VERSION = "2.6.39"
 
 
 
@@ -64,6 +64,15 @@ class Settings(BaseSettings):
 
     # ── 同一 TMDB ID 多目录复核治理 ────────────────────────
     enable_multi_dir_governance: bool = True
+
+    # ── 外部系统开放 API (/api/open/v1) ─────────────────────
+    open_api_keys: str = ""
+    open_api_keys_file: str = ""
+    open_api_docs_enabled: bool = False
+    open_api_strict_isolation: bool = True
+    internal_admin_cidrs: str = "127.0.0.1/32,::1/128"
+    open_pt_search_cache_ttl_seconds: int = 1200
+    open_pt_search_max_concurrency: int = 2
 
 
 @lru_cache

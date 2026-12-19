@@ -2,7 +2,7 @@
 
 MediaFlow 帮你整理剧集、核对缺集，也能处理 MoviePilot 的订阅和整理失败记录。它通过 CloudDrive2（CD2）查看网盘文件，通过 MoviePilot（MP）查找和提交下载任务。
 
-**当前应用版本 v2.6.38** · [Windows 或 Docker 安装](docs/INSTALL.md) · [恢复到指定版本](docs/RECOVERY.md) · [全部文档](docs/README.md)
+**当前应用版本 v2.6.39** · [Windows 或 Docker 安装](docs/INSTALL.md) · [恢复到指定版本](docs/RECOVERY.md) · [全部文档](docs/README.md)
 
 ## 第一次使用
 
@@ -22,7 +22,7 @@ MediaFlow 帮你整理剧集、核对缺集，也能处理 MoviePilot 的订阅�
 | [齐全可归档](docs/requirements/MediaFlow齐全可归档模块需求与交互方案-v2.6.38.md) | 核对目标目录、迁入和保留清单，确认后再移动。 |
 | [连载留源](docs/requirements/MediaFlow连载留源模块需求与交互方案-v2.6.38.md) | 还在播、待播或等排期更新。通常可以先放着。 |
 
-想核对目录数量或清理后留下的文件，打开 [实盘目录与清理审计](docs/requirements/MediaFlow实盘目录与清理审计需求与交互方案-v2.6.38.md)。要处理订阅、修复整理失败或手动找资源，进入 [MoviePilot 操作指南](docs/requirements/README.md#moviepilot)。
+想核对目录数量或清理后留下的文件，打开 [实盘目录与清理审计](docs/requirements/MediaFlow实盘目录与清理审计需求与交互方案-v2.6.38.md)。要处理订阅、修复整理失败或手动找资源，进入 [MoviePilot 操作指南](docs/requirements/README.md#moviepilot)。需要让外部系统读取台账、提交剧集目录异常工单或检索 PT 站资源，查看 [外部系统开放 API](docs/requirements/MediaFlow外部系统开放API需求与交互方案-v2.6.39.md)。
 
 ## 已经在使用？
 

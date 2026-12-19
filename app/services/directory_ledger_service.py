@@ -1980,6 +1980,12 @@ async def execute_empty_shell_cleanup_plan(
     if plan_row is not None:
         plan_row.status = "completed" if cleaned_count == len(target_paths) else "partial" if cleaned_count else "failed"
     await db.commit()
+    if cleaned_count > 0:
+        from app.services.open_issue_service import resolve_linked_external_issues
+        cleaned_dirs = [str(r.get("path") or "") for r in results if r.get("cleaned")]
+        await resolve_linked_external_issues(
+            db, show_paths=cleaned_dirs, summary_note="已在实盘目录审计工作台完成零视频空壳安全清理"
+        )
     return {
         "ok": cleaned_count == len(target_paths),
         "partial_success": 0 < cleaned_count < len(target_paths),

@@ -3461,6 +3461,16 @@ async def execute_archive(
             await _refresh_task_summary(tid, db)
 
         await db.commit()
+        if success_count > 0:
+            from app.services.open_issue_service import resolve_linked_external_issues
+            archived_paths = [
+                r.season_path for r in records
+                if r.status in ("archived", "archived_pending_cleanup")
+            ]
+            if archived_paths:
+                await resolve_linked_external_issues(
+                    db, season_paths=archived_paths, summary_note="已在内部完成归档移入并通过复核"
+                )
 
     finally:
         await cd2.close()
@@ -4595,6 +4605,16 @@ async def _clean_duplicates_impl(
                 await _refresh_task_summary(tid, db)
 
         await db.commit()
+        if total_deleted_videos or total_deleted_orphans or not errors:
+            from app.services.open_issue_service import resolve_linked_external_issues
+            cleaned_sp = [
+                r.season_path for r in records
+                if not r.duplicate_episodes_json or r.duplicate_episodes_json == "[]"
+            ]
+            if cleaned_sp:
+                await resolve_linked_external_issues(
+                    db, season_paths=cleaned_sp, summary_note="已完成同集重复版本清理并通过实盘复核"
+                )
 
     finally:
         if owns_cd2:
@@ -5679,6 +5699,13 @@ async def _clean_source_redundant_impl(
                 await _refresh_task_summary(tid, db)
 
         await db.commit()
+        if success_count > 0:
+            from app.services.open_issue_service import resolve_linked_external_issues
+            redundant_sp = [r.season_path for r in records if r.status == "cleaned_redundant"]
+            if redundant_sp:
+                await resolve_linked_external_issues(
+                    db, season_paths=redundant_sp, summary_note="已完成源端冗余季目录安全清理"
+                )
 
     finally:
         if owns_cd2:
@@ -7495,6 +7522,12 @@ async def _normalize_locked_season_extras(rec, db):
         await _apply_in_place_recalculate(db, rec, fetch_remote=True)
         summary = await _refresh_task_summary(rec.task_id, db) if rec.task_id else {}
         await db.commit()
+        from app.services.open_issue_service import resolve_linked_external_issues
+        await resolve_linked_external_issues(
+            db,
+            season_paths=[norm_season],
+            summary_note=f"已按 Emby 规范智能命名并移入 extras 目录（共 {len(moved_list)} 部花絮/彩蛋）",
+        )
         return {
             "ok": True,
             "moved_count": len(moved_list),
@@ -7680,6 +7713,12 @@ async def execute_overflow_special(
                 ))
                 summary = await _refresh_task_summary(rec.task_id, db)
                 await db.commit()
+                from app.services.open_issue_service import resolve_linked_external_issues
+                await resolve_linked_external_issues(
+                    db,
+                    season_paths=[rec.season_path],
+                    summary_note="已完成超范围尾集迁入 Season 0 或 DVD 重编号并通过实盘复核",
+                )
                 exec_res["status"] = new_status
                 exec_res["status_detail"] = new_detail
                 exec_res["summary"] = summary

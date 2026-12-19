@@ -17,6 +17,7 @@ from logging.handlers import RotatingFileHandler
 from app.config import get_settings, VERSION
 from app.database import init_db
 from app.api.router import api_router
+from app.api.open_v1 import create_open_v1_app
 
 settings = get_settings()
 
@@ -85,6 +86,67 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception as e:
         logging.getLogger("mediaflow.startup").error("启动自愈孤儿任务异常: %s", e)
 
+    # 自愈重启前中断在途的开放 API 异常工单（queued/processing）与异步 PT 检索任务（queued/running）
+    # 注意：已进入 pending_internal 的外部工单属于等待本系统工作台处理，持久化保留不改写。
+    try:
+        from datetime import datetime, timezone
+        import json
+        from app.database import async_session
+        from app.models.external_issue import ExternalDirectoryIssue, OpenPtSearchJob
+        from sqlalchemy import select, update
+
+        now_utc = datetime.now(timezone.utc)
+        now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        async with async_session() as db:
+            orphan_issues = list(
+                (
+                    await db.scalars(
+                        select(ExternalDirectoryIssue).where(
+                            ExternalDirectoryIssue.status.in_(["queued", "processing"])
+                        )
+                    )
+                ).all()
+            )
+            if orphan_issues:
+                for oi in orphan_issues:
+                    oi.status = "failed"
+                    oi.resolution_code = "EXECUTION_ERROR"
+                    oi.result_json = json.dumps(
+                        {
+                            "resolution_code": "EXECUTION_ERROR",
+                            "detected_problems": [],
+                            "summary": "SERVICE_RESTARTED: 服务重启导致在途自动体检中断，请按需重新提单",
+                            "before_season_status": oi.before_season_status,
+                            "after_season_status": oi.before_season_status,
+                            "missing_episodes": [],
+                            "duplicate_episodes": [],
+                            "finished_at": now_iso,
+                        },
+                        ensure_ascii=False,
+                    )
+                    oi.finished_at = now_utc
+            orphan_pt_jobs = list(
+                (
+                    await db.scalars(
+                        select(OpenPtSearchJob).where(OpenPtSearchJob.status.in_(["queued", "running"]))
+                    )
+                ).all()
+            )
+            if orphan_pt_jobs:
+                await db.execute(
+                    update(OpenPtSearchJob)
+                    .where(OpenPtSearchJob.id.in_([j.id for j in orphan_pt_jobs]))
+                    .values(
+                        status="failed",
+                        error_message="SERVICE_RESTARTED: 服务重启导致异步 PT 检索中断",
+                        finished_at=now_utc,
+                    )
+                )
+            if orphan_issues or orphan_pt_jobs:
+                await db.commit()
+    except Exception as e:
+        logging.getLogger("mediaflow.startup").error("启动自愈开放 API 孤儿工单/作业异常: %s", e)
+
     # 启动媒体整理智能修复后台调度（仅在非测试进程下启用，支持自动扫描与核验恢复）
     import asyncio
     import sys
@@ -129,29 +191,44 @@ app.add_middleware(
 )
 
 
-# ── 简易鉴权中间件（可选）────────────────────────────────
+# ── 简易鉴权中间件与开放 API 边界隔离 ─────────────────────
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
-    """如果配置了 auth_token，则要求请求头携带 Authorization: Bearer <token>。
-
-    静态资源、健康检查、docs 路径不做鉴权。
+    """内部路由鉴权与开放 API 边界隔离：
+    1. /api/open/v1/* 交由独立挂载子应用执行路由级 Fail-Closed 多 Key + Scope 鉴权；
+    2. 内部路由若配置了 auth_token 则要求 Authorization: Bearer <auth_token>；
+    3. 若启用了 MF_OPEN_API_KEYS 且未配置全局 auth_token，默认限制仅管理白名单网段可访问内部 /api/*。
     """
-    if settings.auth_token:
-        path = request.url.path
-        # 白名单：首页、静态文件、文档与健康检查放行
-        is_public = (
-            path in ("/", "/index.html", "/favicon.ico", "/api/system/version", "/api/system/ready")
-            or path.startswith(("/static/", "/docs", "/openapi.json", "/api/system/health"))
-            or path.endswith((".html", ".css", ".js", ".ico", ".png", ".svg", ".woff", ".woff2"))
-        )
-        if not is_public:
+    import posixpath
+    from app.core.open_api_auth import is_internal_request_allowed
+
+    raw_path = request.url.path or "/"
+    has_dotdot = ".." in raw_path.split("/")
+    norm_path = posixpath.normpath(raw_path)
+    if not has_dotdot and (norm_path == "/api/open/v1" or norm_path.startswith("/api/open/v1/")):
+        return await call_next(request)
+
+    cur_settings = get_settings()
+    is_public = (
+        raw_path in ("/", "/index.html", "/favicon.ico", "/api/system/version", "/api/system/ready")
+        or raw_path.startswith(("/static/", "/docs", "/openapi.json", "/api/system/health"))
+        or (not raw_path.startswith("/api/") and raw_path.endswith((".html", ".css", ".js", ".ico", ".png", ".svg", ".woff", ".woff2")))
+    )
+    if not is_public:
+        if cur_settings.auth_token:
             auth_header = request.headers.get("Authorization", "")
-            if auth_header != f"Bearer {settings.auth_token}":
+            if auth_header != f"Bearer {cur_settings.auth_token}":
                 return JSONResponse(status_code=401, content={"detail": "未授权"})
+        elif not is_internal_request_allowed(request, cur_settings):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "已启用开放 API 严格隔离，非管理白名单网段禁止无 Token 直连内部接口"},
+            )
     return await call_next(request)
 
 
-# ── API 路由 ────────────────────────────────────────────
+# ── API 路由与开放网关独立子应用 ──────────────────────────
+app.mount("/api/open/v1", create_open_v1_app())
 app.include_router(api_router)
 
 
