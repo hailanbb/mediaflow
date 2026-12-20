@@ -18,6 +18,7 @@ class GapFillSiteRule(Base):
     # 主键规则: f"{instance_key}:{category}"
     id: Mapped[str] = mapped_column(String(128), primary_key=True)
     instance_key: Mapped[str] = mapped_column(String(64), index=True, comment="MoviePilot实例指纹")
+    mp_origin: Mapped[str] = mapped_column(String(256), default="", comment="标准化 MoviePilot 地址，用于实例键碰撞核验")
     category: Mapped[str] = mapped_column(String(32), index=True, comment="anime / non_anime")
 
     # 有序站点 ID 列表 JSON: [site_id1, site_id2, ...]

@@ -52,7 +52,8 @@ class ExternalDirectoryIssue(Base):
     notify_webhook: Mapped[bool] = mapped_column(Boolean, default=True)
     webhook_status: Mapped[str] = mapped_column(
         String(32), default="not_configured"
-    )  # not_configured | pending | delivered | failed
+    )  # not_configured | pending | delivered | failed | skipped
+    webhook_target_url: Mapped[str] = mapped_column(Text, default="")
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
     updated_at: Mapped[datetime] = mapped_column(
@@ -85,7 +86,8 @@ class OpenPtSearchJob(Base):
     notify_webhook: Mapped[bool] = mapped_column(Boolean, default=True)
     webhook_status: Mapped[str] = mapped_column(
         String(32), default="not_configured"
-    )  # not_configured | pending | delivered | failed
+    )  # not_configured | pending | delivered | failed | skipped
+    webhook_target_url: Mapped[str] = mapped_column(Text, default="")
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
     updated_at: Mapped[datetime] = mapped_column(

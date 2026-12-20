@@ -699,26 +699,22 @@ class TestV2637RecheckAndLedgerBackend(unittest.TestCase):
         asyncio.run(_run())
 
     def test_empty_shell_and_cleanup_request_models_accept_null_scope(self):
-        """回归：全局模式下前端或旧缓存传 scope_root=None / expected_audit_version=None 不触发 422。"""
+        """v2.6.40: 校验 4 个已下线内部账本请求模型已从 tasks API 移除，且保留的外层收尾模型兼容 scope_root=None。"""
+        import app.api.tasks as tasks_mod
         from app.api.archive import ShowRootCleanupExecuteRequest
-        from app.api.tasks import (
-            ClearCleanupAuditsRequest,
-            DirectoryLedgerRefreshRequest,
-            EmptyShellExecuteRequest,
-            EmptyShellPreviewRequest,
-        )
 
-        p = EmptyShellPreviewRequest.model_validate({"paths": ["/115/src/empty"], "scope_root": None})
-        self.assertIsNone(p.scope_root)
-        e = EmptyShellExecuteRequest.model_validate({"plan_id": "plan-1", "selected_paths": ["/115/src/empty"], "scope_root": None})
-        self.assertIsNone(e.scope_root)
-        sr = ShowRootCleanupExecuteRequest.model_validate({"plan_id": "plan-2", "selected_show_paths": ["/115/src/show"], "scope_root": None})
+        for removed_model in (
+            "ClearCleanupAuditsRequest",
+            "DirectoryLedgerRefreshRequest",
+            "EmptyShellExecuteRequest",
+            "EmptyShellPreviewRequest",
+        ):
+            self.assertFalse(hasattr(tasks_mod, removed_model), f"{removed_model} 应已随内部实盘账本路由下线")
+
+        sr = ShowRootCleanupExecuteRequest.model_validate(
+            {"plan_id": "plan-2", "selected_show_paths": ["/115/src/show"], "scope_root": None}
+        )
         self.assertIsNone(sr.scope_root)
-        r = DirectoryLedgerRefreshRequest.model_validate({"scope_root": None, "refresh_all_known": True})
-        self.assertIsNone(r.scope_root)
-        c = ClearCleanupAuditsRequest.model_validate({"scope_root": None, "expected_audit_version": None, "dry_run": False})
-        self.assertIsNone(c.scope_root)
-        self.assertIsNone(c.expected_audit_version)
 
 
 if __name__ == "__main__":

@@ -7558,14 +7558,61 @@ async def preview_show_root_cleanup(
     body: ShowRootCleanupPreviewRequest,
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """生成存量纯剧根外壳或同 ID 嵌套外壳的实时取证预览计划（P0存量恢复 / A06 / A08 / A11）."""
+    """生成当前业务记录对应的剧集外层收尾实时预览计划（v2.6.40 仅接受当前业务记录范围）."""
+    from app.core.directory_governance import resolve_effective_top_show_path
     from app.services.show_root_cleanup_service import build_show_root_cleanup_preview
+
+    record_ids = [str(rid).strip() for rid in (body.season_record_ids or []) if str(rid).strip()]
+    req_task_id = str(body.task_id or "").strip() or None
+    req_paths = [str(p).strip() for p in (body.show_paths or []) if str(p).strip()]
+
+    if not record_ids and not req_task_id:
+        raise HTTPException(
+            status_code=400,
+            detail="外层收尾预览仅支持按当前业务剧季记录或任务范围发起，禁止提交任意脱离业务的目录路径",
+        )
+
+    settings = get_settings()
+    norm_source_root = normalize_dir_path(settings.source_root) if settings.source_root else ""
+
+    allowed_top_paths: set[str] = set()
+    if record_ids:
+        rows = list((await db.scalars(select(SeasonRecord).where(SeasonRecord.id.in_(record_ids)))).all())
+        if not rows:
+            raise HTTPException(status_code=404, detail="未找到对应的剧季业务记录")
+        if req_task_id and any(r.task_id != req_task_id for r in rows):
+            raise HTTPException(status_code=400, detail="所选剧季记录不属于当前任务范围")
+        for r in rows:
+            top_sp = resolve_effective_top_show_path(r.show_path or "", norm_source_root) if norm_source_root else normalize_dir_path(r.show_path or "")
+            if top_sp:
+                allowed_top_paths.add(top_sp)
+    elif req_task_id:
+        task_row = await db.get(Task, req_task_id)
+        if not task_row:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        rows = list((await db.scalars(select(SeasonRecord).where(SeasonRecord.task_id == req_task_id))).all())
+        for r in rows:
+            top_sp = resolve_effective_top_show_path(r.show_path or "", norm_source_root) if norm_source_root else normalize_dir_path(r.show_path or "")
+            if top_sp:
+                allowed_top_paths.add(top_sp)
+
+    scoped_show_paths: list[str] = []
+    if req_paths:
+        for raw_sp in req_paths:
+            top_sp = resolve_effective_top_show_path(raw_sp, norm_source_root) if norm_source_root else normalize_dir_path(raw_sp)
+            if not top_sp or top_sp not in allowed_top_paths:
+                raise HTTPException(
+                    status_code=400,
+                    detail="请求的外层目录超出当前业务记录范围，已拒绝生成预览",
+                )
+            if top_sp not in scoped_show_paths:
+                scoped_show_paths.append(top_sp)
 
     return await build_show_root_cleanup_preview(
         db,
-        task_id=body.task_id,
-        show_paths=body.show_paths,
-        season_record_ids=body.season_record_ids,
+        task_id=req_task_id,
+        show_paths=scoped_show_paths,
+        season_record_ids=record_ids,
     )
 
 

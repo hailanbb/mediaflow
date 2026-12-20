@@ -1,3 +1,6 @@
+/**
+ * v2.6.12 -> v2.6.40 弹窗滚动穿透防护与独立外层收尾（含同ID嵌套/差异零覆盖）前端契约测试
+ */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -10,17 +13,16 @@ for (const m of html.matchAll(/<script\b[^>]*>([^]*?)<\/script>/g)) {
   if (m[1].trim()) new vm.Script(m[1]);
 }
 
-// 2. 原生 <dialog> 实盘账本结构与 Modern Web Guidance 规范审计
-assert.match(html, /<dialog\s+id="directoryLedgerDialog"\s+closedby="any"\s+aria-labelledby="directoryLedgerTitle"/);
+// 2. 原生 <dialog> 样式隔离与实盘账本/对账条彻底下线校验
+assert.match(html, /<dialog\s+id="showRootCleanupDialog"\s+closedby="any"\s+aria-labelledby="showRootCleanupTitle"/);
 assert.match(html, /dialog:modal\s*\{\s*overscroll-behavior:\s*contain;/);
 assert.match(html, /dialog::backdrop\s*\{[^}]*overflow:\s*hidden;[^}]*overscroll-behavior:\s*contain;/);
-assert.match(html, /季已归档，外层待收尾/);
-assert.match(html, /同ID目录嵌套/);
-assert.match(html, /外层 .*→ 内层/);
-assert.match(html, /嵌套内层：/);
-assert.match(html, /待办为 0 不代表网盘已清空/);
+assert(!html.includes('id="directoryLedgerDialog"'), 'v2.6.40 应移除旧实盘目录账本弹窗');
+assert(!html.includes('id="taskDirectoryReconcileBar"'), 'v2.6.40 应移除旧任务对账条');
+assert(!html.includes('function renderTaskDirectoryReconcileBar'), 'v2.6.40 应移除 renderTaskDirectoryReconcileBar');
+assert.match(html, /正片在内层目录，外层还有附件/);
 
-// 3. 验证 renderTaskDirectoryReconcileBar 严格分离顶层物理目录数与五模块季数
+// 3. 验证独立外层收尾弹窗展示同 ID 嵌套层级与同名附件零覆盖差异
 const elements = new Map();
 function getElementById(id) {
   if (!elements.has(id)) {
@@ -28,49 +30,60 @@ function getElementById(id) {
       innerHTML: '',
       textContent: '',
       className: '',
+      open: false,
+      disabled: false,
       classList: { add() {}, remove() {}, toggle() {} },
+      showModal() { this.open = true; },
+      close() { this.open = false; },
     });
   }
   return elements.get(id);
 }
+
 const ctx = {
   document: { getElementById },
-  renderTaskInspectionIntegrityCard() {},
-  getReviewSingleSeasonItems: (t) => (t.categories?.review || []),
+  currentTaskId: 't-nested',
+  taskList: [],
+  confirm: () => true,
+  escapeHtml: (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])),
+  escapeJsAttr: (s) => String(s ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'"),
+  api: async (url) => {
+    if (url === '/api/archive/show-root-cleanup/preview') {
+      return {
+        ok: true,
+        plan_id: 'plan-nested-1',
+        executable_count: 1,
+        items: [{
+          show_name: '同ID嵌套剧 (2025)',
+          source_show_path: '/src/outer',
+          target_show_path: '/dst/outer',
+          executable: true,
+          is_nested_same_id: true,
+          cleanup_layers: [{ path: '/src/outer/inner' }, { path: '/src/outer' }],
+          archived_season_videos: { 'Season 1': 12 },
+          assets_to_migrate: [{ name: 'fanart.jpg' }],
+          duplicate_assets_to_clean: [{ name: 'poster.jpg' }],
+          attachment_diffs: [{ name: 'tvshow.nfo', primary_size: 400, secondary_size: 800, resolution: '保留较大文件' }],
+        }],
+      };
+    }
+    return { ok: true };
+  },
 };
 vm.createContext(ctx);
-const barFn = html.match(/function renderTaskDirectoryReconcileBar\(task\)\s*\{[^]*?\n    \}/);
-assert(barFn, 'renderTaskDirectoryReconcileBar must exist');
-vm.runInContext(barFn[0], ctx);
+const s14Start = html.indexOf('// ── 14. 独立「外层收尾」');
+const s14End = html.indexOf('// ── 15. 系统配置中心控制器');
+assert(s14Start > 0 && s14End > s14Start);
+vm.runInContext(html.slice(s14Start, s14End), ctx);
 
-ctx.renderTaskDirectoryReconcileBar({
-  summary: {
-    source_dir_count: 228,
-    top_level_dir_count: 228,
-    physical_season_dir_count: 248,
-    total_file_count: 10554,
-    video_file_count: 3054,
-    attachment_shell_count: 16,
-    archive_matched_shell_count: 15,
-    unmatched_shell_count: 1,
-    nested_same_id_count: 1,
-    season_attachment_only_count: 1,
-    total_seasons: 210,
-    review_needed: 0,
-    archive_check: 0,
-    download_needed: 0,
-    archive_ready: 0,
-    airing: 210,
-  },
+(async () => {
+  await ctx.openShowRootCleanupFromCard('rec-nested');
+  const bodyHtml = getElementById('showRootCleanupBody').innerHTML;
+  assert(bodyHtml.includes('同ID嵌套由内到外顺序：/src/outer/inner → /src/outer'));
+  assert(bodyHtml.includes('同名附件差异零覆盖保护'));
+  assert(bodyHtml.includes('fanart.jpg'));
+  console.log('PASS: v2.6.12 -> v2.6.40 native dialog containment & standalone show-root nested cleanup UI verified');
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
 });
-
-const barHtml = getElementById('taskDirectoryReconcileBar').innerHTML;
-assert(barHtml.includes('实盘顶层目录 <b>228</b> 个'));
-assert(barHtml.includes('物理季目录 <b>248</b> 个'));
-assert(barHtml.includes('纯附件外壳 16（归档匹配 15 / 未匹配 1）'));
-assert(barHtml.includes('同ID嵌套 1'));
-assert(barHtml.includes('季仅附件 1'));
-assert(barHtml.includes('五模块已分类 210 季'));
-assert(barHtml.includes('待办为 0 不代表网盘已清空（实盘仍有 228 个顶层目录）'));
-
-console.log('PASS: v2.6.12 directory ledger dialog, nested dual-path UI, and zero-todo guard verified');

@@ -268,8 +268,21 @@ def _match_target_site(sites_raw: list[dict[str, Any]], target: str) -> list[dic
     return matched
 
 
+def get_mp_normalized_origin(mp: Any = None) -> str:
+    """返回标准化后的 MoviePilot 实例地址，用于 64 位实例键碰撞核验。"""
+    from app.core.runtime_locks import normalize_comparable_url
+
+    origin = getattr(mp, "origin", None)
+    if not origin:
+        try:
+            origin = get_settings().mp_url
+        except Exception:
+            origin = ""
+    return normalize_comparable_url(origin)
+
+
 def get_mp_instance_key(mp: Any = None) -> str:
-    """计算 MoviePilot 实例指纹/唯一标识键。"""
+    """计算 MoviePilot 实例指纹/唯一标识键（保持旧 64 位前缀格式向后兼容）。"""
     origin = getattr(mp, "origin", None)
     if not origin:
         try:
@@ -285,22 +298,34 @@ async def get_gap_fill_site_rules(
     mp: Any = None,
     instance_key: str | None = None,
 ) -> dict[str, Any]:
-    """读取指定 MP 实例的动漫与非动漫两套独立补缺站点规则。若尚未持久化，则生成初始草稿。"""
+    """读取指定 MP 实例的动漫与非动漫两套独立补缺站点规则（区分 DB 故障与 MP 目录异常，并检测实例键冲突）。"""
     from sqlalchemy import select
     from app.models.gap_fill_site_rule import GapFillSiteRule
 
     inst_key = instance_key or get_mp_instance_key(mp)
+    cur_origin = get_mp_normalized_origin(mp)
     rules_map: dict[str, GapFillSiteRule] = {}
     if db is not None:
-        try:
-            stmt = select(GapFillSiteRule).where(GapFillSiteRule.instance_key == inst_key)
-            rows = list((await db.execute(stmt)).scalars().all())
-            rules_map = {r.category: r for r in rows}
-        except Exception:
-            pass
+        # 数据库读取异常必须显式抛出，绝不静默伪装为首次初始化
+        stmt = select(GapFillSiteRule).where(GapFillSiteRule.instance_key == inst_key)
+        rows = list((await db.execute(stmt)).scalars().all())
+        rules_map = {r.category: r for r in rows}
 
-    # 如果有任一规则未初始化，尝试从 MP 读取默认或已启用站点作为待确认草稿
+    # 检测不同标准化地址映射到同一 64 位 instance_key 的碰撞
+    instance_collision = False
+    collision_stored_origin = ""
+    if cur_origin:
+        for r in rules_map.values():
+            stored = str(getattr(r, "mp_origin", "") or "").strip()
+            if stored and stored != cur_origin:
+                instance_collision = True
+                collision_stored_origin = stored
+                break
+
+    # 目录读取与规则读取分离：MP 离线时仍返回已保存规则，仅标注目录不可验证
     draft_site_ids: list[int] = []
+    catalog_ok = True
+    catalog_error = ""
     if ("anime" not in rules_map or "non_anime" not in rules_map) and mp is not None:
         try:
             sites_raw = await mp.get_sites()
@@ -311,10 +336,23 @@ async def get_gap_fill_site_rules(
                     and str(s["id"]).lstrip("-").isdigit()
                     and s.get("is_active", True) is not False
                 ]
-        except Exception:
-            pass
+            else:
+                catalog_ok = False
+                catalog_error = "MoviePilot 站点目录返回未知结构"
+        except Exception as exc:
+            catalog_ok = False
+            catalog_error = f"MoviePilot 站点目录不可验证 ({type(exc).__name__})"
 
-    out: dict[str, Any] = {"instance_key": inst_key, "anime": None, "non_anime": None}
+    out: dict[str, Any] = {
+        "instance_key": inst_key,
+        "mp_origin": cur_origin,
+        "instance_collision": instance_collision,
+        "collision_stored_origin": collision_stored_origin,
+        "catalog_ok": catalog_ok,
+        "catalog_error": catalog_error,
+        "anime": None,
+        "non_anime": None,
+    }
     for cat in ("anime", "non_anime"):
         r = rules_map.get(cat)
         if r:
@@ -329,6 +367,8 @@ async def get_gap_fill_site_rules(
                 "version": r.version,
                 "updated_at": r.updated_at.isoformat() if r.updated_at else None,
                 "is_draft": r.status == "uninitialized",
+                "persisted": True,
+                "mp_origin": str(getattr(r, "mp_origin", "") or ""),
             }
         else:
             out[cat] = {
@@ -338,6 +378,8 @@ async def get_gap_fill_site_rules(
                 "version": 1,
                 "updated_at": None,
                 "is_draft": True,
+                "persisted": False,
+                "mp_origin": cur_origin,
             }
     return out
 
@@ -350,9 +392,17 @@ async def save_gap_fill_site_rule(
     expected_version: int | None = None,
     instance_key: str | None = None,
     mp: Any = None,
+    *,
+    expected_instance_key: str | None = None,
+    expected_mp_origin: str | None = None,
+    is_initial_save: bool | None = None,
+    confirm_rebind: bool = False,
 ) -> dict[str, Any]:
-    """保存或更新某类别的补缺站点规则（带乐观锁版本校验）。"""
-    from sqlalchemy import select
+    """保存或更新某类别的补缺站点规则（带实例校验、碰撞拦截、首次条件插入与版本条件更新）。"""
+    from datetime import datetime, timezone
+    from sqlalchemy import update as sa_update
+    from sqlalchemy.exc import IntegrityError
+    from app.core.runtime_locks import normalize_comparable_url
     from app.models.gap_fill_site_rule import GapFillSiteRule
 
     if category not in ("anime", "non_anime"):
@@ -361,6 +411,13 @@ async def save_gap_fill_site_rule(
         status = "active"
 
     inst_key = instance_key or get_mp_instance_key(mp)
+    cur_origin = get_mp_normalized_origin(mp)
+
+    if expected_instance_key and str(expected_instance_key).strip() != inst_key:
+        raise RuntimeError("MoviePilot 实例已切换，请刷新站点目录后重新配置并保存")
+    if expected_mp_origin and cur_origin and normalize_comparable_url(expected_mp_origin) != cur_origin:
+        raise RuntimeError("MoviePilot 服务地址已变化，请刷新站点目录后重新配置并保存")
+
     rule_id = f"{inst_key}:{category}"
     clean_ids: list[int] = []
     seen: set[int] = set()
@@ -373,29 +430,69 @@ async def save_gap_fill_site_rule(
 
     rule = await db.get(GapFillSiteRule, rule_id)
     if rule:
-        if expected_version is not None and rule.version != expected_version:
-            raise RuntimeError("规则已被其他窗口修改，请刷新后重试")
-        rule.selected_site_ids_json = json.dumps(clean_ids)
-        rule.status = status
-        rule.version += 1
+        stored_origin = str(getattr(rule, "mp_origin", "") or "").strip()
+        if stored_origin and cur_origin and stored_origin != cur_origin and not confirm_rebind:
+            raise RuntimeError(
+                f"检测到不同的 MoviePilot 地址 ({cur_origin}) 与既有实例 ({stored_origin}) 映射到同一键，已阻止自动套用，请确认重新绑定"
+            )
+        if is_initial_save is True or expected_version == 0:
+            raise RuntimeError("该类别规则已被其他窗口初始化，请刷新后重试")
+        if expected_version is not None:
+            upd = (
+                sa_update(GapFillSiteRule)
+                .where(
+                    GapFillSiteRule.id == rule_id,
+                    GapFillSiteRule.version == int(expected_version),
+                )
+                .values(
+                    selected_site_ids_json=json.dumps(clean_ids),
+                    status=status,
+                    mp_origin=cur_origin or stored_origin,
+                    version=GapFillSiteRule.version + 1,
+                    updated_at=datetime.now(timezone.utc),
+                )
+            )
+            res = await db.execute(upd)
+            if int(getattr(res, "rowcount", 0) or 0) != 1:
+                await db.rollback()
+                raise RuntimeError("规则已被其他窗口修改，请刷新后重试")
+        else:
+            rule.selected_site_ids_json = json.dumps(clean_ids)
+            rule.status = status
+            if cur_origin:
+                rule.mp_origin = cur_origin
+            rule.version += 1
+        await db.commit()
+        db.expire(rule)
+        rule = await db.get(GapFillSiteRule, rule_id)
     else:
+        if expected_version is not None and int(expected_version) > 1:
+            raise RuntimeError("规则版本不存在或已被重置，请刷新后重试")
         rule = GapFillSiteRule(
             id=rule_id,
             instance_key=inst_key,
+            mp_origin=cur_origin,
             category=category,
             selected_site_ids_json=json.dumps(clean_ids),
             status=status,
             version=1,
         )
         db.add(rule)
+        try:
+            await db.commit()
+            await db.refresh(rule)
+        except IntegrityError as exc:
+            await db.rollback()
+            raise RuntimeError("该类别规则已被其他窗口初始化，请刷新后重试") from exc
 
-    await db.commit()
-    await db.refresh(rule)
     return {
         "category": rule.category,
         "selected_site_ids": clean_ids,
         "status": rule.status,
         "version": rule.version,
+        "persisted": True,
+        "is_draft": rule.status == "uninitialized",
+        "mp_origin": str(getattr(rule, "mp_origin", "") or ""),
         "updated_at": rule.updated_at.isoformat() if rule.updated_at else None,
     }
 
@@ -410,10 +507,26 @@ async def resolve_category_gap_fill_sites(
     from app.models.gap_fill_site_rule import GapFillSiteRule
 
     inst_key = instance_key or get_mp_instance_key(mp)
+    cur_origin = get_mp_normalized_origin(mp)
     rule_id = f"{inst_key}:{category}"
     rule = await db.get(GapFillSiteRule, rule_id) if db is not None else None
 
     cat_label = "动漫" if category == "anime" else "非动漫"
+    if rule and cur_origin:
+        stored_origin = str(getattr(rule, "mp_origin", "") or "").strip()
+        if stored_origin and stored_origin != cur_origin:
+            return {
+                "ready": False,
+                "category": category,
+                "status": "instance_key_collision",
+                "reason": "检测到当前 MoviePilot 地址与已保存规则实例不一致，已阻止自动套用，请前往「系统配置 → 补缺站点」重新绑定",
+                "active_ordered_ids": [],
+                "site_priority_map": {},
+                "sites_param": None,
+                "requested_label": f"{cat_label}(实例冲突待重绑)",
+                "rule_version": rule.version,
+                "id_to_name": {},
+            }
     if not rule or rule.status == "uninitialized":
         # 兼容旧单测中通过 patch("resolve_gap_fill_search_sites") 或 Fake/Mock MP 注入的测试环境
         if (

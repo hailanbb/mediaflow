@@ -21,6 +21,8 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.40 系统配置中心、网盘实盘治理下线、防自锁与接口状态全链路后端验收", "cmd": [sys.executable, "tests/test_v2640_system_settings_and_decommission.py"], "type": "python"},
+    {"name": "v2.6.40 系统配置中心无障碍交互、草稿防落盘与定时器停启前端验收", "cmd": ["node", "tests/test_v2640_system_settings_ui.js"], "type": "node"},
     {"name": "v2.6.39 外部系统开放 API (OpenAPI 3.1 / data-meta / 黑盒异常工单 / PT站脱敏检索与裁决) 全链路验收", "cmd": [sys.executable, "tests/test_v2639_open_api_v1.py"], "type": "python"},
     {"name": "v2.6.37 单季核对故障修复、共享构卡与实盘目录/清理审计后端验收 (R01-R04/L01-L05/L09/P01-P03/P06-P07)", "cmd": [sys.executable, "tests/test_v2637_recheck_and_ledger_backend.py"], "type": "python"},
     {"name": "v2.6.37 单季核对弹性恢复、卡片按钮概率排序与双入口实盘目录审计前端验收 (R03-R07/U01-U06/L01-L08/P01-P07)", "cmd": ["node", "tests/test_v2637_cards_buttons_and_ledger_ui.js"], "type": "node"},

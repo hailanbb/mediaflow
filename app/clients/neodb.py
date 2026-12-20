@@ -331,8 +331,8 @@ class NeoDBClient:
         except Exception as exc:
             return [], "failed", f"NeoDB 搜索异常: {type(exc).__name__}"
 
-    async def check_health(self, *, force: bool = False) -> dict[str, Any]:
-        """轻量探测 NeoDB 公开外链索引接口连通性（不跟随重定向，响应仅数十字节）。"""
+    async def check_health(self, *, force: bool = False, isolated: bool = False) -> dict[str, Any]:
+        """轻量探测 NeoDB 公开外链索引接口连通性（不跟随重定向；isolated=True 不读写全局限流状态）。"""
         if not self.enabled:
             return {
                 "ok": False,
@@ -340,20 +340,21 @@ class NeoDBClient:
                 "enabled": False,
                 "base_url": self.base_url,
                 "latency_ms": 0,
-                "reason": "NeoDB 补充源已禁用",
+                "reason": "NeoDB 补充源已停用",
             }
-        if force:
-            _RATE_LIMIT_UNTIL.pop(self.base_url, None)
-        elif self.is_rate_limited():
-            rem = max(1, int(round(_RATE_LIMIT_UNTIL.get(self.base_url, 0.0) - time.monotonic())))
-            return {
-                "ok": False,
-                "status": "rate_limited",
-                "enabled": True,
-                "base_url": self.base_url,
-                "latency_ms": 0,
-                "reason": f"触发限流冷却退避中（约 {rem}s 后恢复）",
-            }
+        if not isolated:
+            if force:
+                _RATE_LIMIT_UNTIL.pop(self.base_url, None)
+            elif self.is_rate_limited():
+                rem = max(1, int(round(_RATE_LIMIT_UNTIL.get(self.base_url, 0.0) - time.monotonic())))
+                return {
+                    "ok": False,
+                    "status": "rate_limited",
+                    "enabled": True,
+                    "base_url": self.base_url,
+                    "latency_ms": 0,
+                    "reason": f"触发限流冷却退避中（约 {rem}s 后恢复）",
+                }
 
         probe_timeout = min(self.timeout, 5.0)
         t0 = time.perf_counter()
@@ -397,7 +398,8 @@ class NeoDBClient:
                     "reason": "公开元数据通道在线",
                 }
             if resp.status_code == 429:
-                self._record_rate_limit()
+                if not isolated:
+                    self._record_rate_limit()
                 return {
                     "ok": False,
                     "status": "rate_limited",
@@ -418,7 +420,7 @@ class NeoDBClient:
             latency_ms = max(1, int(round((time.perf_counter() - t0) * 1000)))
             return {
                 "ok": False,
-                "status": "error",
+                "status": "timeout",
                 "enabled": True,
                 "base_url": self.base_url,
                 "latency_ms": latency_ms,

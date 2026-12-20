@@ -20,28 +20,35 @@ class TMDBClient:
 
     BASE_URL = "https://api.themoviedb.org/3"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        timeout: float = 15.0,
+    ) -> None:
         settings = get_settings()
-        self.api_key = settings.tmdb_api_key
+        raw_key = settings.tmdb_api_key if api_key is None else api_key
+        self.api_key = str(raw_key or "").strip()
         self._client = httpx.AsyncClient(
-            timeout=15.0,
+            timeout=max(1.0, float(timeout or 15.0)),
             params={"api_key": self.api_key, "language": "zh-CN"},
+            follow_redirects=False,
         )
 
     async def _request(self, path: str, **extra_params: Any) -> tuple[Any, str, str | None]:
-        """请求 TMDB API 并明确区分成功、未收录 (404) 与网络/服务端故障。"""
+        """请求 TMDB API 并明确区分成功、未收录 (404) 与网络/服务端故障（绝不泄漏 api_key）。"""
         try:
             resp = await self._client.get(f"{self.BASE_URL}{path}", params=extra_params)
             if resp.status_code == 404:
                 return None, "not_found", "TMDB 返回 404（条目或季不存在）"
             resp.raise_for_status()
             return resp.json(), "ok", None
-        except httpx.TimeoutException as exc:
-            return None, "error", f"TMDB 请求超时: {exc}"
+        except httpx.TimeoutException:
+            return None, "error", "TMDB 请求超时"
         except httpx.HTTPStatusError as exc:
             return None, "error", f"TMDB HTTP {exc.response.status_code}"
         except Exception as exc:
-            return None, "error", f"TMDB 请求异常: {exc}"
+            return None, "error", f"TMDB 请求异常 ({type(exc).__name__})"
 
     async def _get(self, path: str, **extra_params: Any) -> Any:
         data, _, _ = await self._request(path, **extra_params)

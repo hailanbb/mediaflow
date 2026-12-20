@@ -172,10 +172,11 @@ class CloudDrive2Client:
     """CloudDrive2 gRPC-Web 异步客户端。"""
 
     @staticmethod
-    def _build_http_client() -> httpx.AsyncClient:
+    def _build_http_client(timeout: float = 30.0) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            timeout=30.0,
+            timeout=timeout,
             verify=False,
+            follow_redirects=False,
             limits=httpx.Limits(
                 max_connections=20,
                 max_keepalive_connections=10,
@@ -183,11 +184,24 @@ class CloudDrive2Client:
             ),
         )
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        origin: str | None = None,
+        token: str | None = None,
+        timeout: float = 30.0,
+    ) -> None:
         settings = get_settings()
-        self.origin = settings.cd2_url.rstrip("/")
-        self.token = settings.cd2_token
-        self._client = self._build_http_client()
+        raw_origin = settings.cd2_url if origin is None else origin
+        raw_token = settings.cd2_token if token is None else token
+        self.origin = str(raw_origin or "").strip().rstrip("/")
+        self.token = str(raw_token or "").strip()
+        self._default_timeout = max(1.0, float(timeout or 30.0))
+        self._client = (
+            self._build_http_client()
+            if self._default_timeout == 30.0
+            else self._build_http_client(self._default_timeout)
+        )
         self._owned_client = self._client
         self._client_gen = 0
         self._client_lock = asyncio.Lock()
@@ -202,7 +216,11 @@ class CloudDrive2Client:
             if self._client is not self._owned_client:
                 return
             old_client = self._client
-            new_client = self._build_http_client()
+            new_client = (
+                self._build_http_client()
+                if self._default_timeout == 30.0
+                else self._build_http_client(self._default_timeout)
+            )
             self._client = new_client
             self._owned_client = new_client
             self._client_gen += 1

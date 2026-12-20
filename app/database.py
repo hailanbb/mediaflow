@@ -65,6 +65,9 @@ def _migrate_legacy_columns(sync_conn) -> None:
     """为历史 SQLite 表按需幂等补齐新增列（防止升级后 no such column 报错）。"""
     migrations: dict[str, list[tuple[str, str]]] = {
         "gap_fill_episodes": [("submitted_at", "DATETIME")],
+        "gap_fill_site_rules": [("mp_origin", "VARCHAR(256) DEFAULT ''")],
+        "external_directory_issues": [("webhook_target_url", "TEXT DEFAULT ''")],
+        "open_pt_search_jobs": [("webhook_target_url", "TEXT DEFAULT ''")],
         "season_records": [
             ("evidence_json", "TEXT"),
             ("conflict_json", "TEXT"),

@@ -79,74 +79,99 @@ def _config_file_path() -> Path:
 
 
 def _normalize_proxy_base(raw: str) -> str:
-    val = str(raw or "").strip().rstrip("/")
-    if not val:
-        return ""
-    parsed = urlparse(val)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ValueError("反代地址必须以 http:// 或 https:// 开头")
-    return val
+    from app.core.runtime_locks import validate_http_url
+
+    return validate_http_url(raw, field_label="反代地址", allow_empty=True)
+
+
+def _load_file_config_checked() -> tuple[dict[str, Any], str | None]:
+    cfg_path = _config_file_path()
+    if not cfg_path.exists():
+        return {}, None
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {}, "douban_gateway.json 根节点必须为 JSON 对象"
+        return data, None
+    except Exception as exc:
+        log.warning("读取豆瓣网关配置失败 (%s): %s", cfg_path, exc)
+        return {}, f"douban_gateway.json 解析失败 ({type(exc).__name__})"
 
 
 def _load_file_config() -> dict[str, Any]:
-    cfg_path = _config_file_path()
-    if not cfg_path.exists():
-        return {}
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception as exc:
-        log.warning("读取豆瓣网关配置失败 (%s): %s", cfg_path, exc)
-        return {}
+    data, _ = _load_file_config_checked()
+    return data
 
 
 def _write_file_config(data: dict[str, Any]) -> None:
+    from app.core.runtime_locks import atomic_write_json
+
     cfg_path = _config_file_path()
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = cfg_path.with_suffix(".tmp")
-    tmp_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp_path, cfg_path)
+    atomic_write_json(cfg_path, data)
+
+
+def _extract_douban_version(file_cfg: dict[str, Any]) -> int:
+    if not file_cfg:
+        return 0
+    try:
+        v = int(file_cfg.get("version") or 0)
+        return v if v > 0 else 1
+    except (TypeError, ValueError):
+        return 1
 
 
 def _effective_config(draft: dict[str, Any] | None = None) -> dict[str, Any]:
     """合并顺序：环境默认值 (.env) < 运行时文件 (douban_gateway.json) < 临时草稿 (draft)。"""
+    from app.core.runtime_locks import normalize_comparable_url
+
     settings = get_settings()
     file_cfg = _load_file_config()
 
-    proxy_base = str(
-        file_cfg["proxy_base"]
-        if "proxy_base" in file_cfg
-        else (getattr(settings, "douban_proxy_base", "") or "")
-    ).strip().rstrip("/")
+    env_proxy_base = str(getattr(settings, "douban_proxy_base", "") or "").strip().rstrip("/")
+    env_proxy_token = str(getattr(settings, "douban_proxy_token", "") or "").strip()
+    env_cookie = str(getattr(settings, "douban_cookie", "") or "").strip()
+    env_cooldown = int(getattr(settings, "douban_failover_cooldown_seconds", _DEFAULT_COOLDOWN_SECONDS) or _DEFAULT_COOLDOWN_SECONDS)
 
-    proxy_token = str(
-        file_cfg["proxy_token"]
-        if "proxy_token" in file_cfg
-        else (getattr(settings, "douban_proxy_token", "") or "")
-    ).strip()
-
-    cookie_header = str(
-        file_cfg["cookie_header"]
-        if "cookie_header" in file_cfg
-        else (getattr(settings, "douban_cookie", "") or "")
-    ).strip()
+    proxy_base = str(file_cfg["proxy_base"] if "proxy_base" in file_cfg else env_proxy_base).strip().rstrip("/")
+    proxy_token = str(file_cfg["proxy_token"] if "proxy_token" in file_cfg else env_proxy_token).strip()
+    cookie_header = str(file_cfg["cookie_header"] if "cookie_header" in file_cfg else env_cookie).strip()
     cookie_format = str(file_cfg.get("cookie_format") or "")
     cookie_updated_at = str(file_cfg.get("cookie_updated_at") or "")
-
-    cooldown = int(
-        file_cfg.get("failover_cooldown_seconds")
-        or getattr(settings, "douban_failover_cooldown_seconds", _DEFAULT_COOLDOWN_SECONDS)
-        or _DEFAULT_COOLDOWN_SECONDS
-    )
+    cooldown = int(file_cfg["failover_cooldown_seconds"] if "failover_cooldown_seconds" in file_cfg else env_cooldown)
 
     if isinstance(draft, dict):
-        if "proxy_base" in draft and draft["proxy_base"] is not None:
+        orig_proxy_base = proxy_base
+        orig_proxy_token = proxy_token
+        if draft.get("inherit_proxy_base"):
+            proxy_base = env_proxy_base
+        elif "proxy_base" in draft and draft["proxy_base"] is not None:
             proxy_base = _normalize_proxy_base(str(draft["proxy_base"]))
-        if draft.get("clear_proxy_token"):
+
+        token_explicitly_handled = False
+        if draft.get("inherit_proxy_token"):
+            proxy_token = env_proxy_token
+            token_explicitly_handled = True
+        elif draft.get("clear_proxy_token"):
             proxy_token = ""
+            token_explicitly_handled = True
         elif str(draft.get("proxy_token") or "").strip():
             proxy_token = str(draft["proxy_token"]).strip()
-        if draft.get("clear_cookie"):
+            token_explicitly_handled = True
+
+        # 地址变更时禁止把旧密钥发往新目标
+        if (
+            proxy_base
+            and orig_proxy_base
+            and normalize_comparable_url(proxy_base) != normalize_comparable_url(orig_proxy_base)
+            and orig_proxy_token
+            and not token_explicitly_handled
+        ):
+            raise ValueError("反代地址已变更，为防止旧密钥发送到新地址，请重新输入匹配密钥或明确清空密钥")
+
+        if draft.get("inherit_cookie"):
+            cookie_header = env_cookie
+            cookie_format = ""
+        elif draft.get("clear_cookie"):
             cookie_header = ""
             cookie_format = ""
         elif str(draft.get("raw_cookie") or "").strip():
@@ -154,7 +179,10 @@ def _effective_config(draft: dict[str, Any] | None = None) -> dict[str, Any]:
             if parsed["header"]:
                 cookie_header = parsed["header"]
                 cookie_format = parsed["format_detected"]
-        if draft.get("failover_cooldown_seconds") is not None:
+
+        if draft.get("inherit_cooldown"):
+            cooldown = env_cooldown
+        elif draft.get("failover_cooldown_seconds") is not None:
             cooldown = max(30, min(3600, int(draft["failover_cooldown_seconds"])))
 
     return {
@@ -218,68 +246,142 @@ def get_runtime_status() -> dict[str, Any]:
 
 def get_public_config() -> dict[str, Any]:
     """返回脱敏后的豆瓣网关配置与状态，永不向调用方回传明文 Cookie 或 Proxy Token。"""
+    file_cfg, file_err = _load_file_config_checked()
     cfg = _effective_config()
+    settings = get_settings()
     cookie_summary = mask_cookie_summary(
         cfg["cookie_header"],
         format_detected=cfg["cookie_format"],
         updated_at=cfg["cookie_updated_at"],
     )
+    field_sources = {
+        "douban_proxy_base": "runtime_file" if "proxy_base" in file_cfg else ("env" if str(getattr(settings, "douban_proxy_base", "") or "").strip() else "default"),
+        "douban_proxy_token": "runtime_file" if "proxy_token" in file_cfg else ("env" if str(getattr(settings, "douban_proxy_token", "") or "").strip() else "default"),
+        "douban_cookie": "runtime_file" if "cookie_header" in file_cfg else ("env" if str(getattr(settings, "douban_cookie", "") or "").strip() else "default"),
+        "douban_failover_cooldown_seconds": "runtime_file" if "failover_cooldown_seconds" in file_cfg else ("env" if int(getattr(settings, "douban_failover_cooldown_seconds", _DEFAULT_COOLDOWN_SECONDS) or _DEFAULT_COOLDOWN_SECONDS) != _DEFAULT_COOLDOWN_SECONDS else "default"),
+    }
     return {
         "proxy_base": cfg["proxy_base"],
         "has_proxy_token": bool(cfg["proxy_token"]),
         "cookie_summary": cookie_summary,
         "failover_cooldown_seconds": cfg["failover_cooldown_seconds"],
         "status": get_runtime_status(),
+        "version": _extract_douban_version(file_cfg),
+        "has_previous": isinstance(file_cfg.get("previous"), dict),
+        "field_sources": field_sources,
+        "file_error": file_err,
     }
 
 
-def save_runtime_config(payload: dict[str, Any]) -> dict[str, Any]:
-    """校验、解析并持久化豆瓣反代与 Cookie-Editor 配置。"""
-    current = _load_file_config()
-    eff = _effective_config()
+def _snapshot_douban_fields(file_cfg: dict[str, Any]) -> dict[str, Any]:
+    snap: dict[str, Any] = {}
+    for k in ("proxy_base", "proxy_token", "cookie_header", "cookie_format", "cookie_updated_at", "failover_cooldown_seconds"):
+        if k in file_cfg:
+            snap[k] = file_cfg[k]
+    return snap
 
-    proxy_base = _normalize_proxy_base(
-        payload["proxy_base"] if "proxy_base" in payload and payload["proxy_base"] is not None else eff["proxy_base"]
-    )
-    if payload.get("clear_proxy_token"):
-        proxy_token = ""
-    elif str(payload.get("proxy_token") or "").strip():
-        proxy_token = str(payload["proxy_token"]).strip()
-    else:
-        proxy_token = str(current.get("proxy_token") if "proxy_token" in current else eff["proxy_token"])
 
+def save_runtime_config(
+    payload: dict[str, Any],
+    *,
+    expected_version: int | None = None,
+    rollback: bool = False,
+) -> dict[str, Any]:
+    """校验、解析并原子持久化豆瓣反代与 Cookie-Editor 配置（支持乐观锁版本与受控回退上一版）。"""
+    from app.core.runtime_locks import cross_process_file_lock, normalize_comparable_url
+
+    cfg_path = _config_file_path()
     parse_result: dict[str, Any] | None = None
-    cookie_header = str(current.get("cookie_header") if "cookie_header" in current else eff["cookie_header"])
-    cookie_format = str(current.get("cookie_format") if "cookie_format" in current else eff["cookie_format"])
-    cookie_updated_at = str(current.get("cookie_updated_at") or "")
+    with cross_process_file_lock(cfg_path):
+        current, file_err = _load_file_config_checked()
+        if file_err:
+            raise RuntimeError(f"FILE_CORRUPT: {file_err}，禁止当作空配置覆盖")
 
-    if payload.get("clear_cookie"):
-        cookie_header = ""
-        cookie_format = ""
-        cookie_updated_at = ""
-    elif "raw_cookie" in payload and str(payload.get("raw_cookie") or "").strip():
-        parse_result = parse_douban_cookie(str(payload["raw_cookie"]))
-        if not parse_result["header"]:
-            raise ValueError(
-                "; ".join(parse_result["warnings"]) or "未能解析有效的豆瓣 Cookie，请检查粘贴内容"
-            )
-        cookie_header = parse_result["header"]
-        cookie_format = parse_result["format_detected"]
-        cookie_updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        cur_ver = _extract_douban_version(current)
+        if expected_version is not None and cur_ver != int(expected_version):
+            raise RuntimeError(f"VERSION_CONFLICT: 豆瓣配置版本已变更为 v{cur_ver}，请刷新后重试")
 
-    cooldown = eff["failover_cooldown_seconds"]
-    if payload.get("failover_cooldown_seconds") is not None:
-        cooldown = max(30, min(3600, int(payload["failover_cooldown_seconds"])))
+        prev_snapshot = _snapshot_douban_fields(current)
 
-    to_save = {
-        "proxy_base": proxy_base,
-        "proxy_token": proxy_token,
-        "cookie_header": cookie_header,
-        "cookie_format": cookie_format,
-        "cookie_updated_at": cookie_updated_at,
-        "failover_cooldown_seconds": cooldown,
-    }
-    _write_file_config(to_save)
+        if rollback:
+            prev_data = current.get("previous")
+            if not isinstance(prev_data, dict):
+                raise ValueError("当前没有可恢复的豆瓣上一版配置")
+            to_save: dict[str, Any] = {
+                **prev_data,
+                "version": cur_ver + 1,
+                "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "previous": prev_snapshot,
+            }
+        else:
+            eff = _effective_config()
+            to_save = dict(_snapshot_douban_fields(current))
+
+            orig_proxy_base = eff["proxy_base"]
+            orig_proxy_token = eff["proxy_token"]
+
+            if payload.get("inherit_proxy_base"):
+                to_save.pop("proxy_base", None)
+                new_proxy_base = str(getattr(get_settings(), "douban_proxy_base", "") or "").strip().rstrip("/")
+            elif "proxy_base" in payload and payload["proxy_base"] is not None:
+                new_proxy_base = _normalize_proxy_base(str(payload["proxy_base"]))
+                to_save["proxy_base"] = new_proxy_base
+            else:
+                new_proxy_base = orig_proxy_base
+
+            token_handled = False
+            if payload.get("inherit_proxy_token"):
+                to_save.pop("proxy_token", None)
+                token_handled = True
+            elif payload.get("clear_proxy_token"):
+                to_save["proxy_token"] = ""
+                token_handled = True
+            elif str(payload.get("proxy_token") or "").strip():
+                to_save["proxy_token"] = str(payload["proxy_token"]).strip()
+                token_handled = True
+
+            if (
+                new_proxy_base
+                and orig_proxy_base
+                and normalize_comparable_url(new_proxy_base) != normalize_comparable_url(orig_proxy_base)
+                and orig_proxy_token
+                and not token_handled
+            ):
+                raise ValueError("反代地址已变更，为防止旧密钥发送到新目标，请重新输入匹配密钥或明确清空密钥")
+
+            if payload.get("inherit_cookie"):
+                to_save.pop("cookie_header", None)
+                to_save.pop("cookie_format", None)
+                to_save.pop("cookie_updated_at", None)
+            elif payload.get("clear_cookie"):
+                to_save["cookie_header"] = ""
+                to_save["cookie_format"] = ""
+                to_save["cookie_updated_at"] = ""
+            elif "raw_cookie" in payload and str(payload.get("raw_cookie") or "").strip():
+                parse_result = parse_douban_cookie(str(payload["raw_cookie"]))
+                if not parse_result["header"]:
+                    raise ValueError(
+                        "; ".join(parse_result["warnings"]) or "未能解析有效的豆瓣 Cookie，请检查粘贴内容"
+                    )
+                to_save["cookie_header"] = parse_result["header"]
+                to_save["cookie_format"] = parse_result["format_detected"]
+                to_save["cookie_updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+            if payload.get("inherit_cooldown"):
+                to_save.pop("failover_cooldown_seconds", None)
+            elif payload.get("failover_cooldown_seconds") is not None:
+                try:
+                    cd_val = int(payload["failover_cooldown_seconds"])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("故障冷却时长必须为整数秒") from exc
+                to_save["failover_cooldown_seconds"] = max(30, min(3600, cd_val))
+
+            to_save["version"] = cur_ver + 1
+            to_save["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            to_save["previous"] = prev_snapshot
+
+        _write_file_config(to_save)
+
     # 配置变更后清除上次备选报错、退避窗口与缓存，允许立即可测
     _STATE["last_fallback_error"] = ""
     _STATE["cf_backoff_until"] = 0.0
@@ -305,6 +407,7 @@ def save_runtime_config(payload: dict[str, Any]) -> dict[str, Any]:
 
     return {
         "ok": True,
+        "version": to_save["version"],
         "config": get_public_config(),
         "parse_result": public_parse_result,
     }

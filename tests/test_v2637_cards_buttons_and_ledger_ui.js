@@ -189,12 +189,12 @@ for (const name of fnNames) {
   vm.runInContext(m[0], ctx);
 }
 
-// 同时加载完整的 Section 14 实盘目录账本控制器
-const s14Start = html.indexOf('// ── 14. 独立实盘物理目录账本');
-const s14End = html.indexOf('// ── v2.6.25 超范围尾集迁入 Season 0');
-assert(s14Start > 0 && s14End > s14Start, 'Missing Section 14 ledger controller');
-vm.runInContext(html.slice(s14Start, s14End) + '\nthis.__getLedgerState = () => _ledgerState;', ctx);
-const getLedgerState = () => ctx.__getLedgerState();
+// 同时加载 Section 14 独立外层收尾控制器（原实盘账本已于 v2.6.40 下线）
+const s14Start = html.indexOf('// ── 14. 独立「外层收尾」');
+const s14End = html.indexOf('// ── 15. 系统配置中心控制器');
+assert(s14Start > 0 && s14End > s14Start, 'Missing Section 14 standalone show-root cleanup controller');
+vm.runInContext(html.slice(s14Start, s14End) + '\nthis.__getShowRootState = () => _showRootCleanupState;', ctx);
+const getShowRootState = () => ctx.__getShowRootState();
 
 ctx.findItemByRecordId = (id) => {
   const t = ctx.taskList.find(x => x.id === ctx.currentTaskId);
@@ -452,149 +452,53 @@ assert.equal(getEl('batchAnomalyRecheckBtn').disabled, true, '筛选隐藏后无
   assert.equal(r03Posts, 1, 'R03: 重载已保存卡片绝对不能再发起 POST 核对');
   ctx.window.__MF_SKIP_AUTO_CARD_RELOAD = false;
 
-  // 4c. L01 + P01: 263 空目录 + 1 季无视频 + 1 同ID嵌套 -> 分页、分池选择绝不混选
-  const p01Items = [];
-  for (let i = 1; i <= 263; i++) {
-    p01Items.push({ path: `/src/empty_${String(i).padStart(3, '0')}`, name: `空目录_${String(i).padStart(3, '0')}`, scope_root: '/src', ledger_status: 'empty_dir', physical_season_count: 0, video_file_count: 0, total_file_count: 0 });
-  }
-  p01Items.push({ path: '/src/season_only_1', name: '季无视频_1', scope_root: '/src', ledger_status: 'season_attachment_only', physical_season_count: 1, video_file_count: 0, total_file_count: 0 });
-  p01Items.push({ path: '/src/nested_1', name: '同ID嵌套_1', scope_root: '/src', ledger_status: 'nested_same_id', physical_season_count: 1, video_file_count: 0, total_file_count: 2 });
-  p01Items.push({ path: '/src/unscanned_1', name: '未扫目录_1', scope_root: '/src', ledger_status: 'unscanned', physical_season_count: 0, video_file_count: 0, total_file_count: 0 });
+  // 4c. v2.6.40 下线验证与独立外层收尾：预览 A 成功 -> 预览 B 失败必须作废旧计划且不得恢复；慢请求失败不得覆盖新预览
+  assert(!html.includes('id="directoryLedgerDialog"'), 'v2.6.40 应移除旧实盘账本弹窗');
+  assert(!html.includes('/api/tasks/audit/directory-ledger'), 'v2.6.40 不得再调用旧实盘账本端点');
 
   ctx.api = async (url) => {
-    if (url.startsWith('/api/tasks/audit/directory-ledger')) {
-      return {
-        scope_root: '', source_root: '/115/Library_incs/nas',
-        actionable_count: 266, pending_root_audit_count: 1,
-        counts: { top_level_dir_count: 266, empty_dir_count: 263, season_attachment_only_count: 1, nested_same_id_count: 1, unscanned_count: 1, read_failed_count: 0 },
-        items: p01Items,
-        audits: [{ id: 'aud-empty', show_name: '空壳失败剧', source_show_path: '/src/empty_001', action: 'empty_shell_cleanup', root_state: 'root_cleanup_pending', last_verified_at: '2026-12-16T10:00:00+00:00', history_mode: 'latest_only' }],
-        audit_total: 1,
-      };
-    }
-    return { ok: true };
-  };
-  await ctx.openDirectoryLedgerDialog(true);
-  // L05: 未扫目录绝不显示“源端无视频，剩 0 个附件”，纯空季显示“空季目录”
-  ctx.setLedgerFilter('unscanned');
-  assert(getEl('directoryLedgerBody').innerHTML.includes('文件数量未知'), 'L05: unscanned 必须报未知');
-  assert(!getEl('directoryLedgerBody').innerHTML.includes('源端无视频，剩 0 个附件'));
-  ctx.setLedgerFilter('season_attachment_only');
-  assert(getEl('directoryLedgerBody').innerHTML.includes('空季目录'), 'L05: 0 文件季目录必须写空季目录');
-
-  // P01: 全选本页 (50) vs 选中全部筛选空壳 (264) vs 剧根池 (1) 严格隔离
-  ctx.setLedgerFilter('all');
-  ctx.selectCurrentPageEmptyShells();
-  assert.equal(getLedgerState().selectedEmptyPaths.size, 50, '本页全选仅选当前页 50 项');
-  assert.equal(getLedgerState().selectedRootPaths.size, 0, '空壳全选绝不能混入剧根池');
-  ctx.selectAllCleanableEmptyShells();
-  assert.equal(getLedgerState().selectedEmptyPaths.size, 264, '263 空目录 + 1 季无视频 = 264，排除嵌套与未扫');
-  assert(!getLedgerState().selectedEmptyPaths.has('/src/nested_1'));
-  assert(!getLedgerState().selectedEmptyPaths.has('/src/unscanned_1'));
-  ctx.selectAllArchiveMatchedShells();
-  assert.equal(getLedgerState().selectedRootPaths.size, 1, '剧根池仅选中同ID嵌套 1 项');
-  assert.equal(getLedgerState().selectedEmptyPaths.size, 264, '剧根池选择不污染空壳池');
-
-  // L01: 跳到第 6 页可达第 263 项空目录
-  ctx.goToLedgerPage(6);
-  assert(getEl('directoryLedgerBody').innerHTML.includes('空目录_263'), '第 6 页必须可达第 263 项');
-
-  // P05: 空壳核查待处理绝不显示“季已归档，外层待收尾”
-  ctx.switchLedgerTab('audits');
-  assert(getEl('directoryLedgerBody').innerHTML.includes('空壳核查待处理'));
-  assert(!getEl('directoryLedgerBody').innerHTML.includes('季已归档，外层待收尾'));
-
-  // P06: 清除历史预览后点取消 = 零执行请求；范围变化旧预览作废
-  const clearCalls = [];
-  ctx.api = async (url, opts) => {
-    clearCalls.push({ url, body: opts?.body ? JSON.parse(opts.body) : null });
-    return { ok: true, dry_run: true, removable_count: 2, protected_count: 1, audit_version: 'v1' };
-  };
-  await ctx.clearCompletedLedgerAudits(false);
-  assert.equal(clearCalls.length, 1);
-  assert.equal(clearCalls[0].body.dry_run, true, '点击清除必须先预览 dry_run=true');
-  ctx.cancelClearLedgerAuditsPreview();
-  assert.equal(clearCalls.length, 1, '取消预览零执行请求');
-  assert.equal(getLedgerState().clearAuditPreview, null);
-
-  // L08: 预览 A 成功 -> 预览 B 失败 -> 展开目录重绘绝不能恢复预览 A 的确认按钮
-  ctx.switchLedgerTab('dirs');
-  ctx.api = async (url) => {
-    if (url.includes('empty-shell/preview')) {
-      return { ok: true, plan_id: 'plan-A', executable_count: 1, protected_count: 0, read_failed_count: 0, items: [{ path: '/src/empty_001', name: 'A', executable: true, files_to_delete: [] }] };
-    }
-    return { ok: true };
-  };
-  await ctx.previewEmptyShellCleanup(['/src/empty_001']);
-  assert.equal(getLedgerState().activeEmptyShellPlan.plan_id, 'plan-A');
-  ctx.api = async (url) => {
-    if (url.includes('empty-shell/preview')) throw new Error('preview B network failed');
-    return { ok: true, summary: { video_count: 1, total_files: 1 }, completeness: 'complete', entries: [], archive_peer: { matched: false } };
-  };
-  await ctx.previewEmptyShellCleanup(['/src/empty_002']);
-  assert.equal(getLedgerState().activeEmptyShellPlan, null, 'L08: 预览 B 失败后必须保持无旧计划');
-  // 现场发现视频撤销空壳判断 (L06) + 触发重绘也不恢复 plan-A
-  await ctx.inspectLedgerDirectory('/src/empty_001');
-  assert.equal(getLedgerState().activeEmptyShellPlan, null, 'L08: 重绘后不得复活旧预览 A');
-  assert(!getLedgerState().selectedEmptyPaths.has('/src/empty_001'), 'L06: 现场发现视频必须自动撤销旧空壳勾选');
-  assert(!getEl('directoryLedgerPreviewZone').innerHTML.includes('plan-A'));
-
-  // L08: 慢请求 A 失败晚于快请求 B 成功 -> 不得覆盖 B
-  let rejectA;
-  ctx.api = (url) => {
-    if (url.includes('scope_a')) return new Promise((_, rej) => { rejectA = rej; });
-    return Promise.resolve({
-      scope_root: '/scope_b', counts: { top_level_dir_count: 1 }, actionable_count: 0, pending_root_audit_count: 0,
-      items: [{ path: '/scope_b/showB', name: '快速范围B作品', scope_root: '/scope_b', ledger_status: 'managed', physical_season_count: 1, video_file_count: 3, total_file_count: 3 }],
-      audits: [],
-    });
-  };
-  const pA = ctx.selectLedgerScope('/scope_a');
-  await ctx.selectLedgerScope('/scope_b');
-  rejectA(new Error('slow A timeout'));
-  await pA;
-  assert(getEl('directoryLedgerBody').innerHTML.includes('快速范围B作品'), 'L08: 慢请求 A 失败绝不能覆盖已成功的范围 B');
-
-  // L07: 任务模式锁定范围，翻页/筛选回执留在任务接口，草稿输入不改写 appliedScope
-  const taskLedgerCalls = [];
-  ctx.taskList = [{ id: 'task-locked', title: '综艺锁定任务', path: '/115/Library_incs/nas/电视剧/综艺' }];
-  ctx.currentTaskId = 'task-locked';
-  ctx.api = async (url) => {
-    taskLedgerCalls.push(url);
-    return { scope_root: '/115/Library_incs/nas/电视剧/综艺', counts: { top_level_dir_count: 1 }, actionable_count: 0, pending_root_audit_count: 0, items: [], audits: [], audit_total: 300, audit_offset: 0, audit_limit: 200 };
-  };
-  await ctx.openDirectoryLedgerDialog(false);
-  ctx.onLedgerDraftScopeInput('');
-  await ctx.setLedgerAuditFilter('root_cleaned');
-  assert(taskLedgerCalls.every(u => u.startsWith('/api/tasks/task-locked/directory-ledger')), `L07: 任务入口翻页/筛选不得退回全局接口: ${taskLedgerCalls}`);
-
-  // 回归：空壳预览在全局空范围下传 scope_root: '' (非 null)，且 formatApiErrorDetail 绝不输出 [object Object]
-  await ctx.selectLedgerScope('');
-  let capturedEmptyPayload = null;
-  ctx.api = async (url, opts = {}) => {
-    if (url.includes('empty-shell/preview')) {
-      capturedEmptyPayload = JSON.parse(opts.body || '{}');
+    if (url === '/api/archive/show-root-cleanup/preview') {
       return {
         ok: true,
-        plan_id: 'plan-bytes',
+        plan_id: 'sr-plan-A',
         executable_count: 1,
-        protected_count: 0,
-        read_failed_count: 0,
-        items: [{
-          path: '/src/empty_bytes',
-          name: 'empty_bytes',
-          executable: true,
-          total_bytes: 2048,
-          files_to_delete: [{ name: 'poster.jpg', size: 2048 }],
-        }],
+        items: [{ show_name: '剧A', source_show_path: '/src/showA', target_show_path: '/dst/showA', executable: true }],
       };
     }
     return { ok: true };
   };
-  await ctx.previewEmptyShellCleanup(['/src/empty_bytes']);
-  assert.strictEqual(capturedEmptyPayload.scope_root, '', '全局模式空壳预览必须传空字符串 scope_root 而非 null');
-  const previewHtml = getEl('directoryLedgerPreviewZone').innerHTML;
-  assert(previewHtml.includes('2.0 KB') && !previewHtml.includes('大小未知'), `空壳预览必须按 total_bytes 渲染体积，而非大小未知: ${previewHtml}`);
+  await ctx.openShowRootCleanupFromCard('rec-A');
+  assert.equal(getShowRootState().plan.plan_id, 'sr-plan-A');
+  assert.equal(getEl('showRootCleanupExecBtn').disabled, false);
+
+  ctx.api = async (url) => {
+    if (url === '/api/archive/show-root-cleanup/preview') throw new Error('preview B network failed');
+    return { ok: true };
+  };
+  await ctx.openShowRootCleanupFromCard('rec-B');
+  assert.equal(getShowRootState().plan, null, '预览 B 失败后旧预览 A 必须作废');
+  assert.equal(getEl('showRootCleanupExecBtn').disabled, true, '预览失败后确认按钮必须禁用');
+
+  // 慢预览 A 失败晚于快预览 B 成功 -> 必须被 revision 丢弃，不得覆盖 B
+  let rejectSlowA;
+  ctx.api = (url, opts) => {
+    const body = JSON.parse(opts.body || '{}');
+    if (body.season_record_ids?.[0] === 'rec-slow-A') {
+      return new Promise((_, rej) => { rejectSlowA = rej; });
+    }
+    return Promise.resolve({
+      ok: true,
+      plan_id: 'sr-plan-fast-B',
+      executable_count: 1,
+      items: [{ show_name: '快速外层剧B', source_show_path: '/src/fastB', target_show_path: '/dst/fastB', executable: true }],
+    });
+  };
+  const pSlowA = ctx.openShowRootCleanupFromCard('rec-slow-A');
+  await ctx.openShowRootCleanupFromCard('rec-fast-B');
+  rejectSlowA(new Error('slow A timeout'));
+  await pSlowA;
+  assert.equal(getShowRootState().plan.plan_id, 'sr-plan-fast-B');
+  assert(getEl('showRootCleanupBody').innerHTML.includes('快速外层剧B'), '慢请求 A 失败绝不能覆盖已成功的预览 B');
 
   const fmt422Ctx = {
     console: { error() {} },

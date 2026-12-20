@@ -330,6 +330,27 @@ class TestDirectoryLedgerAuditUpgrade(unittest.IsolatedAsyncioTestCase):
             rem = list((await db.scalars(select(DirectoryCleanupAudit))).all())
             self.assertEqual(rem[0].root_state, "root_cleanup_pending")
 
+    async def test_internal_directory_ledger_http_routes_decommissioned_404(self) -> None:
+        """v2.6.40: 已下线的 8 个内部实盘目录账本 HTTP 路由返回 404，保留孤儿目录组只读审计。"""
+        import httpx
+        from app.main import app
+
+        transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 50001), raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            removed = [
+                ("GET", "/api/tasks/audit/directory-ledger"),
+                ("POST", "/api/tasks/audit/directory-ledger/refresh"),
+                ("GET", "/api/tasks/audit/directory-ledger/inspect?dir_path=/src/a"),
+                ("POST", "/api/tasks/audit/directory-ledger/empty-shell/preview"),
+                ("POST", "/api/tasks/audit/directory-ledger/empty-shell/execute"),
+                ("POST", "/api/tasks/audit/directory-ledger/audits/clear"),
+                ("GET", "/api/tasks/task_any/directory-ledger"),
+                ("POST", "/api/tasks/task_any/directory-ledger/refresh"),
+            ]
+            for method, url in removed:
+                resp = await http.request(method, url, json={} if method == "POST" else None)
+                self.assertEqual(resp.status_code, 404, f"{method} {url} 应返回 404，实际 {resp.status_code}")
+
 
 if __name__ == "__main__":
     unittest.main()

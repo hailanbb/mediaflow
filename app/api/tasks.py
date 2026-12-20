@@ -180,166 +180,7 @@ async def create_task(
     return _task_to_out(task)
 
 
-class DirectoryLedgerRefreshRequest(BaseModel):
-    scope_root: str | None = ""
-    refresh_all_known: bool = False
-
-
-class EmptyShellPreviewRequest(BaseModel):
-    paths: list[str] = []
-    scope_root: str | None = ""
-
-
-class EmptyShellExecuteRequest(BaseModel):
-    plan_id: str
-    selected_paths: list[str] | None = None
-    scope_root: str | None = ""
-
-
-class ClearCleanupAuditsRequest(BaseModel):
-    scope_root: str | None = ""
-    keep_pending: bool = True
-    include_retained: bool = False
-    dry_run: bool = False
-    expected_audit_version: str | None = ""
-
-
-@router.get("/audit/directory-ledger")
-async def get_global_directory_ledger(
-    scope_root: str = "",
-    include_deleted: bool = False,
-    summary_only: bool = False,
-    filter_status: str = "",
-    search: str = "",
-    archive_match: str = "",
-    sort_by: str = "default",
-    offset: int = 0,
-    limit: int = 0,
-    audit_offset: int = 0,
-    audit_limit: int = 200,
-    audit_state: str = "",
-    audit_search: str = "",
-    db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
-    """读取独立于初检任务的实盘物理目录账本与清理审计回执（支持分页、搜索、排序与过滤）."""
-    from app.services.directory_ledger_service import query_directory_ledger_and_audits
-
-    return await query_directory_ledger_and_audits(
-        db,
-        scope_root=scope_root,
-        include_deleted=include_deleted,
-        summary_only=summary_only,
-        filter_status=filter_status,
-        search=search,
-        archive_match=archive_match,
-        sort_by=sort_by,
-        offset=offset,
-        limit=limit,
-        audit_offset=audit_offset,
-        audit_limit=audit_limit,
-        audit_state=audit_state,
-        audit_search=audit_search,
-    )
-
-
-@router.post("/audit/directory-ledger/refresh")
-async def refresh_global_directory_ledger_endpoint(
-    body: DirectoryLedgerRefreshRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
-    """直接读取 CD2 实时刷新指定源目录范围或全部已登记分类的顶层物理目录账本（R5/A10/A11）."""
-    from app.services.directory_ledger_service import (
-        refresh_all_known_directory_ledgers,
-        refresh_live_directory_ledger,
-    )
-
-    settings = get_settings()
-    norm_source_root = normalize_dir_path(settings.source_root) if settings.source_root else ""
-    req_scope = normalize_dir_path(body.scope_root) if body.scope_root else ""
-
-    if body.refresh_all_known or not req_scope or (norm_source_root and req_scope == norm_source_root):
-        try:
-            return await refresh_all_known_directory_ledgers(db)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    try:
-        return await refresh_live_directory_ledger(db, scope_root=req_scope)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.get("/audit/directory-ledger/inspect")
-async def inspect_directory_ledger_item(
-    path: str,
-    child_offset: int = 0,
-    child_limit: int = 80,
-    subdir_path: str = "",
-) -> dict[str, Any]:
-    """实时只读透视单个实盘目录及其直接子目录内容（先全量计数再分页，完整汇报读取错误与深度边界）."""
-    from app.services.directory_ledger_service import inspect_directory_contents
-
-    try:
-        return await inspect_directory_contents(
-            dir_path=path,
-            child_offset=child_offset,
-            child_limit=child_limit,
-            subdir_path=subdir_path,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"读取 CD2 目录内容失败: {exc}") from exc
-
-
-@router.post("/audit/directory-ledger/empty-shell/preview")
-async def preview_empty_shell_cleanup_endpoint(
-    body: EmptyShellPreviewRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
-    """生成零视频空壳/纯空目录安全清理预览计划（含逐文件清单与硬保护拦截）."""
-    from app.services.directory_ledger_service import build_empty_shell_cleanup_preview
-
-    try:
-        return await build_empty_shell_cleanup_preview(
-            db, paths=body.paths, scope_root=body.scope_root or ""
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-
-@router.post("/audit/directory-ledger/empty-shell/execute")
-async def execute_empty_shell_cleanup_endpoint(
-    body: EmptyShellExecuteRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
-    """按预览令牌执行零视频空壳/纯空目录的由内到外安全清理."""
-    from app.services.directory_ledger_service import execute_empty_shell_cleanup_plan
-
-    return await execute_empty_shell_cleanup_plan(
-        db,
-        plan_id=body.plan_id,
-        selected_paths=body.selected_paths,
-        scope_root=body.scope_root or "",
-    )
-
-
-@router.post("/audit/directory-ledger/audits/clear")
-async def clear_directory_cleanup_audits_endpoint(
-    body: ClearCleanupAuditsRequest,
-    db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
-    """安全清除本地已完结的历史目录清理审计回执（支持干跑预览与版本核验，绝不删网盘文件）."""
-    from app.services.directory_ledger_service import clear_completed_cleanup_audits
-
-    return await clear_completed_cleanup_audits(
-        db,
-        scope_root=body.scope_root or "",
-        keep_pending=body.keep_pending,
-        include_retained=body.include_retained,
-        dry_run=body.dry_run,
-        expected_audit_version=body.expected_audit_version or "",
-    )
+# 网盘实盘治理专属内部 API 已于 v2.6.40 下线（保留只读孤儿目录组诊断与共享账本底座）。
 
 
 @router.get("/audit/orphan-directory-groups")
@@ -413,68 +254,6 @@ async def delete_task(
     return StatusResponse(ok=True, message="扫描任务视图已删除（独立目录账本与历史清理审计回执已保留）")
 
 
-@router.get("/{task_id}/directory-ledger")
-async def get_task_directory_ledger(
-    task_id: str,
-    include_deleted: bool = False,
-    filter_status: str = "",
-    search: str = "",
-    archive_match: str = "",
-    sort_by: str = "default",
-    offset: int = 0,
-    limit: int = 0,
-    audit_offset: int = 0,
-    audit_limit: int = 200,
-    audit_state: str = "",
-    audit_search: str = "",
-    db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
-    """读取当前任务范围的独立实盘物理目录账本、任务差异对照与清理审计记录（范围由服务端锁定）."""
-    task = await db.get(Task, task_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    if not str(task.source_path or "").strip():
-        raise HTTPException(status_code=400, detail="当前任务未绑定有效源目录路径，无法定位任务实盘范围")
-    from app.services.directory_ledger_service import query_directory_ledger_and_audits
-
-    return await query_directory_ledger_and_audits(
-        db,
-        scope_root=task.source_path,
-        include_deleted=include_deleted,
-        filter_status=filter_status,
-        search=search,
-        archive_match=archive_match,
-        sort_by=sort_by,
-        offset=offset,
-        limit=limit,
-        audit_offset=audit_offset,
-        audit_limit=audit_limit,
-        audit_state=audit_state,
-        audit_search=audit_search,
-        task_id=task.id,
-    )
-
-
-@router.post("/{task_id}/directory-ledger/refresh")
-async def refresh_task_directory_ledger_endpoint(
-    task_id: str,
-    db: AsyncSession = Depends(get_db),
-) -> dict[str, Any]:
-    """实时强读 CD2 刷新本任务源路径的顶层物理目录账本，并同步更新任务头部实盘统计."""
-    task = await db.get(Task, task_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="任务不存在")
-    from app.services.directory_ledger_service import refresh_live_directory_ledger
-
-    view = await refresh_live_directory_ledger(
-        db, scope_root=task.source_path, task_id=task.id
-    )
-    summary = await refresh_task_summary(task.id, db)
-    await db.commit()
-    view["task_summary"] = summary
-    return view
-
-
 class RetryDirectoryRequest(BaseModel):
     path: str
 
@@ -489,16 +268,19 @@ async def retry_task_directory(
     task = await db.get(Task, task_id)
     if not task:
         raise HTTPException(status_code=404, detail="任务不存在")
+    from app.core.runtime_locks import TASK_CONFIG_CRITICAL_LOCK
     from app.services.task_service import TASK_RUNNING_WORKERS, retry_task_directory_inspection
-    if task.status in ("running", "paused", "stopping") or task_id in TASK_RUNNING_WORKERS:
-        raise HTTPException(status_code=409, detail="初检正在运行中，请等待当前扫描结束后再重试")
-    target_path = normalize_dir_path(body.path or "")
-    if not target_path:
-        raise HTTPException(status_code=400, detail="请指定需要重试的目录路径")
-    try:
-        res = await retry_task_directory_inspection(task_id, target_path, db)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    async with TASK_CONFIG_CRITICAL_LOCK:
+        await db.refresh(task)
+        if task.status in ("running", "paused", "stopping") or task_id in TASK_RUNNING_WORKERS:
+            raise HTTPException(status_code=409, detail="初检正在运行中，请等待当前扫描结束后再重试")
+        target_path = normalize_dir_path(body.path or "")
+        if not target_path:
+            raise HTTPException(status_code=400, detail="请指定需要重试的目录路径")
+        try:
+            res = await retry_task_directory_inspection(task_id, target_path, db)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     await db.refresh(task)
     task_out = _task_to_out(task)
     summary_obj = task_out.summary.model_dump() if task_out.summary else {}

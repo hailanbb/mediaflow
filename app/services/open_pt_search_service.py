@@ -617,35 +617,57 @@ async def deliver_static_webhook(
     api_key_id: str,
     event_name: str,
     envelope_payload: dict[str, Any],
+    *,
+    expected_webhook_url: str | None = None,
 ) -> str:
-    """向 API Key 静态绑定的 webhook_url 发送一次带 HMAC-SHA256 签名的终态通知（禁止重定向防 SSRF）。"""
-    principal = get_Key_by_id(api_key_id)
-    if principal is None or not principal.webhook_url:
-        return "not_configured"
+    """向 API Key 静态绑定的 webhook_url 发送终态通知（禁止重定向，每次投递前复核 Key/有效期/目标）。"""
+    from app.core.runtime_locks import normalize_comparable_url
+
+    def _resolve_active_target() -> tuple[OpenApiKeyPrincipal | None, str]:
+        principal = get_Key_by_id(api_key_id, check_expiry=True)
+        if principal is None or not principal.webhook_url:
+            return None, "not_configured"
+        if expected_webhook_url:
+            if normalize_comparable_url(principal.webhook_url) != normalize_comparable_url(expected_webhook_url):
+                return None, "skipped"
+        return principal, "ok"
+
+    principal, check_st = _resolve_active_target()
+    if principal is None:
+        return check_st
 
     body_bytes = json.dumps(envelope_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    ts_str = str(int(time.time()))
-    headers = {
-        "Content-Type": "application/json; charset=utf-8",
-        "X-MediaFlow-Event": event_name,
-        "X-MediaFlow-Delivery-Id": f"dlv_{uuid4().hex[:16]}",
-        "X-MediaFlow-Timestamp": ts_str,
-    }
-    if principal.webhook_secret:
-        sig_msg = f"{ts_str}.".encode("utf-8") + body_bytes
-        sig_hex = hmac.new(principal.webhook_secret.encode("utf-8"), sig_msg, hashlib.sha256).hexdigest()
-        headers["X-MediaFlow-Signature"] = f"sha256={sig_hex}"
-
+    delivery_id = f"dlv_{uuid4().hex[:16]}"
     is_test = os.environ.get("MEDIAFLOW_ISOLATED_TEST") == "1"
     backoffs = (0.01, 0.02, 0.05) if is_test else (5.0, 30.0, 120.0)
 
     for attempt in range(len(backoffs) + 1):
+        # 每次重试前重新核验 Key 是否仍启用、未过期且回调目标未变更
+        live_principal, live_st = _resolve_active_target()
+        if live_principal is None or not live_principal.webhook_url:
+            return "skipped" if live_st == "skipped" else "not_configured"
+        ts_str = str(int(time.time()))
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "X-MediaFlow-Event": event_name,
+            "X-MediaFlow-Delivery-Id": delivery_id,
+            "X-MediaFlow-Timestamp": ts_str,
+        }
+        if live_principal.webhook_secret:
+            sig_msg = f"{ts_str}.".encode("utf-8") + body_bytes
+            sig_hex = hmac.new(live_principal.webhook_secret.encode("utf-8"), sig_msg, hashlib.sha256).hexdigest()
+            headers["X-MediaFlow-Signature"] = f"sha256={sig_hex}"
         try:
-            resp = await _send_webhook_http_post(principal.webhook_url, body_bytes, headers)
+            resp = await _send_webhook_http_post(live_principal.webhook_url, body_bytes, headers)
             if 200 <= resp.status_code < 300:
                 return "delivered"
         except Exception as exc:
-            log.warning("Webhook 投递尝试 #%d 失败 [%s]: %s", attempt + 1, event_name, exc)
+            log.warning(
+                "Webhook 投递尝试 #%d 失败 [%s]: %s",
+                attempt + 1,
+                event_name,
+                scrub_sensitive_text(f"{type(exc).__name__}"),
+            )
         if attempt < len(backoffs):
             await asyncio.sleep(backoffs[attempt])
     return "failed"
@@ -702,6 +724,7 @@ async def _create_fallback_async_job_for_inflight(
             results_json="[]",
             notify_webhook=True,
             webhook_status="pending" if has_wh else "not_configured",
+            webhook_target_url=principal.webhook_url or "",
         )
         db.add(job)
         await db.commit()
@@ -761,6 +784,7 @@ async def _run_batch_pt_search_job(job_id: str, principal: OpenApiKeyPrincipal) 
                 return
             queries_raw = json.loads(job.queries_json or "[]")
             notify_wh = bool(job.notify_webhook)
+            pinned_wh_url = str(getattr(job, "webhook_target_url", "") or "").strip() or None
             job.status = "running"
             await db_r.commit()
 
@@ -832,12 +856,17 @@ async def _run_batch_pt_search_job(job_id: str, principal: OpenApiKeyPrincipal) 
                 await db_fin.refresh(row)
                 final_out = serialize_pt_search_job(row)
 
-        if notify_wh and final_out is not None and principal.webhook_url:
+        if notify_wh and final_out is not None and (pinned_wh_url or principal.webhook_url):
             wh_payload = {
                 "data": final_out.model_dump(mode="json"),
                 "meta": build_open_meta().model_dump(mode="json", exclude_none=True),
             }
-            wh_status = await deliver_static_webhook(principal.key_id, "pt_search_job.terminal", wh_payload)
+            wh_status = await deliver_static_webhook(
+                principal.key_id,
+                "pt_search_job.terminal",
+                wh_payload,
+                expected_webhook_url=pinned_wh_url or principal.webhook_url,
+            )
             async with async_session() as db_wh:
                 row = await db_wh.get(OpenPtSearchJob, job_id)
                 if row:
@@ -903,6 +932,7 @@ async def create_pt_search_batch_job(
             results_json="[]",
             notify_webhook=req.notify_webhook,
             webhook_status="pending" if has_wh else "not_configured",
+            webhook_target_url=principal.webhook_url or "",
         )
         db.add(job)
         await db.commit()

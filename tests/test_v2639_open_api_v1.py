@@ -810,6 +810,191 @@ class TestOpenApiV1Suite(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(healed_job.status, "failed")
             self.assertIn("SERVICE_RESTARTED", healed_job.error_message or "")
 
+    async def test_05_v2640_open_key_admin_file_formats_and_webhook_guard(self) -> None:
+        """v2.6.40: 数组/对象结构文件管理、自定义文件路径、一次性明文与 no-store、env 只读、并发 409、删除即失效与终态回调重检。"""
+        from app.services.open_pt_search_service import deliver_static_webhook
+
+        custom_file = Path(_TMP_DIR) / "custom_open_keys_arr.json"
+        # 1. 数组格式文件 + 自定义路径 MF_OPEN_API_KEYS_FILE + 环境变量只读并存
+        legacy_arr = [
+            {
+                "key_sha256": _sha256("legacy_arr_raw_01"),
+                "scopes": ["read:all"],
+                "enabled": True,
+                "custom_meta": "keep-me",
+            }
+        ]
+        custom_file.write_text(json.dumps(legacy_arr, ensure_ascii=False), encoding="utf-8")
+
+        env_only = {
+            "keys": [
+                {
+                    "key_id": "env_readonly_bot",
+                    "key_sha256": _sha256("env_secret_raw_99"),
+                    "scopes": ["read:all"],
+                    "enabled": True,
+                }
+            ]
+        }
+        old_keys_env = os.environ.get("MF_OPEN_API_KEYS", "")
+        old_file_env = os.environ.get("MF_OPEN_API_KEYS_FILE", "")
+        os.environ["MF_OPEN_API_KEYS"] = json.dumps(env_only, ensure_ascii=False)
+        os.environ["MF_OPEN_API_KEYS_FILE"] = str(custom_file)
+        get_settings.cache_clear()
+
+        try:
+            async with self._client("127.0.0.1") as http:
+                r_list = await http.get("/api/system/settings/open-keys")
+                self.assertEqual(r_list.status_code, 200)
+                list_data = r_list.json()
+                self.assertEqual(list_data["file_format"], "array")
+                self.assertEqual(Path(list_data["file_path"]).resolve(), custom_file.resolve())
+                ver0 = list_data["version"]
+
+                # 环境变量 Key 只读禁止启停/删除
+                r_env_dis = await http.patch(
+                    "/api/system/settings/open-keys/env_readonly_bot/state",
+                    json={"enabled": False, "expected_version": ver0},
+                )
+                self.assertEqual(r_env_dis.status_code, 403)
+                r_env_del = await http.delete(f"/api/system/settings/open-keys/env_readonly_bot?expected_version={ver0}")
+                self.assertEqual(r_env_del.status_code, 403)
+
+                # 创建并立即启用新 Key：返回 201 + Cache-Control: no-store + 一次性明文，且保持数组格式与未知字段
+                r_create = await http.post(
+                    "/api/system/settings/open-keys",
+                    json={
+                        "name": "自动化巡检",
+                        "scopes": ["read:all", "pt:search", "issue:submit"],
+                        "rate_limit": {"read_qps": 25, "pt_live_per_minute": 8},
+                        "webhook_url": "http://hook.v2640.local/terminal",
+                        "webhook_secret": "wh_sec_v2640_aaa",
+                        "request_id": "req_create_v2640_1",
+                        "expected_version": ver0,
+                    },
+                )
+                self.assertEqual(r_create.status_code, 201)
+                self.assertIn("no-store", r_create.headers.get("cache-control", "").lower())
+                created = r_create.json()
+                raw_secret = created["secret"]
+                new_kid = created["key"]["key_id"]
+                ver1 = created["version"]
+                self.assertTrue(raw_secret.startswith("mfk_") and len(raw_secret) >= 40)
+
+                # 落盘必须保持数组结构、无明文、固定了存量条目的 key_id 且保留 custom_meta
+                disk_arr = json.loads(custom_file.read_text(encoding="utf-8"))
+                self.assertIsInstance(disk_arr, list)
+                self.assertEqual(len(disk_arr), 2)
+                self.assertEqual(disk_arr[0]["custom_meta"], "keep-me")
+                self.assertTrue(disk_arr[0].get("key_id"))
+                self.assertNotIn(raw_secret, custom_file.read_text(encoding="utf-8"))
+
+                # 并发版本冲突 -> 409
+                r_stale = await http.patch(
+                    f"/api/system/settings/open-keys/{new_kid}/state",
+                    json={"enabled": False, "expected_version": ver0},
+                )
+                self.assertEqual(r_stale.status_code, 409)
+
+                # 新建 Key 立即生效鉴权 /api/open/v1/system/overview
+                r_open = await http.get("/api/open/v1/system/overview", headers={"X-API-Key": raw_secret})
+                self.assertEqual(r_open.status_code, 200)
+
+                # 列表与错误响应绝不回显明文 secret 或 webhook_secret
+                r_list2 = await http.get("/api/system/settings/open-keys")
+                self.assertNotIn(raw_secret, r_list2.text)
+                self.assertNotIn("wh_sec_v2640_aaa", r_list2.text)
+
+                # 终态 Webhook（issue.terminal & pt_search_job.terminal）含 HMAC 签名；目标变更/停用/删除立即止发
+                sent_hooks: list[tuple[str, dict, bytes]] = []
+
+                class _FakeResp:
+                    status_code = 200
+
+                class _FakeAsyncClient:
+                    def __init__(self, *a, **kw):
+                        pass
+
+                    async def __aenter__(self):
+                        return self
+
+                    async def __aexit__(self, *a):
+                        return False
+
+                    async def post(self, url, content=b"", headers=None):
+                        sent_hooks.append((url, dict(headers or {}), bytes(content)))
+                        return _FakeResp()
+
+                with patch("app.services.open_pt_search_service.httpx.AsyncClient", _FakeAsyncClient):
+                    st_iss = await deliver_static_webhook(
+                        new_kid,
+                        "issue.terminal",
+                        {"issue_id": "iss_1", "status": "resolved"},
+                        expected_webhook_url="http://hook.v2640.local/terminal",
+                    )
+                    self.assertEqual(st_iss, "delivered")
+                    st_job = await deliver_static_webhook(
+                        new_kid,
+                        "pt_search_job.terminal",
+                        {"job_id": "job_1", "status": "completed"},
+                        expected_webhook_url="http://hook.v2640.local/terminal",
+                    )
+                    self.assertEqual(st_job, "delivered")
+                    self.assertEqual(len(sent_hooks), 2)
+                    # 验证带时间戳的 HMAC-SHA256 签名正确
+                    ts_hdr = sent_hooks[0][1].get("X-MediaFlow-Timestamp", "")
+                    expected_sig = "sha256=" + hmac.new(
+                        b"wh_sec_v2640_aaa", f"{ts_hdr}.".encode("utf-8") + sent_hooks[0][2], hashlib.sha256
+                    ).hexdigest()
+                    self.assertEqual(sent_hooks[0][1].get("X-MediaFlow-Signature"), expected_sig)
+
+                    # 回调目标与当前配置不一致 -> 立即止发
+                    st_mismatch = await deliver_static_webhook(
+                        new_kid,
+                        "issue.terminal",
+                        {"issue_id": "iss_2"},
+                        expected_webhook_url="http://hook.old.local/other",
+                    )
+                    self.assertEqual(st_mismatch, "skipped")
+                    self.assertEqual(len(sent_hooks), 2)
+
+                    # 停用 Key -> 鉴权立即 401 且回调立即止发
+                    r_off = await http.patch(
+                        f"/api/system/settings/open-keys/{new_kid}/state",
+                        json={"enabled": False, "expected_version": ver1},
+                    )
+                    self.assertEqual(r_off.status_code, 200)
+                    ver2 = r_off.json()["version"]
+                    r_open_off = await http.get("/api/open/v1/system/overview", headers={"X-API-Key": raw_secret})
+                    self.assertEqual(r_open_off.status_code, 401)
+                    st_disabled = await deliver_static_webhook(
+                        new_kid,
+                        "issue.terminal",
+                        {"issue_id": "iss_3"},
+                        expected_webhook_url="http://hook.v2640.local/terminal",
+                    )
+                    self.assertEqual(st_disabled, "not_configured")
+
+                    # 删除 Key -> 立即生效、无法再用且无残余回调
+                    r_del = await http.delete(f"/api/system/settings/open-keys/{new_kid}?expected_version={ver2}")
+                    self.assertEqual(r_del.status_code, 200)
+                    r_open_del = await http.get("/api/open/v1/system/overview", headers={"X-API-Key": raw_secret})
+                    self.assertEqual(r_open_del.status_code, 401)
+                    st_deleted = await deliver_static_webhook(
+                        new_kid,
+                        "pt_search_job.terminal",
+                        {"job_id": "job_2"},
+                        expected_webhook_url="http://hook.v2640.local/terminal",
+                    )
+                    self.assertEqual(st_deleted, "not_configured")
+        finally:
+            os.environ["MF_OPEN_API_KEYS"] = old_keys_env
+            if old_file_env:
+                os.environ["MF_OPEN_API_KEYS_FILE"] = old_file_env
+            else:
+                os.environ.pop("MF_OPEN_API_KEYS_FILE", None)
+            get_settings.cache_clear()
+
 
 if __name__ == "__main__":
     unittest.main()

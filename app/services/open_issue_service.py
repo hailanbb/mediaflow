@@ -431,8 +431,11 @@ async def _maybe_fire_issue_webhook(issue_id: str) -> None:
         row = await db.get(ExternalDirectoryIssue, issue_id)
         if not row or row.status not in TERMINAL_ISSUE_STATUSES or not row.notify_webhook:
             return
-        principal = get_Key_by_id(row.api_key_id)
+        pinned_wh_url = str(getattr(row, "webhook_target_url", "") or "").strip() or None
+        principal = get_Key_by_id(row.api_key_id, check_expiry=True)
         if principal is None or not principal.webhook_url:
+            row.webhook_status = "not_configured"
+            await db.commit()
             return
         out = serialize_external_issue(row)
         key_id = row.api_key_id
@@ -441,7 +444,12 @@ async def _maybe_fire_issue_webhook(issue_id: str) -> None:
         "data": out.model_dump(mode="json"),
         "meta": build_open_meta().model_dump(mode="json", exclude_none=True),
     }
-    wh_status = await deliver_static_webhook(key_id, "issue.terminal", payload)
+    wh_status = await deliver_static_webhook(
+        key_id,
+        "issue.terminal",
+        payload,
+        expected_webhook_url=pinned_wh_url,
+    )
     async with async_session() as db_w:
         row_w = await db_w.get(ExternalDirectoryIssue, issue_id)
         if row_w:
@@ -847,6 +855,7 @@ async def _register_or_dedup_issue(
         status="queued",
         notify_webhook=req.notify_webhook,
         webhook_status="pending" if has_wh else "not_configured",
+        webhook_target_url=principal.webhook_url or "",
     )
     db.add(row)
     await db.commit()

@@ -21,8 +21,10 @@ from app.services.task_service import (
     stop_task,
 )
 
+from app.core.runtime_locks import TASK_CONFIG_CRITICAL_LOCK
+
 router = APIRouter()
-_RUN_TASK_LOCK = asyncio.Lock()
+_RUN_TASK_LOCK = TASK_CONFIG_CRITICAL_LOCK
 
 
 @router.post("/{task_id}/run", response_model=StatusResponse)

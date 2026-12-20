@@ -110,6 +110,10 @@ class OpenApiKeyPrincipal:
     pt_live_per_minute: int = 10
     webhook_url: str | None = None
     webhook_secret: str | None = None
+    name: str = ""
+    source: str = "env"  # env | file
+    created_at: str | None = None
+    created_request_id: str | None = None
 
 
 def scrub_sensitive_text(text: str | None) -> str:
@@ -186,7 +190,12 @@ def _parse_iso_datetime(val: Any) -> datetime | None:
         return None
 
 
-def _parse_key_entry(entry: dict[str, Any], idx: int) -> OpenApiKeyPrincipal | None:
+def _parse_key_entry(
+    entry: dict[str, Any],
+    idx: int,
+    *,
+    source: str = "env",
+) -> OpenApiKeyPrincipal | None:
     if not isinstance(entry, dict):
         return None
     key_id = str(entry.get("key_id") or f"key_{idx}").strip()
@@ -221,11 +230,14 @@ def _parse_key_entry(entry: dict[str, Any], idx: int) -> OpenApiKeyPrincipal | N
     if webhook_url:
         try:
             wp = urlsplit(webhook_url)
-            if wp.scheme.lower() not in ("http", "https") or not wp.netloc:
+            if wp.scheme.lower() not in ("http", "https") or not wp.netloc or wp.username is not None or wp.password is not None or "@" in wp.netloc:
                 webhook_url = None
         except Exception:
             webhook_url = None
     webhook_secret = str(entry.get("webhook_secret") or "").strip() or None
+    name = str(entry.get("name") or key_id).strip()
+    created_at = str(entry.get("created_at") or "").strip() or None
+    created_request_id = str(entry.get("created_request_id") or "").strip() or None
 
     return OpenApiKeyPrincipal(
         key_id=key_id,
@@ -238,45 +250,119 @@ def _parse_key_entry(entry: dict[str, Any], idx: int) -> OpenApiKeyPrincipal | N
         pt_live_per_minute=pt_live,
         webhook_url=webhook_url,
         webhook_secret=webhook_secret,
+        name=name,
+        source=source,
+        created_at=created_at,
+        created_request_id=created_request_id,
     )
 
 
-def load_open_api_keys(settings: Settings | None = None) -> list[OpenApiKeyPrincipal]:
-    """从 MF_OPEN_API_KEYS 环境变量与 open_api_keys.json 加载全部已配置 Key。"""
+def get_open_api_keys_file_path(settings: Settings | None = None) -> Path:
+    """解析开放 API Key 文件路径：优先显式 MF_OPEN_API_KEYS_FILE，默认 ${MF_DATA_DIR}/open_api_keys.json。"""
     cfg = settings or get_settings()
-    raw_entries: list[dict[str, Any]] = []
+    keys_file_cfg = str(getattr(cfg, "open_api_keys_file", "") or "").strip()
+    return Path(keys_file_cfg) if keys_file_cfg else (Path(cfg.data_dir) / "open_api_keys.json")
 
+
+def inspect_open_api_keys_sources(settings: Settings | None = None) -> dict[str, Any]:
+    """分别解析环境变量与文件来源的 Key 记录，标注遮蔽冲突与配置异常（供管理页与状态面板共用）。"""
+    cfg = settings or get_settings()
+    env_raw_entries: list[dict[str, Any]] = []
+    env_error: str | None = None
     env_text = str(getattr(cfg, "open_api_keys", "") or "").strip()
     if env_text:
         try:
             parsed = json.loads(env_text)
             if isinstance(parsed, list):
-                raw_entries.extend(x for x in parsed if isinstance(x, dict))
+                env_raw_entries = [x for x in parsed if isinstance(x, dict)]
             elif isinstance(parsed, dict) and isinstance(parsed.get("keys"), list):
-                raw_entries.extend(x for x in parsed["keys"] if isinstance(x, dict))
-        except Exception:
-            pass
+                env_raw_entries = [x for x in parsed["keys"] if isinstance(x, dict)]
+            else:
+                env_error = "MF_OPEN_API_KEYS 格式无效（须为 JSON 数组或包含 keys 数组的对象）"
+        except Exception as exc:
+            env_error = f"MF_OPEN_API_KEYS 解析失败 ({type(exc).__name__})"
 
-    keys_file_cfg = str(getattr(cfg, "open_api_keys_file", "") or "").strip()
-    candidate_path = Path(keys_file_cfg) if keys_file_cfg else (Path(cfg.data_dir) / "open_api_keys.json")
-    if candidate_path.is_file():
-        try:
-            parsed_file = json.loads(candidate_path.read_text(encoding="utf-8"))
-            if isinstance(parsed_file, list):
-                raw_entries.extend(x for x in parsed_file if isinstance(x, dict))
-            elif isinstance(parsed_file, dict) and isinstance(parsed_file.get("keys"), list):
-                raw_entries.extend(x for x in parsed_file["keys"] if isinstance(x, dict))
-        except Exception:
-            pass
+    keys_path = get_open_api_keys_file_path(cfg)
+    file_raw_entries: list[dict[str, Any]] = []
+    file_format = "missing"
+    file_root_obj: dict[str, Any] | None = None
+    file_error: str | None = None
+    file_version = "rev_0"
+    if keys_path.exists():
+        if not keys_path.is_file():
+            file_error = "指定的 open_api_keys 文件路径不是普通文件"
+        else:
+            try:
+                raw_bytes = keys_path.read_bytes()
+                file_version = f"rev_{hashlib.sha256(raw_bytes).hexdigest()[:12]}"
+                parsed_file = json.loads(raw_bytes.decode("utf-8"))
+                if isinstance(parsed_file, list):
+                    file_format = "array"
+                    file_raw_entries = [x for x in parsed_file if isinstance(x, dict)]
+                elif isinstance(parsed_file, dict) and isinstance(parsed_file.get("keys"), list):
+                    file_format = "object"
+                    file_root_obj = parsed_file
+                    file_raw_entries = [x for x in parsed_file["keys"] if isinstance(x, dict)]
+                else:
+                    file_error = "open_api_keys 文件结构无效（须为数组或包含 keys 数组的对象）"
+            except Exception as exc:
+                file_error = f"open_api_keys 文件读取或解析失败 ({type(exc).__name__})"
 
-    principals: list[OpenApiKeyPrincipal] = []
-    seen_ids: set[str] = set()
-    for idx, entry in enumerate(raw_entries, start=1):
-        p = _parse_key_entry(entry, idx)
-        if p is not None and p.key_id not in seen_ids:
-            seen_ids.add(p.key_id)
-            principals.append(p)
-    return principals
+    # 按原有合并顺序分配存量缺省 key_id，记录遮蔽关系
+    env_principals: list[OpenApiKeyPrincipal] = []
+    file_items: list[dict[str, Any]] = []
+    merged_effective: list[OpenApiKeyPrincipal] = []
+    seen_env_ids: set[str] = set()
+    seen_all_ids: set[str] = set()
+    global_idx = 0
+
+    for entry in env_raw_entries:
+        global_idx += 1
+        p = _parse_key_entry(entry, global_idx, source="env")
+        if p is None:
+            continue
+        if p.key_id not in seen_all_ids:
+            seen_all_ids.add(p.key_id)
+            seen_env_ids.add(p.key_id)
+            env_principals.append(p)
+            merged_effective.append(p)
+
+    for file_idx, entry in enumerate(file_raw_entries):
+        global_idx += 1
+        effective_id = str(entry.get("key_id") or f"key_{global_idx}").strip()
+        p = _parse_key_entry(entry, global_idx, source="file")
+        shadowed_by_env = effective_id in seen_env_ids
+        duplicate_in_file = (not shadowed_by_env) and (effective_id in seen_all_ids)
+        if p is not None and not shadowed_by_env and not duplicate_in_file:
+            seen_all_ids.add(p.key_id)
+            merged_effective.append(p)
+        file_items.append({
+            "file_index": file_idx,
+            "raw_entry": entry,
+            "effective_key_id": effective_id,
+            "has_explicit_key_id": bool(str(entry.get("key_id") or "").strip()),
+            "principal": p,
+            "shadowed": shadowed_by_env,
+            "duplicate_in_file": duplicate_in_file,
+        })
+
+    return {
+        "keys_path": keys_path,
+        "file_format": file_format,
+        "file_root_obj": file_root_obj,
+        "file_version": file_version,
+        "file_error": file_error,
+        "env_error": env_error,
+        "env_principals": env_principals,
+        "file_items": file_items,
+        "effective_principals": merged_effective,
+    }
+
+
+def load_open_api_keys(settings: Settings | None = None) -> list[OpenApiKeyPrincipal]:
+    """从 MF_OPEN_API_KEYS 环境变量与 open_api_keys.json 加载全部已配置 Key（环境变量优先）。"""
+    info = inspect_open_api_keys_sources(settings)
+    return list(info["effective_principals"])
 
 
 def has_configured_open_api_keys(settings: Settings | None = None) -> bool:
@@ -284,9 +370,17 @@ def has_configured_open_api_keys(settings: Settings | None = None) -> bool:
     return any(p.enabled for p in load_open_api_keys(settings))
 
 
-def get_Key_by_id(key_id: str, settings: Settings | None = None) -> OpenApiKeyPrincipal | None:
+def get_Key_by_id(
+    key_id: str,
+    settings: Settings | None = None,
+    *,
+    check_expiry: bool = False,
+) -> OpenApiKeyPrincipal | None:
+    now_utc = datetime.now(timezone.utc) if check_expiry else None
     for p in load_open_api_keys(settings):
         if p.key_id == key_id and p.enabled:
+            if check_expiry and p.expires_at is not None and now_utc is not None and now_utc >= p.expires_at:
+                return None
             return p
     return None
 
@@ -369,6 +463,73 @@ def _ip_in_cidrs(host: str, cidrs: tuple[str, ...] | list[str], *, allow_test_ho
     return False
 
 
+def parse_internal_admin_cidrs(settings: Settings | None = None) -> list[str]:
+    cfg = settings or get_settings()
+    raw_cidrs = [
+        c.strip()
+        for c in str(getattr(cfg, "internal_admin_cidrs", "127.0.0.1/32,::1/128") or "").split(",")
+        if c.strip()
+    ]
+    return raw_cidrs or ["127.0.0.1/32", "::1/128"]
+
+
+def evaluate_internal_admin_access(
+    request: Request,
+    settings: Settings | None = None,
+    *,
+    principals: list[OpenApiKeyPrincipal] | None = None,
+) -> dict[str, Any]:
+    """基于服务端真实 request.client.host 评估首把开放 Key 启用后的内部管理可达性与自锁风险。"""
+    cfg = settings or get_settings()
+    host = _extract_client_host(request)
+    auth_token_configured = bool(getattr(cfg, "auth_token", None))
+    strict_isolation = bool(getattr(cfg, "open_api_strict_isolation", True))
+    admin_cidrs = parse_internal_admin_cidrs(cfg)
+    client_in_cidrs = _ip_in_cidrs(host, admin_cidrs, allow_test_hosts=True) if host else False
+    eff_principals = principals if principals is not None else load_open_api_keys(cfg)
+    enabled_count = sum(1 for p in eff_principals if p.enabled)
+
+    suggested_cidr = ""
+    if host:
+        try:
+            ip_obj = ipaddress.ip_address(host.strip())
+            suggested_cidr = f"{ip_obj.compressed}/128" if ip_obj.version == 6 else f"{ip_obj.compressed}/32"
+        except ValueError:
+            suggested_cidr = ""
+
+    would_lockout = (
+        not auth_token_configured
+        and strict_isolation
+        and enabled_count == 0
+        and not client_in_cidrs
+    )
+    if would_lockout:
+        if suggested_cidr:
+            warning_msg = (
+                f"当前来源 {host} 不在管理白名单内。启用后将无法访问系统配置，本次未保存。"
+                f"请先让部署方将 {suggested_cidr} 加入 MF_INTERNAL_ADMIN_CIDRS 并使其生效，或从已授权地址操作。"
+            )
+        else:
+            warning_msg = (
+                f"当前来源 {host or '未知地址'} 无法确认是否在管理白名单内。启用后将无法访问系统配置，本次未保存。"
+                "请先确认部署方的 MF_INTERNAL_ADMIN_CIDRS 配置或配置 MF_AUTH_TOKEN，或从已授权地址操作。"
+            )
+    else:
+        warning_msg = ""
+
+    return {
+        "client_ip": host,
+        "auth_token_configured": auth_token_configured,
+        "strict_isolation": strict_isolation,
+        "internal_admin_cidrs": admin_cidrs,
+        "client_in_admin_cidrs": client_in_cidrs,
+        "enabled_key_count": enabled_count,
+        "would_lockout_on_first_enable": would_lockout,
+        "suggested_cidr": suggested_cidr,
+        "warning_message": warning_msg,
+    }
+
+
 def is_internal_request_allowed(request: Request, settings: Settings | None = None) -> bool:
     """当开启 Open API 且未配置全局 MF_AUTH_TOKEN 时，校验内部 /api/* 是否允许该来源访问。"""
     cfg = settings or get_settings()
@@ -376,13 +537,7 @@ def is_internal_request_allowed(request: Request, settings: Settings | None = No
         return True
     if not has_configured_open_api_keys(cfg):
         return True
-    raw_cidrs = [
-        c.strip()
-        for c in str(getattr(cfg, "internal_admin_cidrs", "127.0.0.1/32,::1/128") or "").split(",")
-        if c.strip()
-    ]
-    if not raw_cidrs:
-        raw_cidrs = ["127.0.0.1/32", "::1/128"]
+    raw_cidrs = parse_internal_admin_cidrs(cfg)
     host = _extract_client_host(request)
     return _ip_in_cidrs(host, raw_cidrs, allow_test_hosts=True)
 

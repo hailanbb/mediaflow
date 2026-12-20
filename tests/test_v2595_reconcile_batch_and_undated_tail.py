@@ -95,7 +95,8 @@ class TestV2595ReleaseSuite(unittest.TestCase):
         self.assertIn("先补移缺失字幕/海报至归档库，再清理源目录", html)
         self.assertNotIn("先保护独有资产，再移入回收站", html)
         self.assertNotIn("绝不生成「合并保留」目录", html)
-        self.assertIn("taskDirectoryReconcileBar", html)
+        self.assertNotIn("taskDirectoryReconcileBar", html)
+        self.assertIn("taskInspectionIntegrityCard", html)
 
     def test_02_directory_merge_recalculates_undated_tail_to_archive_ready(self):
         """复现 326139《律政节拍：逆转法庭》双源目录合并 ([1,2] + [3..9]) 后立即收敛为 9/9 archive_ready。"""

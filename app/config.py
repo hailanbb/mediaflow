@@ -1,14 +1,41 @@
-"""应用配置 - 基于 pydantic-settings，支持环境变量与 .env 文件。"""
+"""应用配置 - 基于 pydantic-settings，支持环境变量、.env 文件与本地运行时覆盖。"""
 
 from __future__ import annotations
 
 from functools import lru_cache
+import json
+import logging
+import math
 import os
+from pathlib import Path
+from typing import Any, Callable
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.6.39"
+VERSION = "2.6.40"
+
+_log = logging.getLogger("mediaflow.config")
+
+# service_overrides.json 允许覆盖的外部服务字段白名单（豆瓣继续独占 douban_gateway.json）
+SERVICE_OVERRIDE_WHITELIST: frozenset[str] = frozenset({
+    "cd2_url",
+    "cd2_token",
+    "mp_url",
+    "mp_token",
+    "tmdb_api_key",
+    "neodb_enabled",
+    "neodb_base_url",
+    "neodb_timeout_seconds",
+})
+
+_SETTINGS_RELOAD_HOOKS: list[Callable[[set[str]], None]] = []
+_LAST_OVERRIDE_STATE: dict[str, Any] = {
+    "sig": None,
+    "overrides": {},
+    "version": 0,
+    "error": None,
+}
 
 
 
@@ -75,9 +102,162 @@ class Settings(BaseSettings):
     open_pt_search_max_concurrency: int = 2
 
 
-@lru_cache
-def get_settings() -> Settings:
-    """返回全局单例配置，首次调用时从环境/文件加载。"""
+def service_overrides_path(data_dir: str | Path | None = None) -> Path:
+    """返回外部服务本地覆盖文件路径 (${MF_DATA_DIR}/service_overrides.json)。"""
+    if data_dir is not None:
+        return Path(data_dir) / "service_overrides.json"
+    base = _load_base_settings()
+    return Path(base.data_dir) / "service_overrides.json"
+
+
+def register_settings_reload_hook(cb: Callable[[set[str]], None]) -> None:
+    """注册多进程/热加载检测到 service_overrides.json 变化后的缓存失效回调。"""
+    if cb not in _SETTINGS_RELOAD_HOOKS:
+        _SETTINGS_RELOAD_HOOKS.append(cb)
+
+
+def get_service_overrides_load_error() -> str | None:
+    """返回最近一次读取 service_overrides.json 的异常信息（无异常为 None）。"""
+    return _LAST_OVERRIDE_STATE.get("error")
+
+
+def _load_base_settings() -> Settings:
     if os.environ.get("MEDIAFLOW_ISOLATED_TEST") == "1":
         return Settings(_env_file=None)
     return Settings()  # type: ignore[call-arg]
+
+
+@lru_cache(maxsize=1)
+def _cached_base_settings() -> Settings:
+    return _load_base_settings()
+
+
+def get_base_settings() -> Settings:
+    """返回仅包含默认值、.env 与进程环境变量的基础配置（不含 service_overrides.json 叠加）。"""
+    return _cached_base_settings()
+
+
+def _stat_signature(path: Path) -> tuple[bool, int, int, int, int]:
+    try:
+        st = path.stat()
+        return (True, int(st.st_mtime_ns), int(st.st_size), int(st.st_ctime_ns), int(getattr(st, "st_ino", 0)))
+    except OSError:
+        return (False, 0, 0, 0, 0)
+
+
+def _read_service_overrides_raw(path: Path) -> tuple[dict[str, Any], int, str | None]:
+    if not path.exists():
+        return {}, 0, None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        msg = f"service_overrides.json 解析失败: {type(exc).__name__}"
+        _log.error("%s (%s)", msg, path)
+        return {}, 0, msg
+    if not isinstance(raw, dict):
+        msg = "service_overrides.json 根节点必须为 JSON 对象"
+        _log.error("%s (%s)", msg, path)
+        return {}, 0, msg
+    raw_overrides = raw.get("overrides")
+    if raw_overrides is None:
+        raw_overrides = {}
+    if not isinstance(raw_overrides, dict):
+        msg = "service_overrides.json 缺少有效的 overrides 对象"
+        _log.error("%s (%s)", msg, path)
+        return {}, 0, msg
+    try:
+        ver = int(raw.get("version") or 0)
+    except (TypeError, ValueError):
+        ver = 0
+    filtered: dict[str, Any] = {}
+    for k, v in raw_overrides.items():
+        if k not in SERVICE_OVERRIDE_WHITELIST:
+            continue
+        if k == "neodb_enabled":
+            if isinstance(v, bool):
+                filtered[k] = v
+            elif isinstance(v, str):
+                filtered[k] = v.strip().lower() in ("1", "true", "yes", "on")
+            else:
+                filtered[k] = bool(v)
+        elif k == "neodb_timeout_seconds":
+            try:
+                fv = float(v)
+                if math.isfinite(fv) and fv >= 1.0:
+                    filtered[k] = fv
+            except (TypeError, ValueError):
+                pass
+        else:
+            filtered[k] = "" if v is None else str(v)
+    return filtered, ver, None
+
+
+@lru_cache(maxsize=4)
+def _cached_settings_bundle(
+    base_obj_id: int,
+    ov_path_str: str,
+    file_sig: tuple[bool, int, int, int, int],
+) -> tuple[Settings, dict[str, Any], int, str | None]:
+    base = _cached_base_settings()
+    ov_path = Path(ov_path_str)
+    overrides, ver, err = _read_service_overrides_raw(ov_path)
+    if overrides:
+        effective = base.model_copy(update=overrides)
+    else:
+        effective = base
+    return effective, overrides, ver, err
+
+
+def _services_for_fields(fields: set[str]) -> set[str]:
+    affected: set[str] = set()
+    for f in fields:
+        if f.startswith("cd2_"):
+            affected.add("cd2")
+        elif f.startswith("mp_"):
+            affected.update({"moviepilot", "pt_signin", "douban", "tmdb"})
+        elif f == "tmdb_api_key":
+            affected.add("tmdb")
+        elif f.startswith("neodb_"):
+            affected.add("neodb")
+    return affected
+
+
+def get_settings() -> Settings:
+    """返回全局有效配置（默认值 < .env < 环境变量 < service_overrides.json），并自动感知跨进程文件变更。"""
+    base = _cached_base_settings()
+    ov_path = Path(base.data_dir) / "service_overrides.json"
+    file_sig = _stat_signature(ov_path)
+    full_sig = (id(base), str(ov_path), file_sig)
+    prev_sig = _LAST_OVERRIDE_STATE.get("sig")
+    prev_overrides = dict(_LAST_OVERRIDE_STATE.get("overrides") or {})
+
+    effective, overrides, ver, err = _cached_settings_bundle(id(base), str(ov_path), file_sig)
+    _LAST_OVERRIDE_STATE["sig"] = full_sig
+    _LAST_OVERRIDE_STATE["overrides"] = dict(overrides)
+    _LAST_OVERRIDE_STATE["version"] = ver
+    _LAST_OVERRIDE_STATE["error"] = err
+
+    if prev_sig is not None and prev_sig != full_sig:
+        changed_fields: set[str] = set()
+        for k in set(prev_overrides.keys()) | set(overrides.keys()):
+            if prev_overrides.get(k, object()) != overrides.get(k, object()):
+                changed_fields.add(k)
+        affected_svcs = _services_for_fields(changed_fields) if changed_fields else {"cd2", "moviepilot", "tmdb", "neodb"}
+        for hook in list(_SETTINGS_RELOAD_HOOKS):
+            try:
+                hook(affected_svcs)
+            except Exception:
+                pass
+
+    return effective
+
+
+def _clear_settings_cache() -> None:
+    _cached_base_settings.cache_clear()
+    _cached_settings_bundle.cache_clear()
+    _LAST_OVERRIDE_STATE["sig"] = None
+    _LAST_OVERRIDE_STATE["error"] = None
+
+
+get_settings.cache_clear = _clear_settings_cache  # type: ignore[attr-defined]
+get_settings.cache_info = _cached_settings_bundle.cache_info  # type: ignore[attr-defined]

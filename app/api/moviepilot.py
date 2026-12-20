@@ -1943,6 +1943,11 @@ class _GapFillSiteRuleSaveRequest(BaseModel):
     selected_site_ids: list[int | str] = []
     status: str = "active"
     expected_version: int | None = None
+    expected_instance_key: str | None = None
+    expected_mp_origin: str | None = None
+    is_initial_save: bool | None = None
+    confirm_rebind: bool = False
+    catalog_verified: bool | None = None
 
 
 class _GapFillWorkPreferenceRequest(BaseModel):
@@ -1960,15 +1965,18 @@ async def get_gap_fill_sites_catalog(
     client = MoviePilotClient()
     try:
         sites = await client.get_sites(sanitize=True)
-        from app.services.download_service import get_mp_instance_key
+        from app.services.download_service import get_mp_instance_key, get_mp_normalized_origin
         return {
             "ok": True,
             "sites": sites,
             "instance_key": get_mp_instance_key(client),
+            "mp_origin": get_mp_normalized_origin(client),
             "fetched_at": datetime.now(timezone.utc).isoformat(),
         }
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"读取 MoviePilot 站点目录失败: {exc}")
+        from app.core.runtime_locks import scrub_secret_values
+        msg = scrub_secret_values(f"读取 MoviePilot 站点目录失败 ({type(exc).__name__})", [client.token])
+        raise HTTPException(status_code=502, detail=msg)
     finally:
         await client.close()
 
@@ -1977,13 +1985,17 @@ async def get_gap_fill_sites_catalog(
 async def get_gap_fill_site_rules_endpoint(
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """读取动漫与非动漫两套独立补缺站点规则（若未配置则返回初始草稿）。"""
+    """读取动漫与非动漫两套独立补缺站点规则（区分 DB 故障与 MP 目录不可验证）。"""
     _check_mp_configured()
     client = MoviePilotClient()
     try:
         from app.services.download_service import get_gap_fill_site_rules
         rules = await get_gap_fill_site_rules(db, mp=client)
         return {"ok": True, **rules}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"读取补缺站点规则数据库失败 ({type(exc).__name__})")
     finally:
         await client.close()
 
@@ -1993,10 +2005,15 @@ async def save_gap_fill_site_rule_endpoint(
     body: _GapFillSiteRuleSaveRequest,
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    """保存某类别的补缺站点规则（带乐观锁版本校验）。"""
+    """保存某类别的补缺站点规则（带实例校验、乐观锁条件写与离线防凭空覆盖）。"""
     _check_mp_configured()
     client = MoviePilotClient()
     try:
+        if body.catalog_verified is False and body.status == "active":
+            raise HTTPException(
+                status_code=409,
+                detail="MoviePilot 站点目录当前不可验证，禁止凭空覆盖启用站点规则（可先切换为暂停）",
+            )
         from app.services.download_service import save_gap_fill_site_rule
         saved = await save_gap_fill_site_rule(
             db,
@@ -2005,8 +2022,14 @@ async def save_gap_fill_site_rule_endpoint(
             status=body.status,
             expected_version=body.expected_version,
             mp=client,
+            expected_instance_key=body.expected_instance_key,
+            expected_mp_origin=body.expected_mp_origin,
+            is_initial_save=body.is_initial_save,
+            confirm_rebind=body.confirm_rebind,
         )
         return {"ok": True, "rule": saved}
+    except HTTPException:
+        raise
     except RuntimeError as r_err:
         raise HTTPException(status_code=409, detail=str(r_err))
     except Exception as exc:

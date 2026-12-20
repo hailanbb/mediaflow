@@ -11,6 +11,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import math
+import time
 from typing import Any
 
 from fastapi import Depends, FastAPI, Header, Path, Query, Request
@@ -243,6 +244,34 @@ def create_open_v1_app() -> FastAPI:
         docs_url=None,
         redoc_url=None,
     )
+
+    @open_app.middleware("http")
+    async def _record_open_v1_metrics(request: Request, call_next):
+        """在开放子应用请求边界记录 15 分钟定长进程内指标（排除 /openapi.json 与 /docs，绝不阻塞业务）。"""
+        from app.core.open_api_metrics import EXCLUDED_PATHS, open_api_metrics
+
+        rel_path = request.scope.get("path") or request.url.path or ""
+        root_path = str(request.scope.get("root_path") or "").rstrip("/")
+        if root_path and rel_path.startswith(root_path):
+            rel_path = rel_path[len(root_path) :] or "/"
+        if rel_path in EXCLUDED_PATHS:
+            return await call_next(request)
+
+        t0 = time.perf_counter()
+        status_code = 500
+        try:
+            response = await call_next(request)
+            status_code = int(getattr(response, "status_code", 500))
+            return response
+        finally:
+            try:
+                latency_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
+                route_obj = request.scope.get("route")
+                route_tpl = getattr(route_obj, "path", None) if route_obj is not None else None
+                if route_tpl not in EXCLUDED_PATHS:
+                    open_api_metrics.record(request.method, route_tpl, status_code, latency_ms)
+            except Exception:
+                open_api_metrics.mark_incomplete()
 
     # ── 统一 error-meta 异常处理器（仅作用于开放子应用，不影响主站前端） ──
 

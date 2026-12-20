@@ -98,11 +98,23 @@ def parse_episode_str(ep_str: Any) -> set[int]:
 class MoviePilotClient:
     """MoviePilot v2.x 异步客户端。"""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        origin: str | None = None,
+        token: str | None = None,
+        timeout: float = 60.0,
+    ) -> None:
         settings = get_settings()
-        self.origin = settings.mp_url.rstrip("/")
-        self.token = settings.mp_token
-        self._client = httpx.AsyncClient(timeout=60.0, verify=False)
+        raw_origin = settings.mp_url if origin is None else origin
+        raw_token = settings.mp_token if token is None else token
+        self.origin = str(raw_origin or "").strip().rstrip("/")
+        self.token = str(raw_token or "").strip()
+        self._client = httpx.AsyncClient(
+            timeout=max(1.0, float(timeout or 60.0)),
+            verify=False,
+            follow_redirects=False,
+        )
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}
@@ -1061,6 +1073,74 @@ class MoviePilotClient:
     async def get_plugin_page(self, plugin_id: str) -> Any:
         """读取 MoviePilot 指定插件页面 Vuetify 渲染树（如 AutoSignIn 状态矩阵）。"""
         return await self._get(f"/api/v1/plugin/page/{plugin_id}")
+
+    async def probe_system_info(self) -> dict[str, Any]:
+        """带错误分类的只读系统信息探测（区分鉴权失败、超时、不可达与在线状态，不泄漏令牌）。"""
+        import time as _time
+
+        t0 = _time.perf_counter()
+        try:
+            res = await self._get("/api/v1/system/env")
+            latency_ms = max(1, int(round((_time.perf_counter() - t0) * 1000)))
+            env = res.get("data") if isinstance(res, dict) and "data" in res else res
+            version = env.get("VERSION") or env.get("APP_VERSION") or "v2.x" if isinstance(env, dict) else "v2.x"
+            return {
+                "online": True,
+                "status": "online",
+                "version": str(version),
+                "latency_ms": latency_ms,
+                "error_category": "",
+                "reason": "MoviePilot 服务在线",
+            }
+        except httpx.HTTPStatusError as exc:
+            latency_ms = max(1, int(round((_time.perf_counter() - t0) * 1000)))
+            code = exc.response.status_code if exc.response is not None else 0
+            if code in (401, 403):
+                return {
+                    "online": False,
+                    "status": "auth_failed",
+                    "version": "unknown",
+                    "latency_ms": latency_ms,
+                    "error_category": "auth_failed",
+                    "reason": f"鉴权失败 (HTTP {code})",
+                }
+            if code in (301, 302, 303, 307, 308):
+                return {
+                    "online": False,
+                    "status": "error",
+                    "version": "unknown",
+                    "latency_ms": latency_ms,
+                    "error_category": "redirect_blocked",
+                    "reason": f"目标发生重定向 (HTTP {code})，已拒绝跨目标跳转",
+                }
+            return {
+                "online": False,
+                "status": "error",
+                "version": "unknown",
+                "latency_ms": latency_ms,
+                "error_category": "http_error",
+                "reason": f"MoviePilot HTTP {code}",
+            }
+        except httpx.TimeoutException:
+            latency_ms = max(1, int(round((_time.perf_counter() - t0) * 1000)))
+            return {
+                "online": False,
+                "status": "timeout",
+                "version": "unknown",
+                "latency_ms": latency_ms,
+                "error_category": "timeout",
+                "reason": "MoviePilot 请求超时",
+            }
+        except Exception as exc:
+            latency_ms = max(1, int(round((_time.perf_counter() - t0) * 1000)))
+            return {
+                "online": False,
+                "status": "error",
+                "version": "unknown",
+                "latency_ms": latency_ms,
+                "error_category": "unreachable",
+                "reason": f"无法连接 MoviePilot ({type(exc).__name__})",
+            }
 
     async def get_system_info(self) -> dict:
         try:

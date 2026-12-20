@@ -1021,14 +1021,15 @@ console.log("===================================================================
     console.log('✓ 执行推荐处理异步轮询、指纹拦截分支与按钮状态复位测试通过');
   }
 
-  // 回归测试：补缺站点规则刷新回显不丢失（修复 gapFillDraftRules 预置真值屏蔽加载与双页签协同保存）
+  // 回归测试：补缺站点规则收口至「系统配置 -> 补缺站点」后刷新回显不丢失与双页签协同保存
   {
-    const alerts = [];
+    const statusMsgs = [];
     const savedPayloads = [];
+    const openedTargets = [];
     const gfEls = {
-      gapFillSitesModal: { showModal() {} },
       gfSitesInstanceBadge: { textContent: '' },
       gfSitesFetchTime: { textContent: '' },
+      gfSitesGuardBanner: { innerHTML: '', classList: { add() {}, remove() {} } },
       gfTabBtnAnime: { textContent: '', className: '' },
       gfTabBtnNonAnime: { textContent: '', className: '' },
       gfCategoryStatusSelect: { value: 'active' },
@@ -1044,7 +1045,9 @@ console.log("===================================================================
     };
     const gfCtx = {
       document: { getElementById(id) { return gfEls[id] || null; } },
-      alert(m) { alerts.push(m); },
+      alert(m) { statusMsgs.push(m); },
+      setSysCfgGlobalStatus(m) { statusMsgs.push(m); },
+      openSystemSettingsView(tab, cat) { openedTargets.push([tab, cat]); },
       confirm() { return true; },
       console: { warn() {}, log() {}, error() {} },
       api: async (path, opts) => {
@@ -1052,8 +1055,10 @@ console.log("===================================================================
           return {
             ok: true,
             instance_key: 'https___mp.test_8920',
-            anime: { category: 'anime', selected_site_ids: [16, 17], status: 'uninitialized', version: 1, is_draft: true },
-            non_anime: { category: 'non_anime', selected_site_ids: [15, 14, 5, 1, 4], status: 'active', version: 3, is_draft: false }
+            mp_origin: 'https://mp.test:8920',
+            catalog_ok: true,
+            anime: { category: 'anime', selected_site_ids: [16, 17], status: 'uninitialized', version: 1, is_draft: true, persisted: false },
+            non_anime: { category: 'non_anime', selected_site_ids: [15, 14, 5, 1, 4], status: 'active', version: 3, is_draft: false, persisted: true }
           };
         }
         if (path === '/api/moviepilot/gap-fill/sites/catalog') {
@@ -1079,7 +1084,8 @@ console.log("===================================================================
               selected_site_ids: body.selected_site_ids,
               status: body.status,
               version: (body.expected_version || 1) + 1,
-              is_draft: false
+              is_draft: false,
+              persisted: true
             }
           };
         }
@@ -1099,13 +1105,19 @@ console.log("===================================================================
       'let activeGapFillSitesTab = "anime";',
       'let gapFillDraftRules = null;',
       'let _gapFillDraftDirty = { anime: false, non_anime: false };',
+      'let _gapFillCatalogVerified = true;',
+      'let _gapFillCatalogError = "";',
+      'let _gapFillInstanceCollision = false;',
+      'let _gapFillCollisionOrigin = "";',
+      'let _gapFillConfirmRebind = false;',
       extractFn('_ensureGapFillDraftRules'),
       extractFn('loadGapFillSitesRules'),
       extractFn('refreshGapFillSitesCatalog'),
-      extractFn('openGapFillSitesModal'),
+      extractFn('openGapFillSitesSettings'),
       extractFn('switchGapFillSitesTab'),
       extractFn('onGapCategoryStatusChange'),
-      extractFn('renderGapFillSitesModal'),
+      extractFn('toggleGapFillRebindConfirm'),
+      extractFn('renderGapFillSitesPanel'),
       extractFn('renderGapFillSelectedSites'),
       extractFn('renderGapFillUnselectedSites'),
       extractFn('addGapFillSite'),
@@ -1113,11 +1125,17 @@ console.log("===================================================================
       extractFn('updateGapFillSitesToolbarBadge')
     ].join(';\n'), gfCtx);
 
-    // 断言源码本身初始值必须是 null 而非真值空对象
+    // 断言源码本身初始值必须是 null 且旧弹窗已彻底移除
     assert(/let\s+gapFillDraftRules\s*=\s*null\s*;/.test(htmlContent), 'gapFillDraftRules 必须初始化为 null');
+    assert(!htmlContent.includes('id="gapFillSitesModal"'), '旧补缺站点独立弹窗应已移除并合入系统配置');
 
-    // 模拟刷新页面后冷启动并打开弹窗：必须直接加载数据库持久化规则，绝不空置
-    await gfCtx.openGapFillSitesModal();
+    // 快捷按钮跳转至系统配置 -> 补缺站点
+    gfCtx.openGapFillSitesSettings('non_anime');
+    assert.deepStrictEqual(openedTargets[0], ['gap_fill_sites', 'non_anime']);
+
+    // 模拟刷新页面后冷启动并加载面板：必须直接加载数据库持久化规则，绝不空置
+    await gfCtx.loadGapFillSitesRules(false);
+    await gfCtx.refreshGapFillSitesCatalog();
     gfCtx.switchGapFillSitesTab('non_anime');
     assert.strictEqual(gfEls.gfSelectedCountText.textContent, '已选 5 站', '刷新后非动漫已保存规则必须完整回显 5 站');
     assert(gfEls.gfSelectedSitesList.innerHTML.includes('Site15'), '已选列表必须渲染 Site15');
@@ -1132,7 +1150,7 @@ console.log("===================================================================
     await gfCtx.saveCurrentGapFillSiteRule();
     assert.strictEqual(savedPayloads.length, 2, '同时修改两页签后点击保存必须两套规则一起落库');
     assert.deepStrictEqual(savedPayloads.map(x => x.category).sort(), ['anime', 'non_anime']);
-    assert(alerts[0].includes('【动漫】') && alerts[0].includes('【非动漫】'), '保存提示必须告知两套规则均已保存');
+    assert(statusMsgs[0].includes('【动漫】') && statusMsgs[0].includes('【非动漫】'), '保存提示必须告知两套规则均已保存');
     console.log('✓ 补缺站点规则刷新回显持久化与双页签协同保存回归测试通过');
   }
 
@@ -1643,33 +1661,12 @@ console.log("===================================================================
 
     console.log('✓ v2.5.91 待复核卡片问题定性徽章、字符级差异高亮、已存季标注与弹窗诚实提示契约测试通过');
 
-    // 5. 验证源目录与五模块季数对账条与待归并含季数表达
-    uxEls.taskDirectoryReconcileBar = mkNode();
-    vm.runInContext(extractFn('renderTaskDirectoryReconcileBar'), uxCtx);
+    // 5. 验证待复核清理计数分离表达 & v2.6.40 已下线旧任务对账条
     const revFmtHtml = uxCtx.formatReviewCategoryCount(9, 13, 8);
     assert(revFmtHtml.includes('13 <span class="text-xs font-normal">组待确认</span>') && revFmtHtml.includes('另有 9 季待清理（含 8 季）'), '待复核清理计数必须分开展示待确认目录组与单季待清理数（组与季不相加）');
-    uxCtx.renderTaskDirectoryReconcileBar({
-      summary: {
-        source_dir_count: 98,
-        active_source_dir_count: 48,
-        merged_extra_dir_count: 7,
-        multi_season_extra_count: 0,
-        terminal_dir_count: 50,
-        legacy_sidecar_dir_count: 50,
-        legacy_sidecar_season_count: 51,
-        total_seasons: 41,
-        review_merge_only_seasons: 8,
-        skipped_empty_dirs: 0,
-      },
-      _seasonsLoaded: false,
-    });
-    const recBarHtml = uxEls.taskDirectoryReconcileBar.innerHTML;
-    assert(recBarHtml.includes('已记录 <b>98</b> 个剧集目录'), '对账条必须显示已记录源目录总数');
-    assert(recBarHtml.includes('归档已齐仅留刮削附件 −50 目录 (51 季)'), '对账条必须醒目标出存量仅留附件的源目录与季数');
-    assert(recBarHtml.includes('同剧多源目录归并 −7 目录'), '对账条必须显示多目录归并折叠数');
-    assert(recBarHtml.includes('五模块已分类 41 季（含待归并目录组内 8 季）'), '对账条必须展示五模块合计季数与待归并组内季数');
-    assert(recBarHtml.includes('纳入待复核清理 (51 季)'), '存在存量纯附件残留目录时应提供一键纳入待复核清理按钮');
-    console.log('✓ 源目录与五模块对账条及纯归并季数表达契约测试通过');
+    assert(!htmlContent.includes('id="taskDirectoryReconcileBar"'), 'v2.6.40 应移除旧任务目录对账条');
+    assert(!htmlContent.includes('function renderTaskDirectoryReconcileBar'), 'v2.6.40 应移除 renderTaskDirectoryReconcileBar');
+    console.log('✓ 待复核清理计数分离表达与旧任务对账条下线契约测试通过');
 
     // 6. 验证初检不完整保留上次结果告警卡片与「重试此目录」操作按钮 (v2.6.2)
     uxEls.taskInspectionIntegrityCard = mkNode();
