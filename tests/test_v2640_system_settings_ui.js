@@ -30,7 +30,7 @@ assert(!html.includes('id="taskDirectoryReconcileBar"'), '旧任务对账条应�
 function makeEl(id = '') {
   const attrs = {};
   const classSet = new Set();
-  if (id === 'systemSettingsView' || id.startsWith('mp') && id.endsWith('View')) {
+  if (id === 'systemSettingsView' || id === 'sysCfgServiceEditor' || id.startsWith('mp') && id.endsWith('View')) {
     classSet.add('hidden');
   }
   return {
@@ -242,13 +242,30 @@ assert(s14Start > 0 && s14End > s14Start);
 vm.runInContext(html.slice(s14Start, s14End) + '\nthis.__getSysCfgState = () => _sysCfgState;', ctx);
 
 (async () => {
-  // 1. 0 任务状态下可直接进入系统配置，且按钮展示「返回任务概览」
+  // 1. 0 任务状态下可直接进入系统配置，默认收起下方编辑区，5 项均显示「配置」而非误显「编辑中」
   ctx.openSystemSettingsView('services');
   await new Promise(r => setTimeout(r, 10));
   assert.equal(getEl('systemSettingsView').classList.contains('hidden'), false);
   assert.equal(getEl('sysCfgReturnBtnLabel').textContent, '返回任务概览');
-  assert(getEl('sysCfgServicesTableWrap').innerHTML.includes('CloudDrive2'));
+  assert.equal(ctx.__getSysCfgState().selectedServiceId, '', '首次进入外部服务默认不得自动展开任何服务');
+  assert.equal(getEl('sysCfgServiceEditor').classList.contains('hidden'), true, '默认收起时下方编辑容器必须隐藏');
+  assert.equal(getEl('sysCfgServiceEditor').innerHTML, '');
+  const initTableHtml = getEl('sysCfgServicesTableWrap').innerHTML;
+  assert(initTableHtml.includes('CloudDrive2'));
+  assert(!initTableHtml.includes('编辑中'), '未修改任何字段时不得出现「编辑中」按钮');
+  assert(!initTableHtml.includes('收起'), '默认收起时列表不应显示「收起」');
+
+  // 1b. 点击「配置」展开未修改时按钮显示「收起」，再次点击自动折叠
+  ctx.selectSysCfgService('cd2');
+  assert.equal(ctx.__getSysCfgState().selectedServiceId, 'cd2');
+  assert.equal(getEl('sysCfgServiceEditor').classList.contains('hidden'), false);
   assert(getEl('sysCfgServiceEditor').innerHTML.includes('/src'));
+  const expandedCleanTableHtml = getEl('sysCfgServicesTableWrap').innerHTML;
+  assert(expandedCleanTableHtml.includes('收起'), '展开且未改动时按钮应显示「收起」');
+  assert(!expandedCleanTableHtml.includes('编辑中'), '展开但未修改草稿时不得显示「编辑中」');
+  ctx.selectSysCfgService('cd2');
+  assert.equal(ctx.__getSysCfgState().selectedServiceId, '', '未修改时再次点击「收起」应折叠编辑区');
+  assert.equal(getEl('sysCfgServiceEditor').classList.contains('hidden'), true);
 
   // 2. 无障碍 Tab 键盘导航 (ArrowRight -> Home -> End)
   ctx.handleSysCfgTabKeydown({ key: 'ArrowRight', preventDefault() {} });
@@ -279,8 +296,15 @@ vm.runInContext(html.slice(s14Start, s14End) + '\nthis.__getSysCfgState = () => 
   assert.equal(ctx.__getSysCfgState().activeTab, 'services');
   assert.equal(intervals.size, 0, '切离接口状态页签必须停止轮询');
 
-  // 3. CD2 草稿测试与三根只读状态展示；敏感草稿绝不写入 localStorage/sessionStorage
+  // 3. CD2 展开并进入真实编辑后才显示「编辑中」与「未保存」，且敏感草稿绝不写入 storage；豆瓣测试剧名不污染 dirty
+  ctx.onSysCfgServiceFieldChange('douban', 'test_query', '狂飙');
+  assert.equal(Boolean(ctx.__getSysCfgState().serviceDrafts.douban?.dirty), false, '输入豆瓣测试剧名不得将草稿标记为未保存');
+  ctx.selectSysCfgService('cd2');
   ctx.onSysCfgServiceSecretAction('cd2', 'cd2_token', 'replace');
+  assert(getEl('sysCfgServicesTableWrap').innerHTML.includes('编辑中'), '产生未保存草稿后按钮应切换为「编辑中」');
+  assert(getEl('sysCfgServicesTableWrap').innerHTML.includes('未保存'), '产生未保存草稿后行内应显示「未保存」徽标');
+  ctx.selectSysCfgService('cd2');
+  assert.equal(ctx.__getSysCfgState().selectedServiceId, 'cd2', '存在未保存草稿时点击「编辑中」不得意外折叠编辑区');
   ctx.onSysCfgServiceFieldChange('cd2', 'cd2_token', 'super_secret_draft_token_xyz', 'replace');
   for (const v of [...localStore.values(), ...sessionStore.values()]) {
     assert(!v.includes('super_secret_draft_token_xyz'), '草稿凭据绝不能落盘到 localStorage/sessionStorage');
@@ -329,12 +353,18 @@ vm.runInContext(html.slice(s14Start, s14End) + '\nthis.__getSysCfgState = () => 
   assert.equal(ctx.gapFillSitesCatalogCache, null, '修改 MP 地址后必须失效补缺站点目录缓存');
   assert(getEl('sysCfgServiceEditor').innerHTML.includes('一键恢复上一版'), '保存后复测异常必须展示一键恢复上一版按钮');
 
-  // 7. 返回原位置恢复滚动高度且不触发任何自动检索
+  // 7. 返回原位置恢复滚动高度且不触发任何自动检索，再次进入默认保持收起
   const callsBeforeReturn = apiCalls.length;
   ctx.returnFromSystemSettings();
   assert.equal(getEl('systemSettingsView').classList.contains('hidden'), true);
+  assert.equal(ctx.__getSysCfgState().selectedServiceId, '', '离开系统配置后应重置选中服务为空');
   assert.equal(scrollRestoredTo, 320, '返回后应恢复原滚动位置');
   assert.equal(apiCalls.length, callsBeforeReturn, '返回原位置不得自动触发搜索请求');
+
+  ctx.openSystemSettingsView('services');
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ctx.__getSysCfgState().selectedServiceId, '', '再次从侧栏进入系统配置时应默认收起编辑区');
+  assert.equal(getEl('sysCfgServiceEditor').classList.contains('hidden'), true);
 
   console.log('PASS: v2.6.40 System Settings Center UI & Accessibility Acceptance Suite passed!');
 })().catch((err) => {

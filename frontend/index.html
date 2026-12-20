@@ -2124,7 +2124,7 @@
                 </button>
               </div>
               <div tabindex="0" role="region" aria-label="外部服务列表" id="sysCfgServicesTableWrap" class="syscfg-table-wrap rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70"></div>
-              <div id="sysCfgServiceEditor" class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 p-4 sm:p-5 space-y-4 text-xs"></div>
+              <div id="sysCfgServiceEditor" class="hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/60 p-4 sm:p-5 space-y-4 text-xs"></div>
             </div>
           </div>
 
@@ -20705,7 +20705,7 @@
       activeTab: 'services',
       previousContext: null,
       servicesData: null,
-      selectedServiceId: 'cd2',
+      selectedServiceId: '',
       serviceDrafts: {},
       serviceTestResults: {},
       serviceSaveState: {},
@@ -20738,6 +20738,7 @@
     }
 
     function clearSysCfgSensitiveDrafts() {
+      _sysCfgState.selectedServiceId = '';
       _sysCfgState.serviceDrafts = {};
       _sysCfgState.openKeyOneTimeSecret = '';
       if (typeof _gapFillDraftDirty === 'object' && _gapFillDraftDirty) {
@@ -20802,6 +20803,7 @@
 
     function openSystemSettingsView(tab = 'services', focusTarget = '') {
       const targetTab = _SYSCFG_TABS.includes(tab) ? tab : 'services';
+      const wasOpen = _isSystemSettingsOpen();
       _capturePreviousContextBeforeSettings();
       closeSidebarDrawer();
 
@@ -20824,10 +20826,14 @@
         else retLbl.textContent = '返回任务概览';
       }
 
-      if (targetTab === 'services' && focusTarget) {
-        const normSvc = focusTarget === 'mp' ? 'moviepilot' : String(focusTarget).toLowerCase();
-        if (_SYSCFG_SERVICE_ORDER.includes(normSvc)) {
-          _sysCfgState.selectedServiceId = normSvc;
+      if (targetTab === 'services') {
+        if (focusTarget) {
+          const normSvc = focusTarget === 'mp' ? 'moviepilot' : String(focusTarget).toLowerCase();
+          if (_SYSCFG_SERVICE_ORDER.includes(normSvc)) {
+            _sysCfgState.selectedServiceId = normSvc;
+          }
+        } else if (!wasOpen) {
+          _sysCfgState.selectedServiceId = '';
         }
       } else if (targetTab === 'gap_fill_sites' && (focusTarget === 'anime' || focusTarget === 'non_anime')) {
         activeGapFillSitesTab = focusTarget;
@@ -21098,6 +21104,13 @@
         else if (sid === 'douban') summary = `MP 主通道${s.config.douban_proxy_base ? ' + 反代' : ''}${s.config.cookie_summary?.configured ? ' + Cookie' : ''}`;
         else if (sid === 'neodb') summary = s.config.neodb_enabled ? `${s.config.neodb_base_url} (${s.config.neodb_timeout_seconds}s)` : '已停用';
 
+        const actionBtnLabel = isSel ? (isDirty ? '编辑中' : '收起') : '配置';
+        const actionBtnClass = isSel
+          ? (isDirty
+            ? 'bg-indigo-600 text-white'
+            : 'border border-slate-300 dark:border-slate-600 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200/70 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200')
+          : 'border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 hover:bg-indigo-100/80 dark:hover:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300';
+
         return `<tr class="border-t border-slate-100 dark:border-slate-800 ${isSel ? 'bg-indigo-50/60 dark:bg-indigo-950/30' : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/30'}">
           <td data-label="服务" class="px-3 py-2.5 font-bold text-slate-900 dark:text-white whitespace-nowrap">
             <span>${escapeHtml(s.display_name || s.name)}</span>
@@ -21110,7 +21123,7 @@
           <td data-label="操作" class="px-3 py-2.5 whitespace-nowrap">
             <div class="flex items-center gap-1.5 justify-end">
               <button type="button" onclick="quickProbeSysCfgService('${sid}')" class="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 text-slate-600 dark:text-slate-300 text-[11px] font-medium cursor-pointer">重探</button>
-              <button type="button" onclick="selectSysCfgService('${sid}')" class="px-2.5 py-1 rounded-lg ${isSel ? 'bg-indigo-600 text-white' : 'border border-indigo-300 dark:border-indigo-700 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300'} text-[11px] font-semibold cursor-pointer">${isSel ? '编辑中' : '配置'}</button>
+              <button type="button" onclick="selectSysCfgService('${sid}')" aria-expanded="${isSel ? 'true' : 'false'}" class="px-2.5 py-1 rounded-lg ${actionBtnClass} text-[11px] font-semibold cursor-pointer">${actionBtnLabel}</button>
             </div>
           </td>
         </tr>`;
@@ -21133,7 +21146,21 @@
 
     function selectSysCfgService(svcId) {
       if (!_SYSCFG_SERVICE_ORDER.includes(svcId)) return;
-      _sysCfgState.selectedServiceId = svcId;
+      if (_sysCfgState.selectedServiceId === svcId) {
+        if (_sysCfgState.serviceDrafts[svcId]?.dirty) {
+          document.getElementById('sysCfgServiceEditor')?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+          return;
+        }
+        _sysCfgState.selectedServiceId = '';
+      } else {
+        _sysCfgState.selectedServiceId = svcId;
+      }
+      renderSysCfgServicesTable();
+      renderSysCfgServiceEditor();
+    }
+
+    function collapseSysCfgServiceEditor() {
+      _sysCfgState.selectedServiceId = '';
       renderSysCfgServicesTable();
       renderSysCfgServiceEditor();
     }
@@ -21170,18 +21197,20 @@
 
     function onSysCfgServiceFieldChange(svcId, fieldName, value, actionOverride = '') {
       const draft = _ensureServiceDraft(svcId);
+      if (fieldName === 'test_query') {
+        draft.test_query = String(value || '');
+        return;
+      }
       draft.dirty = true;
       if (fieldName === 'raw_cookie') {
         draft.raw_cookie = String(value || '');
         draft.actions.douban_cookie = draft.raw_cookie.trim() ? 'replace' : 'keep';
-      } else if (fieldName === 'test_query') {
-        draft.test_query = String(value || '');
-        return;
       } else {
         draft.fields[fieldName] = value;
         draft.actions[fieldName] = actionOverride || 'replace';
       }
       renderSysCfgServicesTable();
+      document.getElementById('sysCfgServiceDiscardBtn')?.classList.remove('hidden');
     }
 
     function onSysCfgServiceSecretAction(svcId, fieldName, action) {
@@ -21192,6 +21221,7 @@
         if (fieldName === 'douban_cookie') draft.raw_cookie = '';
         else draft.fields[fieldName] = '';
       }
+      renderSysCfgServicesTable();
       renderSysCfgServiceEditor();
     }
 
@@ -21466,10 +21496,15 @@
 
     function renderSysCfgServiceEditor() {
       const el = document.getElementById('sysCfgServiceEditor');
-      if (!el || !_sysCfgState.servicesData?.services) return;
-      const svcId = _sysCfgState.selectedServiceId || 'cd2';
-      const svc = _sysCfgState.servicesData.services[svcId];
-      if (!svc) return;
+      if (!el) return;
+      const svcId = _sysCfgState.selectedServiceId || '';
+      const svc = svcId ? _sysCfgState.servicesData?.services?.[svcId] : null;
+      if (!svcId || !svc) {
+        el.classList.add('hidden');
+        el.innerHTML = '';
+        return;
+      }
+      el.classList.remove('hidden');
       const draft = _ensureServiceDraft(svcId);
       const cfg = svc.config || {};
       const saveSt = _sysCfgState.serviceSaveState[svcId];
@@ -21594,7 +21629,8 @@
           </div>
           <div class="flex items-center gap-2">
             ${svc.has_previous ? `<button type="button" onclick="rollbackSysCfgService('${svcId}')" class="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 text-[11px] font-semibold cursor-pointer">恢复上一版</button>` : ''}
-            ${draft.dirty ? `<button type="button" onclick="discardSysCfgServiceDraft('${svcId}')" class="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-semibold cursor-pointer">放弃草稿</button>` : ''}
+            <button type="button" id="sysCfgServiceDiscardBtn" onclick="discardSysCfgServiceDraft('${svcId}')" class="${draft.dirty ? '' : 'hidden'} px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-semibold cursor-pointer">放弃草稿</button>
+            <button type="button" onclick="collapseSysCfgServiceEditor()" class="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 text-[11px] font-medium cursor-pointer">收起</button>
           </div>
         </div>
         ${saveBannerHtml}
@@ -22701,6 +22737,7 @@
 
         <fieldset class="p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2.5">
           <legend class="px-1 font-semibold text-slate-700 dark:text-slate-200">可选静态终态回调（Webhook）</legend>
+          <p class="text-[11px] text-slate-500 dark:text-slate-400">仅在需要外部接收端自动收取异常工单或异步批量 PT 检索完成推送时填写；普通主动调用接口请直接留空。</p>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label for="openKeyWebhookUrlInput" class="block font-semibold text-slate-700 dark:text-slate-200 mb-1">回调 URL（留空即关闭回调）</label>
@@ -22751,6 +22788,7 @@
     <form id="openKeyWebhookForm" onsubmit="submitOpenKeyWebhookForm(event)" class="p-5 space-y-3 text-xs">
       <div id="openKeyWebhookMeta" class="text-[11px] text-slate-500 dark:text-slate-400"></div>
       <div id="openKeyWebhookError" role="alert" class="hidden p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300"></div>
+      <p class="text-[11px] text-slate-500 dark:text-slate-400">用于在异常工单或异步批量 PT 检索结束时自动 POST 推送结果；不需要自动推送请留空关闭。</p>
       <div>
         <label for="openKeyEditWebhookUrl" class="block font-semibold mb-1">回调目标 URL（清空即关闭回调）</label>
         <input id="openKeyEditWebhookUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://example.internal/hooks/mediaflow" class="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono">

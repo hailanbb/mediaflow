@@ -2,7 +2,7 @@
 
 MediaFlow 帮你整理剧集、核对缺集，也能处理 MoviePilot 的订阅和整理失败记录。它通过 CloudDrive2（CD2）查看网盘文件，通过 MoviePilot（MP）查找和提交下载任务。
 
-**当前应用版本 v2.6.40** · [Windows 或 Docker 安装](docs/INSTALL.md) · [恢复到指定版本](docs/RECOVERY.md) · [全部文档](docs/README.md)
+**当前应用版本 v2.6.41** · [Windows 或 Docker 安装](docs/INSTALL.md) · [恢复到指定版本](docs/RECOVERY.md) · [全部文档](docs/README.md)
 
 ## 第一次使用
 

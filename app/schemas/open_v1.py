@@ -93,7 +93,7 @@ class ManagedRootsOut(_StrictWhiteListModel):
 
 class SystemOverviewOut(_StrictWhiteListModel):
     app_name: str = "MediaFlow"
-    version: str = Field(examples=["2.6.40"])
+    version: str = Field(examples=["2.6.41"])
     services_configured: dict[str, bool] = Field(default_factory=dict)
     managed_roots: ManagedRootsOut
     caller_key_id: str = ""
