@@ -48,7 +48,18 @@ docker compose ps
 
 使用浏览器打开服务器地址，默认端口为 8080。例如在服务器本机可以访问 `http://127.0.0.1:8080`。端口冲突时修改 `.env` 的 `MF_PORT`，再执行启动命令。容器内端口保持 8080。需要停服时在同一目录运行 `docker compose stop mediaflow`。
 
-[Compose 配置](../docker-compose.yml) · [镜像构建](../Dockerfile) · [离线镜像和数据恢复](RECOVERY.md)
+[Compose 配置](../docker-compose.yml) · [镜像构建](../Dockerfile) · [Ubuntu 一键管理脚本](../scripts/mf.sh) · [离线镜像和数据恢复](RECOVERY.md)
+
+### Ubuntu 一键管理面板（Docker）
+
+在 Ubuntu（root）下可使用交互式管理脚本安装、升级、备份与回滚（安装目录 `/root/docker/mediaflow`，直接拉取公开主仓 `master` 分支，无需 GitHub 登录；已有旧仓 `media-tools` 实例在菜单选 `2` 升级时会自动保留 `data/` 与 `.env` 并切换至公开主仓）：
+
+```sh
+mkdir -p /root/docker/mediaflow
+curl -fsSL https://raw.githubusercontent.com/hailanbb/mediaflow/master/scripts/mf.sh -o /root/docker/mediaflow/mf.sh
+chmod +x /root/docker/mediaflow/mf.sh
+/root/docker/mediaflow/mf.sh
+```
 
 ## 配置表
 
