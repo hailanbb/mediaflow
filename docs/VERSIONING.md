@@ -1,5 +1,10 @@
 # MediaFlow 版本管理
 
+## v2.6.42 移除开放 API 来源白名单严格隔离与首把 Key 防自锁拦截限制（2026-12-21）
+
+- **移除内部管理接口的来源 IP 白名单严格隔离与 `409 ADMIN_LOCKOUT_RISK` 拦截（`app/main.py`、`app/core/open_api_auth.py`、`app/services/open_api_key_service.py`、`app/config.py`、`app/api/system.py`）**　针对 Docker / 局域网 / 反代部署下访问源 IP（如 `192.168.0.1`）不在默认 `127.0.0.1/32,::1/128` 白名单导致无法从网页端生成首把开放 API Key 或启用后被拦截 `403` 的痛点，彻底取消启用开放 API Key 后对内部管理路由 `/api/*` 的来源 IP 白名单拦截与首把 Key `409 ADMIN_LOCKOUT_RISK` 阻断；`MF_OPEN_API_STRICT_ISOLATION` 与 `MF_INTERNAL_ADMIN_CIDRS` 保留为无害兼容配置项（防止旧 `.env` 启动报错）。`/api/open/v1/*` 的 Fail-Closed SHA-256 API Key、Scope、单 Key `allowed_cidrs` 限流鉴权，以及可选的内部全局 `MF_AUTH_TOKEN` Bearer 鉴权（拒绝开放 Key 访问内部接口）保持完整不变。
+- **精简前端「开放 API」页签与创建弹窗状态提示（`frontend/index.html`、`frontend/assets/mediaflow.css`）**　移除创建弹窗中的红色「高风险防自锁拦截提醒」横幅与列表顶部的白名单/严格隔离提示，改为简洁展示当前已启用 Key 数量、`/api/open/v1` 启停状态及存储文件路径；同步更新 `.env.example`、文档与离线回归测试并通过全量回归。
+
 ## v2.6.41 系统配置「外部服务」默认收起、编辑状态纠偏与开放 API 回调说明补齐（2026-12-20）
 
 - **「外部服务」默认收起与按钮状态语义纠偏（`frontend/index.html`、`frontend/assets/mediaflow.css`）**　修正首次进入「系统配置 → 外部服务」时默认选中 CloudDrive2 并在未修改状态下误显「编辑中」按钮的问题：初始化与常规侧栏进入时默认收起下方编辑面板（5 项外部服务统一显示「配置」）；点击某项「配置」展开后且未改动时按钮显示「收起」（支持再次点击或点卡片右上角「收起」折叠），仅当产生实际未保存草稿时按钮切换为「编辑中」并同步展示「未保存」徽标与「放弃草稿」按钮；同步修复切换凭据动作未刷新列表态以及输入豆瓣测试剧名误标草稿为脏状态两处细节；从顶栏服务状态详情点「配置 XX」仍直达并展开对应服务表单，退出系统配置后自动复位收起状态。

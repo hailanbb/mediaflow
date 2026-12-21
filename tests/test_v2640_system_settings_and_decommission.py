@@ -107,8 +107,8 @@ class TestV2640SystemSettingsAndDecommission(unittest.IsolatedAsyncioTestCase):
         return httpx.AsyncClient(transport=transport, base_url="http://testserver")
 
     async def test_01_decommission_version_and_show_root_scope_guard(self) -> None:
-        """校验版本号 2.6.41、8 条内部实盘账本路由 404、孤儿组保留、外层收尾范围门禁与开放 v1 兼容。"""
-        self.assertEqual(VERSION, "2.6.41")
+        """校验版本号 2.6.42、8 条内部实盘账本路由 404、孤儿组保留、外层收尾范围门禁与开放 v1 兼容。"""
+        self.assertEqual(VERSION, "2.6.42")
 
         async with async_session() as db:
             db.add(Task(id="t_sr_1", name="收尾任务", source_path="/qa/src/tv", status="completed"))
@@ -189,77 +189,56 @@ class TestV2640SystemSettingsAndDecommission(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r_open_anom.status_code, 200)
 
     async def test_02_access_control_and_anti_lockout_matrix(self) -> None:
-        """校验管理面访问控制、首次启用防自锁 (409 ADMIN_LOCKOUT_RISK) 与末把 Key 停删恢复。"""
+        """校验 v2.6.42 移除来源 IP 严格隔离与防自锁拦截后：任意内网 IP 可直接签发/启用首把 Key，且 MF_AUTH_TOKEN 鉴权保持有效。"""
         keys_path = Path(os.environ["MF_OPEN_API_KEYS_FILE"])
 
-        # A. 0 把 Key + 无 MF_AUTH_TOKEN + 局域网非白名单 IP -> 可读管理面，但创建首把 Key 被防自锁拦截 (409)，不写文件
-        async with self._client("192.168.10.55") as lan_http:
+        # A. 0 把 Key + 无 MF_AUTH_TOKEN + 局域网非回环 IP (192.168.0.1)，即便残留旧环境变量，也不拦截且可直接创建首把 Key
+        async with self._client("192.168.0.1") as lan_http:
             r_svc = await lan_http.get("/api/system/settings/services")
             self.assertEqual(r_svc.status_code, 200)
             r_keys = await lan_http.get("/api/system/settings/open-keys")
             self.assertEqual(r_keys.status_code, 200)
-            self.assertTrue(r_keys.json()["access_context"]["would_lockout_on_first_enable"])
+            self.assertFalse(r_keys.json()["access_context"]["would_lockout_on_first_enable"])
+            self.assertFalse(r_keys.json()["access_context"]["strict_isolation"])
 
-            r_blk = await lan_http.post(
+            r_create = await lan_http.post(
                 "/api/system/settings/open-keys",
                 json={"name": "LANKey", "scopes": ["read:all"]},
             )
-            self.assertEqual(r_blk.status_code, 409)
-            self.assertEqual(r_blk.json()["detail"]["code"], "ADMIN_LOCKOUT_RISK")
-            self.assertFalse(keys_path.exists(), "防自锁拦截不得写入 Key 文件")
+            self.assertEqual(r_create.status_code, 201)
+            open_raw = r_create.json()["secret"]
+            created_id = r_create.json()["key"]["key_id"]
+            self.assertTrue(keys_path.exists())
 
-            # B. 文件已有 1 把停用 Key 时，从非白名单 IP 重新启用首把 Key 同样必须拦截
-            keys_path.write_text(
-                json.dumps({"keys": [{"key_id": "disabled_k1", "key_sha256": _sha256("x"), "scopes": ["read:all"], "enabled": False}]}),
-                encoding="utf-8",
-            )
-            r_re_blk = await lan_http.patch(
-                "/api/system/settings/open-keys/disabled_k1/state",
-                json={"enabled": True},
-            )
-            self.assertEqual(r_re_blk.status_code, 409)
-            self.assertEqual(r_re_blk.json()["detail"]["code"], "ADMIN_LOCKOUT_RISK")
-            self.assertFalse(json.loads(keys_path.read_text(encoding="utf-8"))["keys"][0]["enabled"])
-
-            # C. 将 192.168.10.0/24 加入白名单 -> 允许启用首把 Key
-            os.environ["MF_INTERNAL_ADMIN_CIDRS"] = "127.0.0.1/32,192.168.10.0/24"
-            get_settings.cache_clear()
-            r_ok_en = await lan_http.patch(
-                "/api/system/settings/open-keys/disabled_k1/state",
-                json={"enabled": True},
-            )
-            self.assertEqual(r_ok_en.status_code, 200)
-
-            # D. 此时其他非白名单 IP 访问管理面被严格隔离拦截 (403)；停用最后一把 Key 后恢复普通内网访问
+            # B. 启用首把 Key 后，原局域网 IP 及其他内网 IP 仍可正常访问内部配置与业务接口（不会 403 自锁）
+            self.assertEqual((await lan_http.get("/api/system/settings/services")).status_code, 200)
             async with self._client("10.99.0.8") as other_http:
-                r_iso = await other_http.get("/api/system/settings/services")
-                self.assertEqual(r_iso.status_code, 403)
+                self.assertEqual((await other_http.get("/api/system/settings/services")).status_code, 200)
 
+            # C. 停用最后一把 Key 返回 503 提示并关闭 /api/open/v1，随后从非回环 IP 可再次直接启用
             r_dis_last = await lan_http.patch(
-                "/api/system/settings/open-keys/disabled_k1/state",
+                f"/api/system/settings/open-keys/{created_id}/state",
                 json={"enabled": False},
             )
             self.assertEqual(r_dis_last.status_code, 200)
             self.assertIn("503", r_dis_last.json()["impact_notice"])
-
-            async with self._client("10.99.0.8") as other_http:
-                r_restored = await other_http.get("/api/system/settings/services")
-                self.assertEqual(r_restored.status_code, 200)
-
-            # E. 关闭严格隔离开关 -> 非白名单 IP 也允许创建首把 Key
-            os.environ["MF_INTERNAL_ADMIN_CIDRS"] = "127.0.0.1/32"
-            os.environ["MF_OPEN_API_STRICT_ISOLATION"] = "false"
-            get_settings.cache_clear()
-            r_nonstrict = await lan_http.post(
-                "/api/system/settings/open-keys",
-                json={"name": "NonStrictKey", "scopes": ["read:all"]},
+            self.assertEqual(
+                (await lan_http.get("/api/open/v1/system/overview", headers={"X-API-Key": open_raw})).status_code,
+                503,
             )
-            self.assertEqual(r_nonstrict.status_code, 201)
-            open_raw = r_nonstrict.json()["secret"]
 
-            # F. 配置 MF_AUTH_TOKEN 后：无 Token 401、用开放 Key 401、正确 Bearer Token 200
+            r_re_en = await lan_http.patch(
+                f"/api/system/settings/open-keys/{created_id}/state",
+                json={"enabled": True},
+            )
+            self.assertEqual(r_re_en.status_code, 200)
+            self.assertEqual(
+                (await lan_http.get("/api/open/v1/system/overview", headers={"X-API-Key": open_raw})).status_code,
+                200,
+            )
+
+            # D. 配置 MF_AUTH_TOKEN 后：无 Token 401、用开放 Key 401、正确 Bearer Token 200
             os.environ["MF_AUTH_TOKEN"] = "admin_master_tok_2640"
-            os.environ["MF_OPEN_API_STRICT_ISOLATION"] = "true"
             get_settings.cache_clear()
             r_no_tok = await lan_http.get("/api/system/settings/services")
             self.assertEqual(r_no_tok.status_code, 401)

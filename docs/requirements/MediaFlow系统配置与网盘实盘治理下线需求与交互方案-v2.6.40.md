@@ -51,9 +51,10 @@
   - `DELETE /api/system/settings/open-keys/{key_id}`（永久移除并记入退休 ID 列表防止复用）
 - 兼容 `MF_OPEN_API_KEYS_FILE` 自定义路径以及数组/对象两种 JSON 结构；写盘前自动固定存量缺 `key_id` 条目，避免删除造成编号漂移；环境变量注入的 Key 标记「环境变量只读」，与环境同 ID 的文件条目标记「被遮蔽只读」。
 
-### 4.2 防自锁硬保护（`409 ADMIN_LOCKOUT_RISK`）
-- 启用首把开放 API Key（`0 → >=1`）时，在文件锁内依据真实连接源 IP（`request.client.host`）执行判定：若未设置 `MF_AUTH_TOKEN`、开启了 `MF_OPEN_API_STRICT_ISOLATION` 且当前来源 IP 不在 `MF_INTERNAL_ADMIN_CIDRS` 白名单中，直接拦截返回 `409 ADMIN_LOCKOUT_RISK` 且不写入文件，防止管理员把自己锁在配置页之外。
-- 停用或删除最后一把启用中的开放 Key 后，`/api/open/v1` 自动回归 `503` 关闭态；未设 `MF_AUTH_TOKEN` 时内部管理面同步恢复常规内网访问。
+### 4.2 访问控制说明（v2.6.42 调整）
+- 自 `v2.6.42` 起，已移除启用开放 API Key 后对内部网页/管理路由的来源 IP 白名单严格隔离拦截（`403`）与首把 Key 防自锁拦截（`409 ADMIN_LOCKOUT_RISK`）：从局域网、Docker 网桥或反向代理地址可直接生成、启停与删除开放 API Key，不影响网页管理面访问。
+- 如需保护内部管理面，可配置全局 `MF_AUTH_TOKEN`（开放 API Key 仍不可用于访问内部接口），或在 Nginx / Lucky 等反向代理层启用认证。
+- 停用或删除最后一把启用中的开放 Key 后，`/api/open/v1` 自动回归 `503` 关闭态。
 
 ### 4.3 终态 Webhook 投递前重检
 - 外部工单（`issue.terminal`）与异步 PT 检索作业（`pt_search_job.terminal`）在提交时锁定目标 URL，每次投递及重试前重新校验对应 Key 仍处于启用、未过期且目标地址未变更；Key 停用、删除、过期或回调目标修改后，所有在途及重试回调立即止发。

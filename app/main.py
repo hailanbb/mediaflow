@@ -196,11 +196,10 @@ app.add_middleware(
 async def auth_middleware(request: Request, call_next):
     """内部路由鉴权与开放 API 边界隔离：
     1. /api/open/v1/* 交由独立挂载子应用执行路由级 Fail-Closed 多 Key + Scope 鉴权；
-    2. 内部路由若配置了 auth_token 则要求 Authorization: Bearer <auth_token>；
-    3. 若启用了 MF_OPEN_API_KEYS 且未配置全局 auth_token，默认限制仅管理白名单网段可访问内部 /api/*。
+    2. 内部路由若配置了 auth_token 则要求 Authorization: Bearer <auth_token>（开放 API Key 不可访问内部接口）；
+    3. 未配置 auth_token 时，内部管理路由不按来源 IP 拦截，支持局域网/容器/反代直接操作与签发开放 Key。
     """
     import posixpath
-    from app.core.open_api_auth import is_internal_request_allowed
 
     raw_path = request.url.path or "/"
     has_dotdot = ".." in raw_path.split("/")
@@ -214,16 +213,10 @@ async def auth_middleware(request: Request, call_next):
         or raw_path.startswith(("/static/", "/docs", "/openapi.json", "/api/system/health"))
         or (not raw_path.startswith("/api/") and raw_path.endswith((".html", ".css", ".js", ".ico", ".png", ".svg", ".woff", ".woff2")))
     )
-    if not is_public:
-        if cur_settings.auth_token:
-            auth_header = request.headers.get("Authorization", "")
-            if auth_header != f"Bearer {cur_settings.auth_token}":
-                return JSONResponse(status_code=401, content={"detail": "未授权"})
-        elif not is_internal_request_allowed(request, cur_settings):
-            return JSONResponse(
-                status_code=403,
-                content={"detail": "已启用开放 API 严格隔离，非管理白名单网段禁止无 Token 直连内部接口"},
-            )
+    if not is_public and cur_settings.auth_token:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header != f"Bearer {cur_settings.auth_token}":
+            return JSONResponse(status_code=401, content={"detail": "未授权"})
     return await call_next(request)
 
 

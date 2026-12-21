@@ -465,12 +465,11 @@ def _ip_in_cidrs(host: str, cidrs: tuple[str, ...] | list[str], *, allow_test_ho
 
 def parse_internal_admin_cidrs(settings: Settings | None = None) -> list[str]:
     cfg = settings or get_settings()
-    raw_cidrs = [
+    return [
         c.strip()
-        for c in str(getattr(cfg, "internal_admin_cidrs", "127.0.0.1/32,::1/128") or "").split(",")
+        for c in str(getattr(cfg, "internal_admin_cidrs", "") or "").split(",")
         if c.strip()
     ]
-    return raw_cidrs or ["127.0.0.1/32", "::1/128"]
 
 
 def evaluate_internal_admin_access(
@@ -479,67 +478,29 @@ def evaluate_internal_admin_access(
     *,
     principals: list[OpenApiKeyPrincipal] | None = None,
 ) -> dict[str, Any]:
-    """基于服务端真实 request.client.host 评估首把开放 Key 启用后的内部管理可达性与自锁风险。"""
+    """返回管理面访问状态摘要（v2.6.42 已移除来源 IP 白名单严格隔离与防自锁拦截限制）。"""
     cfg = settings or get_settings()
     host = _extract_client_host(request)
     auth_token_configured = bool(getattr(cfg, "auth_token", None))
-    strict_isolation = bool(getattr(cfg, "open_api_strict_isolation", True))
-    admin_cidrs = parse_internal_admin_cidrs(cfg)
-    client_in_cidrs = _ip_in_cidrs(host, admin_cidrs, allow_test_hosts=True) if host else False
     eff_principals = principals if principals is not None else load_open_api_keys(cfg)
     enabled_count = sum(1 for p in eff_principals if p.enabled)
-
-    suggested_cidr = ""
-    if host:
-        try:
-            ip_obj = ipaddress.ip_address(host.strip())
-            suggested_cidr = f"{ip_obj.compressed}/128" if ip_obj.version == 6 else f"{ip_obj.compressed}/32"
-        except ValueError:
-            suggested_cidr = ""
-
-    would_lockout = (
-        not auth_token_configured
-        and strict_isolation
-        and enabled_count == 0
-        and not client_in_cidrs
-    )
-    if would_lockout:
-        if suggested_cidr:
-            warning_msg = (
-                f"当前来源 {host} 不在管理白名单内。启用后将无法访问系统配置，本次未保存。"
-                f"请先让部署方将 {suggested_cidr} 加入 MF_INTERNAL_ADMIN_CIDRS 并使其生效，或从已授权地址操作。"
-            )
-        else:
-            warning_msg = (
-                f"当前来源 {host or '未知地址'} 无法确认是否在管理白名单内。启用后将无法访问系统配置，本次未保存。"
-                "请先确认部署方的 MF_INTERNAL_ADMIN_CIDRS 配置或配置 MF_AUTH_TOKEN，或从已授权地址操作。"
-            )
-    else:
-        warning_msg = ""
 
     return {
         "client_ip": host,
         "auth_token_configured": auth_token_configured,
-        "strict_isolation": strict_isolation,
-        "internal_admin_cidrs": admin_cidrs,
-        "client_in_admin_cidrs": client_in_cidrs,
+        "strict_isolation": False,
+        "internal_admin_cidrs": [],
+        "client_in_admin_cidrs": True,
         "enabled_key_count": enabled_count,
-        "would_lockout_on_first_enable": would_lockout,
-        "suggested_cidr": suggested_cidr,
-        "warning_message": warning_msg,
+        "would_lockout_on_first_enable": False,
+        "suggested_cidr": "",
+        "warning_message": "",
     }
 
 
 def is_internal_request_allowed(request: Request, settings: Settings | None = None) -> bool:
-    """当开启 Open API 且未配置全局 MF_AUTH_TOKEN 时，校验内部 /api/* 是否允许该来源访问。"""
-    cfg = settings or get_settings()
-    if not getattr(cfg, "open_api_strict_isolation", True):
-        return True
-    if not has_configured_open_api_keys(cfg):
-        return True
-    raw_cidrs = parse_internal_admin_cidrs(cfg)
-    host = _extract_client_host(request)
-    return _ip_in_cidrs(host, raw_cidrs, allow_test_hosts=True)
+    """内部管理路由不再按来源 IP 施加开放 API 严格隔离拦截（如需保护请配置 MF_AUTH_TOKEN 或反代鉴权）。"""
+    return True
 
 
 # ── FastAPI OpenAPI 3.1 Security Schemes 与依赖工厂 ───────────

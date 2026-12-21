@@ -282,10 +282,10 @@ class TestOpenApiV1Suite(unittest.IsolatedAsyncioTestCase):
             ))
             await db.commit()
 
-        # 外部非白名单 IP 直连内部无 Token 接口 -> 403 严格隔离拦截；但访问 /api/open/v1 正常鉴权
+        # v2.6.42 起取消内部接口来源 IP 严格隔离拦截，但 /api/open/v1 仍强制执行单 Key CIDR 白名单与认证
         async with self._client(client_ip="203.0.113.55") as ext_http:
-            r_internal_block = await ext_http.get("/api/tasks/")
-            self.assertEqual(r_internal_block.status_code, 403)
+            r_internal_ok = await ext_http.get("/api/tasks/")
+            self.assertEqual(r_internal_ok.status_code, 200)
 
             r_cidr_deny = await ext_http.get("/api/open/v1/system/overview", headers={"X-API-Key": RAW_KEY_CIDR})
             self.assertEqual(r_cidr_deny.status_code, 403)

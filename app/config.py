@@ -13,7 +13,7 @@ from typing import Any, Callable
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.6.41"
+VERSION = "2.6.42"
 
 _log = logging.getLogger("mediaflow.config")
 
@@ -96,8 +96,9 @@ class Settings(BaseSettings):
     open_api_keys: str = ""
     open_api_keys_file: str = ""
     open_api_docs_enabled: bool = False
-    open_api_strict_isolation: bool = True
-    internal_admin_cidrs: str = "127.0.0.1/32,::1/128"
+    # 以下两项自 v2.6.42 起保留为兼容字段，不再对内部管理接口施加来源 IP 白名单拦截
+    open_api_strict_isolation: bool = False
+    internal_admin_cidrs: str = ""
     open_pt_search_cache_ttl_seconds: int = 1200
     open_pt_search_max_concurrency: int = 2
 

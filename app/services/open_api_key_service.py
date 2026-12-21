@@ -1,4 +1,4 @@
-"""开放 API Key 可视化管理服务（复用现有 JSON 文件、防自锁校验、原子并发安全与脱敏展示）。"""
+"""开放 API Key 可视化管理服务（复用现有 JSON 文件、原子并发安全与脱敏展示）。"""
 
 from __future__ import annotations
 
@@ -302,25 +302,13 @@ def _enforce_anti_lockout_if_needed(
     *,
     target_enables_key: bool,
 ) -> dict[str, Any]:
-    """写锁内合并环境与文件记录，严格判定从 0 把变为 >=1 把启用 Key 时的防自锁门禁。"""
+    """保留兼容入口：v2.6.42 已取消内部来源 IP 白名单与防自锁拦截，直接返回访问上下文。"""
     settings = get_settings()
-    access = evaluate_internal_admin_access(
+    return evaluate_internal_admin_access(
         request,
         settings,
         principals=info["effective_principals"],
     )
-    if target_enables_key and access["would_lockout_on_first_enable"]:
-        raise OpenKeyAdminError(
-            409,
-            "ADMIN_LOCKOUT_RISK",
-            access["warning_message"],
-            extra={
-                "client_ip": access["client_ip"],
-                "internal_admin_cidrs": access["internal_admin_cidrs"],
-                "suggested_cidr": access["suggested_cidr"],
-            },
-        )
-    return access
 
 
 async def list_open_api_keys_admin(
@@ -662,8 +650,8 @@ async def toggle_open_api_key_state(
     updated_p = next((p for p in after_info["effective_principals"] if p.key_id == key_id), None)
     remaining_enabled = sum(1 for p in after_info["effective_principals"] if p.enabled)
     impact_notice = ""
-    if not target_enabled and remaining_enabled == 0 and not settings.auth_token:
-        impact_notice = "已停用最后一把开放 API Key：开放接口 /api/open/v1 将返回 503；未设 MF_AUTH_TOKEN 时内部接口已恢复常规内网放行规则。"
+    if not target_enabled and remaining_enabled == 0:
+        impact_notice = "已停用最后一把开放 API Key：开放接口 /api/open/v1 将返回 503（未启用状态）。"
     elif updated_p and target_enabled and updated_p.expires_at and datetime.now(timezone.utc) >= updated_p.expires_at:
         impact_notice = "该 Key 已超过有效期，虽已标记启用但鉴权仍会返回 401，建议重新签发新 Key。"
 

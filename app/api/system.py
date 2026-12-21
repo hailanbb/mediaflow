@@ -619,7 +619,7 @@ async def get_settings_open_keys(
     request_id: str | None = Query(default=None, description="按创建请求 ID 查验是否已生效（不回显明文）"),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
-    """返回脱敏后的开放 API Key 列表、文件可写性、防自锁预判与可选创建请求查验。"""
+    """返回脱敏后的开放 API Key 列表、文件可写性、访问状态与可选创建请求查验。"""
     from app.services.open_api_key_service import list_open_api_keys_admin
 
     return await list_open_api_keys_admin(request, db=db, request_id=request_id)
@@ -651,7 +651,7 @@ async def patch_settings_open_key_state(
     request: Request,
     payload: dict[str, Any] = Body(default={}),
 ) -> dict[str, Any]:
-    """文件来源开放 API Key 一键启停（从 0 启用首把时复核防自锁条件）。"""
+    """文件来源开放 API Key 一键启停。"""
     from app.services.open_api_key_service import OpenKeyAdminError, toggle_open_api_key_state
 
     try:
@@ -827,7 +827,7 @@ async def get_settings_api_status(
             "mounted": True,
             "mount_path": "/api/open/v1",
             "docs_enabled": bool(getattr(settings, "open_api_docs_enabled", False)),
-            "strict_isolation": bool(getattr(settings, "open_api_strict_isolation", True)),
+            "strict_isolation": False,
             "auth_token_configured": bool(getattr(settings, "auth_token", None)),
             "total_keys": len(eff_keys),
             "enabled_keys": len(enabled_keys),

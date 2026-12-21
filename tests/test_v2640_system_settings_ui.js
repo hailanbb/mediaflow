@@ -321,8 +321,11 @@ vm.runInContext(html.slice(s14Start, s14End) + '\nthis.__getSysCfgState = () => 
   assert.equal(ctx.__getSysCfgState().activeTab, 'open_keys');
   assert.equal(Object.keys(ctx.__getSysCfgState().serviceDrafts).length, 0, '放弃草稿后内存凭据必须立即清空');
 
-  // 5. 开放 API Key 管理：env 只读 vs file 可操作 + 一次性密钥弹窗关闭即销毁
+  // 5. 开放 API Key 管理：无防自锁拦截提醒 + env 只读 vs file 可操作 + 一次性密钥弹窗关闭即销毁
   await new Promise(r => setTimeout(r, 10));
+  const accBarHtml = getEl('sysCfgOpenKeysAccessBar').innerHTML;
+  assert(!accBarHtml.includes('防自锁'), 'v2.6.42 应移除防自锁拦截提醒');
+  assert(!html.includes('id="openKeyCreateLockoutBanner"'), 'v2.6.42 应移除创建弹窗防自锁提醒横幅');
   const okHtml = getEl('sysCfgOpenKeysList').innerHTML;
   assert(okHtml.includes('环境变量只读'));
   assert(okHtml.includes('FileKey'));

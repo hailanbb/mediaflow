@@ -21680,16 +21680,11 @@
 
       const acc = data.access_context || {};
       if (accBar) {
-        const lockoutWarn = (acc.would_lockout_on_first_enable || acc.will_lockout_on_first_key)
-          ? `<div class="p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300">
-              <b>防自锁提醒：</b>${escapeHtml(acc.warning_message || `当前来源 IP (${acc.client_ip || 'unknown'}) 不在内部管理白名单且未设置 MF_AUTH_TOKEN，直接启用首把开放 API Key 会被系统拦截，请先配置 MF_AUTH_TOKEN 或将当前网段加入 MF_INTERNAL_ADMIN_CIDRS。`)}
-            </div>`
-          : `<div class="text-[11px] text-slate-600 dark:text-slate-300">
-              当前访问来源：<code>${escapeHtml(acc.client_ip || 'unknown')}</code> ·
-              内部管理员令牌 (MF_AUTH_TOKEN)：<b>${acc.auth_token_configured ? '已配置' : '未配置'}</b> ·
-              严格隔离模式：<b>${acc.strict_isolation ? '开启' : '关闭'}</b> ·
-              白名单：<code>${escapeHtml((acc.internal_admin_cidrs || []).join(', ') || '无')}</code> ·
-              当前已启用 Key：<b>${acc.enabled_key_count || 0}</b> 把
+        const enabledCnt = Number(acc.enabled_key_count || 0);
+        const statusSummary = `<div class="text-[11px] text-slate-600 dark:text-slate-300">
+              当前已启用 Key：<b>${enabledCnt}</b> 把 ·
+              开放接口 <code>/api/open/v1</code>：<b>${enabledCnt > 0 ? '已启用' : '未启用（503）'}</b> ·
+              内部管理员令牌 (MF_AUTH_TOKEN)：<b>${acc.auth_token_configured ? '已配置' : '未配置'}</b>
             </div>`;
         const reqRecovery = _sysCfgState.openKeyLastRequestId
           ? `<div class="pt-1 flex flex-wrap items-center gap-2 text-[11px]">
@@ -21699,10 +21694,10 @@
           : '';
         accBar.innerHTML = `
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <span class="font-bold text-slate-800 dark:text-slate-100">管理面访问状态与防自锁核验</span>
+            <span class="font-bold text-slate-800 dark:text-slate-100">开放 API 状态</span>
             <span class="font-mono text-[11px] text-slate-500 break-all">存储文件：${escapeHtml(data.file_path || '')}</span>
           </div>
-          ${lockoutWarn}
+          ${statusSummary}
           ${reqRecovery}
         `;
       }
@@ -21793,17 +21788,6 @@
       if (!dlg) return;
       const errBox = document.getElementById('openKeyCreateErrorBox');
       if (errBox) { errBox.classList.add('hidden'); errBox.textContent = ''; }
-      const banner = document.getElementById('openKeyCreateLockoutBanner');
-      const acc = _sysCfgState.openKeysData?.access_context || {};
-      if (banner) {
-        if (acc.would_lockout_on_first_enable || acc.will_lockout_on_first_key) {
-          banner.className = 'p-3 rounded-xl border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300';
-          banner.innerHTML = `<b>高风险防自锁拦截提醒：</b>${escapeHtml(acc.warning_message || `当前访问 IP (${acc.client_ip || ''}) 不在 MF_INTERNAL_ADMIN_CIDRS 且未设置 MF_AUTH_TOKEN，提交后服务端将拒绝创建（409）。`)}`;
-        } else {
-          banner.className = 'p-3 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/60 dark:bg-indigo-950/30 text-indigo-800 dark:text-indigo-200';
-          banner.textContent = `当前来源 (${acc.client_ip || '本机'}) 满足防自锁条件：创建后将立即启用该 Key，且不影响当前管理面访问。`;
-        }
-      }
       if (typeof dlg.showModal === 'function') {
         if (!dlg.open) dlg.showModal();
       } else {
@@ -21947,7 +21931,7 @@
       if (!target) return;
       const enabledCount = keys.filter(k => k.enabled && !k.shadowed).length;
       if (!nextEnabled && enabledCount <= 1 && typeof confirm === 'function') {
-        const ok = confirm('这是当前最后一把已启用的开放 API Key。停用后 /api/open/v1 将返回 503；若未配置 MF_AUTH_TOKEN，内部接口会恢复普通内网放行规则。确认停用吗？');
+        const ok = confirm('这是当前最后一把已启用的开放 API Key。停用后 /api/open/v1 将返回 503（未启用状态），确认停用吗？');
         if (!ok) return;
       }
       try {
@@ -22688,7 +22672,6 @@
     </div>
     <form id="openKeyCreateForm" onsubmit="submitCreateOpenKeyForm(event)" class="flex flex-col flex-1 min-h-0">
       <div class="p-5 overflow-y-auto space-y-4 text-xs flex-1">
-        <div id="openKeyCreateLockoutBanner" role="status" aria-live="polite" class="p-3 rounded-xl border"></div>
         <div id="openKeyCreateErrorBox" role="alert" class="hidden p-3 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300"></div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
