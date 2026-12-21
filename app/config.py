@@ -13,7 +13,7 @@ from typing import Any, Callable
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.6.42"
+VERSION = "2.6.43"
 
 _log = logging.getLogger("mediaflow.config")
 
@@ -91,6 +91,8 @@ class Settings(BaseSettings):
 
     # ── 同一 TMDB ID 多目录复核治理 ────────────────────────
     enable_multi_dir_governance: bool = True
+    # ── 复核清理对象绑定开关（关闭后回退到仅允许查看差异与严格无交换拦截）──
+    clean_object_binding_enabled: bool = True
 
     # ── 外部系统开放 API (/api/open/v1) ─────────────────────
     open_api_keys: str = ""

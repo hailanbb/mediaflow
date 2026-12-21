@@ -8,8 +8,9 @@ import logging
 import os
 import posixpath
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Literal
+from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -35,7 +36,18 @@ from app.services.source_presence import source_entry, record_source_absent
 from app.core import batch_journal, media_plans
 from app.core.season_classifier import get_record_work_context
 from app.core.directory_merge import _directory_inventory_snapshot
-from app.core.review_engine import REVIEW_RULES_VERSION, _strip_cd2_dup_suffix, compare_plan_fingerprints, generate_review_clean_plan
+from app.core.review_engine import (
+    CLEAN_PLAN_SCHEMA_VERSION,
+    MEDIA_REGEX,
+    REVIEW_RULES_VERSION,
+    TMP_DOWNLOAD_REGEX,
+    _strip_cd2_dup_suffix,
+    build_confirmed_clean_snapshot,
+    compare_plan_fingerprints,
+    format_clean_diagnostic_messages,
+    generate_review_clean_plan,
+    verify_confirmed_clean_plan,
+)
 from app.database import get_db
 from app.models.operation import OperationLog
 from app.models.season import SeasonRecord
@@ -4068,9 +4080,35 @@ async def reconcile_archive_season(
     }
 
 
+class CleanCheckRequest(BaseModel):
+    plan_id: str | None = None
+    season_record_id: str | None = None
+    season_record_ids: list[str] = []
+    task_id: str | None = None
+    force_clean: bool = False
+
+
 class CleanupResponse(StatusResponse):
     outcome: str
     warnings: list[str] = []
+    stage: str = ""
+    reason_code: str = ""
+    reason_codes: list[str] = []
+    season_number: int | None = None
+    season_record_id: str = ""
+    show_name: str = ""
+    changes: list[dict[str, Any]] = []
+    deleted_videos: int = 0
+    deleted_companions: int = 0
+    target_missing_count: int = 0
+    failed_count: int = 0
+    remaining_count: int = 0
+    next_action: str = ""
+    diagnostic_id: str = ""
+    source_path: str = ""
+    archive_target_path: str = ""
+    checked_at: str = ""
+    summary_counts: dict[str, int] = {}
 
 
 def _cleanup_error(exc: Exception) -> str:
@@ -4078,26 +4116,431 @@ def _cleanup_error(exc: Exception) -> str:
     return detail[:160]
 
 
+def _is_record_airing_protected(rec: SeasonRecord, work_context: dict[str, Any]) -> bool:
+    """统一预览、只读核对、单季清理与推荐批处理的连载保护口径。"""
+    return bool(
+        work_context.get("airing_protected")
+        or work_context.get("main_category") == "airing"
+        or rec.status == "airing"
+    )
+
+
+def _is_confirmed_clean_plan_valid(confirmed: dict[str, Any] | None) -> bool:
+    return bool(
+        isinstance(confirmed, dict)
+        and confirmed.get("rules_version") == REVIEW_RULES_VERSION
+        and confirmed.get("plan_schema_version") == CLEAN_PLAN_SCHEMA_VERSION
+        and isinstance(confirmed.get("confirmed_objects"), list)
+    )
+
+
+def _record_clean_diagnostic_log(
+    db: AsyncSession,
+    *,
+    rec: SeasonRecord,
+    diagnostic_id: str,
+    stage: str,
+    reason_code: str,
+    reason_codes: list[str],
+    diagnostic_summary: dict[str, Any] | None = None,
+    deleted_videos: int = 0,
+    deleted_companions: int = 0,
+    remaining_count: int = 0,
+    status: str = "blocked",
+) -> None:
+    """将拦截/核对诊断单独写入 OperationLog(action='clean_diagnostic')，严禁输出原始令牌、完整路径或整份文件清单。"""
+    summary = dict(diagnostic_summary or {})
+    sanitized_detail = {
+        "diagnostic_id": diagnostic_id,
+        "task_id": rec.task_id,
+        "season_record_id": rec.id,
+        "show_name": rec.show_name,
+        "season_number": int(rec.season_number or 0),
+        "previewed_at": str(summary.get("previewed_at") or ""),
+        "checked_at": str(summary.get("checked_at") or datetime.now(timezone.utc).isoformat(timespec="seconds")),
+        "rules_version": str(summary.get("rules_version") or REVIEW_RULES_VERSION),
+        "plan_schema_version": summary.get("plan_schema_version", CLEAN_PLAN_SCHEMA_VERSION),
+        "strategy": str(summary.get("strategy") or "consistency_first"),
+        "has_manual_override": bool(summary.get("has_manual_override")),
+        "protection_state": {
+            "was_airing": bool((summary.get("protection_state") or {}).get("was_airing")),
+            "record_status": str((summary.get("protection_state") or {}).get("record_status") or rec.status or ""),
+            "work_category": str((summary.get("protection_state") or {}).get("work_category") or ""),
+        },
+        "stage": stage,
+        "reason_code": reason_code,
+        "reason_codes": list(reason_codes or ([reason_code] if reason_code else [])),
+        "changed_episodes": list(summary.get("changed_episodes") or []),
+        "changed_fields": list(summary.get("changed_fields") or []),
+        "missing_id_count": int(summary.get("missing_id_count") or 0),
+        "duplicate_id_count": int(summary.get("duplicate_id_count") or 0),
+        "missing_modified_count": int(summary.get("missing_modified_count") or 0),
+        "confirmed_keep_count": int(summary.get("confirmed_keep_count") or 0),
+        "confirmed_delete_count": int(summary.get("confirmed_delete_count") or 0),
+        "recomputed_keep_count": int(summary.get("recomputed_keep_count") or 0),
+        "recomputed_delete_count": int(summary.get("recomputed_delete_count") or 0),
+        "deleted_videos": int(deleted_videos),
+        "deleted_companions": int(deleted_companions),
+        "remaining_count": int(remaining_count),
+    }
+    db.add(OperationLog(
+        task_id=rec.task_id,
+        season_record_id=rec.id,
+        action="clean_diagnostic",
+        status=status,
+        detail_json=json.dumps(sanitized_detail, ensure_ascii=False),
+    ))
+    log.info(
+        "清理预检诊断 [%s] %s S%02d stage=%s reason=%s eps=%s fields=%s missing_id=%d dup_id=%d del_v=%d del_c=%d rem=%d",
+        diagnostic_id,
+        rec.show_name,
+        int(rec.season_number or 0),
+        stage,
+        reason_code or "ok",
+        sanitized_detail["changed_episodes"],
+        sanitized_detail["changed_fields"],
+        sanitized_detail["missing_id_count"],
+        sanitized_detail["duplicate_id_count"],
+        deleted_videos,
+        deleted_companions,
+        remaining_count,
+    )
+
+
+async def _precheck_single_clean_record(
+    rec: SeasonRecord,
+    db: AsyncSession,
+    *,
+    cd2: CloudDrive2Client,
+    confirmed: dict[str, Any],
+    force_clean: bool,
+    deleted_history_names: set[str],
+    active_dl_paths: set[str] | None,
+    activity_checked: bool,
+    check_only: bool = False,
+) -> dict[str, Any]:
+    """普通清理与 clean-check 共用的只读预检：严禁在此函数内执行任何删除或成功状态流转。"""
+    diagnostic_id = uuid4().hex[:12]
+    season_path = rec.season_path
+    work_context = await get_record_work_context(db, rec)
+    work_cat = str(work_context.get("main_category") or "")
+    was_airing = _is_record_airing_protected(rec, work_context)
+    checked_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def _blocked(
+        reason_code: str,
+        message: str,
+        *,
+        warnings: list[str] | None = None,
+        reason_codes: list[str] | None = None,
+        changes: list[dict[str, Any]] | None = None,
+        next_action: str = "repreview",
+        summary_counts: dict[str, int] | None = None,
+        diagnostic_summary: dict[str, Any] | None = None,
+        has_io_error: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "ok": False,
+            "has_io_error": has_io_error,
+            "diagnostic_id": diagnostic_id,
+            "was_airing": was_airing,
+            "active_dl_paths": active_dl_paths,
+            "activity_checked": activity_checked,
+            "all_files": [],
+            "plan": None,
+            "response": CleanupResponse(
+                ok=False,
+                outcome="failed" if has_io_error else "skipped",
+                message=message,
+                warnings=list(warnings or ([message] if message else [])),
+                stage="before_delete",
+                reason_code=reason_code,
+                reason_codes=list(reason_codes or ([reason_code] if reason_code else [])),
+                season_number=int(rec.season_number or 0),
+                season_record_id=rec.id,
+                show_name=rec.show_name,
+                changes=list(changes or []),
+                deleted_videos=0,
+                deleted_companions=0,
+                next_action=next_action,
+                diagnostic_id=diagnostic_id,
+                source_path=season_path,
+                archive_target_path=rec.archive_target_path or "",
+                checked_at=checked_at,
+                summary_counts=dict(summary_counts or {}),
+            ),
+            "diagnostic_summary": dict(diagnostic_summary or {
+                "previewed_at": str((confirmed or {}).get("previewed_at") or ""),
+                "checked_at": checked_at,
+                "rules_version": str((confirmed or {}).get("rules_version") or ""),
+                "plan_schema_version": (confirmed or {}).get("plan_schema_version"),
+                "strategy": str((confirmed or {}).get("strategy") or "consistency_first"),
+                "has_manual_override": bool((confirmed or {}).get("has_manual_override")),
+                "protection_state": {"was_airing": was_airing, "work_category": work_cat, "record_status": rec.status},
+            }),
+        }
+
+    if not _is_confirmed_clean_plan_valid(confirmed):
+        return _blocked("plan_expired", f"{rec.show_name} S{rec.season_number:02d} 旧清单已失效或清理规则已更新，请重新预览本季。本次未删除文件。")
+
+    if season_path != confirmed.get("season_path") or confirmed.get("task_id", rec.task_id) != rec.task_id:
+        return _blocked("protection_changed", f"{rec.show_name} S{rec.season_number:02d} 目录或任务范围已变化，请重新预览。本次未删除文件。")
+
+    if was_airing:
+        if not activity_checked:
+            active_dl_paths = await _active_cleanup_paths()
+            activity_checked = True
+        if work_cat != "review" or active_dl_paths is None:
+            return _blocked("protection_changed", f"{rec.show_name} S{rec.season_number:02d} 连载季没有已核实可清理的稳定副本，或未能核对活跃下载，本季已保留。本次未删除文件。")
+
+    block_reason = _duplicate_cleanup_block_reason(rec)
+    if block_reason:
+        return _blocked("protection_changed", f"{rec.show_name} S{rec.season_number:02d}：{block_reason}。本次未删除文件。")
+
+    blocked_group = await find_blocking_group_for_record(
+        db, rec, cd2_client=cd2, operation="clean_check" if check_only else "clean_duplicates"
+    )
+    if blocked_group is not None:
+        if not check_only:
+            await db.commit()
+        return _blocked(
+            "protection_changed",
+            f"{rec.show_name} S{rec.season_number:02d} 存在未确认的{blocked_group.title or '同 ID 多目录组'}（TMDB {blocked_group.tmdb_id}），已暂停自动清理。本次未删除文件。",
+        )
+
+    try:
+        all_files = await cd2.list_files(season_path, force_refresh=True)
+    except Exception as e:
+        return _blocked(
+            "protection_changed",
+            f"{rec.show_name} S{rec.season_number:02d} 列出网盘文件失败: {_cleanup_error(e)}",
+            has_io_error=True,
+        )
+
+    total_eps = rec.total_episodes or len(all_files)
+    binding_enabled = bool(getattr(get_settings(), "clean_object_binding_enabled", True))
+    prot_ctx = {
+        "show_name": rec.show_name,
+        "task_id": rec.task_id,
+        "season_path": season_path,
+        "show_path": rec.show_path,
+        "was_airing": was_airing,
+        "work_category": work_cat,
+        "record_status": rec.status,
+    }
+    v_res = verify_confirmed_clean_plan(
+        confirmed,
+        all_files,
+        season_number=rec.season_number,
+        total_episodes=total_eps,
+        force_clean=force_clean,
+        active_download_paths=active_dl_paths if was_airing else None,
+        verified_deleted_video_names=deleted_history_names,
+        object_binding_enabled=binding_enabled,
+        protection_context=prot_ctx,
+    )
+
+    # 缺必要元数据或 ID 瞬态缺失时，最多做一次有限的只读复查；仍不全则直接返回具体缺项
+    if not v_res["ok"] and v_res.get("retryable_metadata_gap"):
+        try:
+            all_files_retry = await cd2.list_files(season_path, force_refresh=True)
+            v_retry = verify_confirmed_clean_plan(
+                confirmed,
+                all_files_retry,
+                season_number=rec.season_number,
+                total_episodes=total_eps,
+                force_clean=force_clean,
+                active_download_paths=active_dl_paths if was_airing else None,
+                verified_deleted_video_names=deleted_history_names,
+                object_binding_enabled=binding_enabled,
+                protection_context=prot_ctx,
+            )
+            all_files = all_files_retry
+            v_res = v_retry
+        except Exception:
+            pass
+
+    if not v_res["ok"]:
+        return _blocked(
+            v_res["reason_code"],
+            v_res["message"],
+            warnings=v_res["warnings"],
+            reason_codes=v_res["reason_codes"],
+            changes=v_res["changes"],
+            next_action=v_res["next_action"],
+            summary_counts=v_res.get("summary_counts"),
+            diagnostic_summary=v_res.get("diagnostic_summary"),
+        )
+
+    return {
+        "ok": True,
+        "has_io_error": False,
+        "diagnostic_id": diagnostic_id,
+        "was_airing": was_airing,
+        "active_dl_paths": active_dl_paths,
+        "activity_checked": activity_checked,
+        "all_files": all_files,
+        "plan": v_res["verified_plan"],
+        "verification": v_res,
+        "response": CleanupResponse(
+            ok=True,
+            outcome="verified",
+            message=v_res["message"] + ("（检查结果仅反映当前时刻，正式确认时仍会再次核实）" if check_only else ""),
+            warnings=[],
+            stage="check_only",
+            reason_code="",
+            reason_codes=[],
+            season_number=int(rec.season_number or 0),
+            season_record_id=rec.id,
+            show_name=rec.show_name,
+            changes=[],
+            deleted_videos=0,
+            deleted_companions=0,
+            next_action="ready_to_clean",
+            diagnostic_id=diagnostic_id,
+            source_path=season_path,
+            archive_target_path=rec.archive_target_path or "",
+            checked_at=v_res["checked_at"],
+            summary_counts=dict(v_res.get("summary_counts") or {}),
+        ),
+        "diagnostic_summary": dict(v_res.get("diagnostic_summary") or {}),
+    }
+
+
+@router.post("/clean-check", response_model=CleanupResponse)
+async def clean_duplicates_check(
+    body: CleanCheckRequest,
+    db: AsyncSession = Depends(get_db),
+) -> CleanupResponse:
+    """只读复核已确认清理计划与实盘差异 — 严禁执行删除、更新为已清理或放行归档。"""
+    target_ids = list(body.season_record_ids or ([body.season_record_id] if body.season_record_id else []))
+    confirmed = await media_plans.load_plan(db, body.plan_id, "clean_preview")
+    if (
+        not _is_confirmed_clean_plan_valid(confirmed)
+        or (target_ids and target_ids != [confirmed["season_record_id"]])
+        or (body.task_id and body.task_id != confirmed.get("task_id"))
+        or body.force_clean != confirmed["force_clean"]
+    ):
+        return CleanupResponse(
+            ok=False,
+            outcome="skipped",
+            stage="before_delete",
+            reason_code="plan_expired",
+            reason_codes=["plan_expired"],
+            next_action="repreview",
+            message="旧清单已失效或清理规则已更新，请重新预览本季。本次未删除文件。",
+            warnings=["请重新预览本季以生成最新确认清单。"],
+            deleted_videos=0,
+            deleted_companions=0,
+        )
+    rec = await db.get(SeasonRecord, confirmed["season_record_id"])
+    if rec is None:
+        return CleanupResponse(
+            ok=False,
+            outcome="skipped",
+            stage="before_delete",
+            reason_code="plan_expired",
+            reason_codes=["plan_expired"],
+            next_action="repreview",
+            message="未找到匹配的季度记录，请刷新任务后重新预览。本次未删除文件。",
+            deleted_videos=0,
+            deleted_companions=0,
+        )
+    lock = _RECOMMENDED_TASK_LOCKS.setdefault(confirmed["task_id"], asyncio.Lock())
+    if lock.locked():
+        return CleanupResponse(
+            ok=False,
+            outcome="skipped",
+            stage="before_delete",
+            reason_code="protection_changed",
+            reason_codes=["protection_changed"],
+            season_number=int(rec.season_number or 0),
+            season_record_id=rec.id,
+            show_name=rec.show_name,
+            next_action="repreview",
+            message="该任务正在处理，请稍后核对或更新预览。本次未删除文件。",
+            deleted_videos=0,
+            deleted_companions=0,
+        )
+    deleted_history = await _verified_deleted_names(db, [rec.id])
+    cd2 = CloudDrive2Client()
+    async with lock:
+        path_locks = await _acquire_show_locks([confirmed["show_path"]])
+        try:
+            pre = await _precheck_single_clean_record(
+                rec,
+                db,
+                cd2=cd2,
+                confirmed=confirmed,
+                force_clean=body.force_clean,
+                deleted_history_names=deleted_history.get(rec.id, set()),
+                active_dl_paths=None,
+                activity_checked=False,
+                check_only=True,
+            )
+            if not pre["ok"]:
+                _record_clean_diagnostic_log(
+                    db,
+                    rec=rec,
+                    diagnostic_id=pre["diagnostic_id"],
+                    stage="before_delete",
+                    reason_code=pre["response"].reason_code,
+                    reason_codes=pre["response"].reason_codes,
+                    diagnostic_summary=pre.get("diagnostic_summary"),
+                    status="check_blocked",
+                )
+                await db.commit()
+            return pre["response"]
+        finally:
+            await cd2.close()
+            _release_show_locks(path_locks)
+
+
 @router.post("/clean", response_model=CleanupResponse)
 async def clean_duplicates(
     body: _ArchiveRequest,
     db: AsyncSession = Depends(get_db),
 ) -> StatusResponse:
-    """清理重复文件 — 保留最高画质版本，连带清理孤儿伴生文件，自动重新诊断并流转状态。
+    """清理重复文件 — 按已确认对象严格核实后执行清理，连带清理归属核验通过的伴生文件，自动重新诊断并流转状态。
 
     核心安全原则：
     1. 外挂字幕 (.srt, .ass 等) 绝对不删；
     2. 全局资料 (poster.jpg, season.nfo, tvshow.nfo) 绝对不删；
-    3. 清理冗余视频主文件的同时，连带清理该版本的附属单集 .nfo 与截图 .jpg，不留垃圾；
+    3. 清理冗余视频主文件的同时，连带清理经核验仅归属于本次已确认删除视频的单集 .nfo 与截图 .jpg；
     4. 清理完毕自动重新识别集号，若无重复且集全，自动流转至 archive_ready（齐全可归档）；
     5. 级联刷新任务统计 summary_json。
     """
     confirmed = await media_plans.load_plan(db, body.plan_id, "clean_preview")
-    if not confirmed or confirmed.get("rules_version") != REVIEW_RULES_VERSION or body.season_record_ids != [confirmed["season_record_id"]] or body.force_clean != confirmed["force_clean"]:
-        return CleanupResponse(ok=False, outcome="skipped", message="清理计划已变化或过期，请更新预览")
+    if (
+        not _is_confirmed_clean_plan_valid(confirmed)
+        or body.season_record_ids != [confirmed["season_record_id"]]
+        or body.force_clean != confirmed["force_clean"]
+    ):
+        return CleanupResponse(
+            ok=False,
+            outcome="skipped",
+            stage="before_delete",
+            reason_code="plan_expired",
+            reason_codes=["plan_expired"],
+            next_action="repreview",
+            message="清理计划已变化或过期，请更新预览。本次未删除文件。",
+            warnings=["旧清单已失效或清理规则已更新，请重新预览本季。"],
+            deleted_videos=0,
+            deleted_companions=0,
+        )
     lock = _RECOMMENDED_TASK_LOCKS.setdefault(confirmed["task_id"], asyncio.Lock())
     if lock.locked():
-        return CleanupResponse(ok=False, outcome="skipped", message="该任务正在处理，请稍后更新预览")
+        return CleanupResponse(
+            ok=False,
+            outcome="skipped",
+            stage="before_delete",
+            reason_code="protection_changed",
+            reason_codes=["protection_changed"],
+            next_action="repreview",
+            message="该任务正在处理，请稍后更新预览。本次未删除文件。",
+            deleted_videos=0,
+            deleted_companions=0,
+        )
     async with lock:
         path_locks = await _acquire_show_locks([confirmed["show_path"]])
         try:
@@ -4181,86 +4624,127 @@ async def _clean_duplicates_impl(
     cd2 = cd2_client or CloudDrive2Client()
     total_deleted_videos = 0
     total_deleted_orphans = 0
+    total_target_missing = 0
+    total_failed = 0
+    total_remaining = 0
     has_execution_error = False
+    halted_any = False
     errors: list[str] = []
     affected_tasks: set[str] = set()
+    single_blocked_response: CleanupResponse | None = None
+    last_rec: SeasonRecord | None = None
+    last_diagnostic_id = ""
 
     try:
         active_dl_paths = active_dl_paths_override
         activity_checked = activity_checked or active_dl_paths is not None
         for rec in records:
+            last_rec = rec
             season_path = rec.season_path
-            work_context = await get_record_work_context(db, rec)
-            work_cat = work_context.get("main_category", "")
-            was_airing = bool(work_context.get("airing_protected") or work_cat == "airing" or rec.status == "airing")
-            if confirmed and (season_path != confirmed["season_path"] or confirmed.get("task_id", rec.task_id) != rec.task_id):
-                errors.append("本季目录或任务已变化，请更新预览")
-                continue
-            if was_airing:
-                if not activity_checked:
-                    active_dl_paths = await _active_cleanup_paths()
-                    activity_checked = True
-                if work_cat != "review" or active_dl_paths is None:
-                    errors.append(f"{rec.show_name}：连载季没有已核实可清理的稳定副本，或未能核对活跃下载，本季已保留")
-                    continue
-            block_reason = _duplicate_cleanup_block_reason(rec)
-            if block_reason:
-                errors.append(f"{rec.show_name}：{block_reason}")
-                continue
-            blocked_group = await find_blocking_group_for_record(
-                db, rec, cd2_client=cd2, operation="clean_duplicates"
-            )
-            if blocked_group is not None:
-                errors.append(
-                    f"{rec.show_name}: 存在未确认的{blocked_group.title or '同 ID 多目录组'}（TMDB {blocked_group.tmdb_id}），已暂停自动清理"
-                )
-                await db.commit()
-                continue
+            plan_overrides: dict[str, list[str]] | None = None
+            pre_rebound_swapped_eps: list[int] = []
 
-            # 获取该季目录在 CD2 上的实时最新文件（强制刷新缓存）
-            try:
-                all_files = await cd2.list_files(season_path, force_refresh=True)
-            except Exception as e:
-                has_execution_error = True
-                errors.append(f"{rec.show_name} S{rec.season_number:02d}: 列出网盘文件失败: {_cleanup_error(e)}")
-                continue
-
-            # 使用统一内容等价组算法生成复核清理计划（G01-G05, v2.6.25 支持一致版本优先与人工覆盖）
-            total_eps = rec.total_episodes or len(all_files)
-            plan_strategy = (confirmed.get("strategy") if confirmed else None) or body.strategy or "consistency_first"
-            plan_overrides = (
-                confirmed.get("manual_keep_overrides")
-                if confirmed and "manual_keep_overrides" in confirmed
-                else ((body.manual_keep_overrides or {}).get(rec.id) if isinstance(body.manual_keep_overrides, dict) else None)
-            )
-            try:
-                plan = generate_review_clean_plan(
-                    files=all_files,
-                    season_number=rec.season_number,
-                    total_episodes=total_eps,
+            if confirmed is not None:
+                pre = await _precheck_single_clean_record(
+                    rec,
+                    db,
+                    cd2=cd2,
+                    confirmed=confirmed,
                     force_clean=body.force_clean,
-                    active_download_paths=active_dl_paths if was_airing else None,
-                    verified_deleted_video_names=deleted_history.get(rec.id, set()),
-                    strategy=plan_strategy,
-                    manual_keep_overrides=plan_overrides,
+                    deleted_history_names=deleted_history.get(rec.id, set()),
+                    active_dl_paths=active_dl_paths,
+                    activity_checked=activity_checked,
+                    check_only=False,
                 )
-            except ValueError as ov_err:
-                errors.append(f"{rec.show_name} S{rec.season_number:02d}: {ov_err}")
-                continue
-
-            # G24: 执行前局部复核文件变化，若预览后新增或变化了视频文件导致范围扩大则阻断并要求重新预览
-            if confirmed and _clean_selection(plan) != _clean_selection(confirmed):
-                errors.append(f"{rec.show_name}：须保留或删除的文件已变化，请更新预览")
-                continue
-            expected_fps = confirmed.get("file_fingerprints") if confirmed else body.expected_fingerprints
-            if expected_fps:
-                planned_del_set = {d.get("path", "") for d in (plan.get("to_delete") or []) if d.get("path")}
-                fp_diff = compare_plan_fingerprints(expected_fps, all_files, planned_del_set)
-                if fp_diff.get("needs_repreview"):
-                    errors.append(
-                        f"{rec.show_name} S{rec.season_number:02d}: 预览后检测到目录文件发生变化（新增/变动视频 {len(fp_diff['added_videos']) + len(fp_diff['modified_videos'])} 个），已拦截执行，请先更新预览后再确认"
+                active_dl_paths = pre["active_dl_paths"]
+                activity_checked = pre["activity_checked"]
+                was_airing = pre["was_airing"]
+                last_diagnostic_id = pre["diagnostic_id"]
+                if not pre["ok"]:
+                    if pre["has_io_error"]:
+                        has_execution_error = True
+                    resp_obj: CleanupResponse = pre["response"]
+                    _record_clean_diagnostic_log(
+                        db,
+                        rec=rec,
+                        diagnostic_id=pre["diagnostic_id"],
+                        stage=resp_obj.stage or "before_delete",
+                        reason_code=resp_obj.reason_code,
+                        reason_codes=resp_obj.reason_codes,
+                        diagnostic_summary=pre.get("diagnostic_summary"),
+                        status="blocked",
                     )
+                    errors.append(resp_obj.message)
+                    if len(records) == 1:
+                        single_blocked_response = resp_obj
                     continue
+                all_files = pre["all_files"]
+                plan = pre["plan"]
+                plan_overrides = confirmed.get("manual_keep_overrides") or None
+                pre_rebound_swapped_eps = list((pre.get("verification") or {}).get("swapped_episodes") or [])
+            else:
+                work_context = await get_record_work_context(db, rec)
+                work_cat = work_context.get("main_category", "")
+                was_airing = _is_record_airing_protected(rec, work_context)
+                if was_airing:
+                    if not activity_checked:
+                        active_dl_paths = await _active_cleanup_paths()
+                        activity_checked = True
+                    if work_cat != "review" or active_dl_paths is None:
+                        errors.append(f"{rec.show_name}：连载季没有已核实可清理的稳定副本，或未能核对活跃下载，本季已保留")
+                        continue
+                block_reason = _duplicate_cleanup_block_reason(rec)
+                if block_reason:
+                    errors.append(f"{rec.show_name}：{block_reason}")
+                    continue
+                blocked_group = await find_blocking_group_for_record(
+                    db, rec, cd2_client=cd2, operation="clean_duplicates"
+                )
+                if blocked_group is not None:
+                    errors.append(
+                        f"{rec.show_name}: 存在未确认的{blocked_group.title or '同 ID 多目录组'}（TMDB {blocked_group.tmdb_id}），已暂停自动清理"
+                    )
+                    await db.commit()
+                    continue
+
+                # 获取该季目录在 CD2 上的实时最新文件（强制刷新缓存）
+                try:
+                    all_files = await cd2.list_files(season_path, force_refresh=True)
+                except Exception as e:
+                    has_execution_error = True
+                    errors.append(f"{rec.show_name} S{rec.season_number:02d}: 列出网盘文件失败: {_cleanup_error(e)}")
+                    continue
+
+                total_eps = rec.total_episodes or len(all_files)
+                plan_strategy = body.strategy or "consistency_first"
+                plan_overrides = (
+                    (body.manual_keep_overrides or {}).get(rec.id)
+                    if isinstance(body.manual_keep_overrides, dict)
+                    else None
+                )
+                try:
+                    plan = generate_review_clean_plan(
+                        files=all_files,
+                        season_number=rec.season_number,
+                        total_episodes=total_eps,
+                        force_clean=body.force_clean,
+                        active_download_paths=active_dl_paths if was_airing else None,
+                        verified_deleted_video_names=deleted_history.get(rec.id, set()),
+                        strategy=plan_strategy,
+                        manual_keep_overrides=plan_overrides,
+                    )
+                except ValueError as ov_err:
+                    errors.append(f"{rec.show_name} S{rec.season_number:02d}: {ov_err}")
+                    continue
+
+                if body.expected_fingerprints:
+                    planned_del_set = {d.get("path", "") for d in (plan.get("to_delete") or []) if d.get("path")}
+                    fp_diff = compare_plan_fingerprints(body.expected_fingerprints, all_files, planned_del_set)
+                    if fp_diff.get("needs_repreview"):
+                        errors.append(
+                            f"{rec.show_name} S{rec.season_number:02d}: 预览后检测到目录文件发生变化（新增/变动视频 {len(fp_diff['added_videos']) + len(fp_diff['modified_videos'])} 个），已拦截执行，请先更新预览后再确认"
+                        )
+                        continue
 
             # G26 & v2.6.25 V15: 若无可清理副本（或外部已手动清理），必须基于实时 all_files 完整重解析集号再重判状态，严禁沿用旧 recognized_episodes_json
             if not plan.get("can_clean") and (plan.get("all_distinct_retained") or (plan.get("status") == "clean_done" and not plan.get("unparsed_videos") and not plan.get("preserved_subdirs") and not plan.get("deferred_files"))):
@@ -4343,94 +4827,203 @@ async def _clean_duplicates_impl(
                 log.info("剧季 %s S%02d 无需清理文件 (%s)", rec.show_name, rec.season_number, v_note)
                 continue
 
-            # 依方案第一阶段：先处理待删视频，再处理仅属于已确认删除视频的伴生文件
+            # 依方案第一阶段：先处理待删视频，再处理仅属于本次已确认删除视频的伴生文件
+            from collections import Counter as _Counter
+            from app.core.auxiliary_inventory import is_ignorable_junk_or_scrape_temp as _is_ignorable_temp
+
             video_items = [it for it in to_delete if is_video_file(it.get("name", ""))]
             orphan_items = [it for it in to_delete if not is_video_file(it.get("name", ""))]
 
             deleted_video_paths: list[str] = []
+            deleted_video_ids: set[str] = set()
             deleted_files_this_season: list[str] = []
+            deleted_id_by_planned_path: dict[str, str] = {}
+            target_missing_items: list[str] = []
             failed_items: list[str] = []
+            remaining_items: list[str] = []
+            halted_mid_execution = False
 
-            original_files = {f.get("path"): f for f in all_files}
+            original_files = {str(f.get("path") or ""): f for f in all_files if not f.get("isDirectory")}
+            base_counts = _Counter(_strip_cd2_dup_suffix(p) for p in original_files)
+            volatile_base_groups: set[str] = {bk for bk, cnt in base_counts.items() if cnt > 1}
+            if pre_rebound_swapped_eps:
+                for it in to_delete:
+                    volatile_base_groups.add(_strip_cd2_dup_suffix(str(it.get("path") or "")))
+            planned_keep_ids: set[str] = {
+                str(k.get("file_id") or (original_files.get(str(k.get("path") or "")) or {}).get("id") or "")
+                for k in (plan.get("to_keep") or [])
+                if (k.get("file_id") or (original_files.get(str(k.get("path") or "")) or {}).get("id"))
+            }
+            initial_temp_paths: set[str] = {
+                str(f.get("path") or "")
+                for f in all_files
+                if not f.get("isDirectory")
+                and TMP_DOWNLOAD_REGEX.search(str(f.get("name") or ""))
+                and not _is_ignorable_temp(str(f.get("name") or ""))
+            }
             mutated_name_groups: set[str] = set()
+            norm_season_dir = season_path.rstrip("/")
 
-            async def delete_planned_file(planned_path: str) -> None:
+            async def delete_planned_file(item_entry: dict[str, Any]) -> tuple[str, str, str, bool]:
+                """返回 (status, actual_path, detail, is_dir_instability)。
+
+                status 仅允许: 'deleted'（收到明确成功回执）| 'target_missing'（目标已不在，绝不计为成功）| 'failed'（失败或未知）。
+                所有易变同名组在首次删除前及每次同组变更后均重新读取并核验 ID、最新路径、属性与保留对象仍在。
+                """
+                planned_path = str(item_entry.get("path") or "")
                 group_key = _strip_cd2_dup_suffix(planned_path)
+                original = original_files.get(planned_path) or {}
+                file_id = str(item_entry.get("file_id") or original.get("id") or "")
                 actual_path = planned_path
-                if group_key in mutated_name_groups:
-                    original = original_files.get(planned_path) or {}
-                    file_id = str(original.get("id") or "")
+
+                if group_key in volatile_base_groups or group_key in mutated_name_groups:
                     if not file_id:
-                        raise RuntimeError("同名序号可能收缩，缺少稳定文件 ID，需更新预览后处理剩余项")
+                        return ("failed", planned_path, "同名组缺少稳定文件 ID，已停止删除，需更新预览", True)
                     current = await cd2.list_files(season_path, force_refresh=True)
-                    matching = next((f for f in current if str(f.get("id") or "") == file_id), None)
-                    if matching is None:
-                        return  # 该稳定 ID 已不在目录中，不能按旧路径删除其他文件。
-                    if int(matching.get("size") or 0) != int(original.get("size") or 0):
-                        raise RuntimeError("同名文件内容已变化，需更新预览")
-                    actual_path = matching["path"]
+                    curr_non_dir = [f for f in current if not f.get("isDirectory")]
+                    curr_id_cnt = _Counter(str(f.get("id") or "") for f in curr_non_dir if str(f.get("id") or ""))
+                    if any(cnt > 1 for cnt in curr_id_cnt.values()):
+                        return ("failed", planned_path, "删除前复核发现重复文件 ID，已停止剩余删除", True)
+                    for cf in curr_non_dir:
+                        cf_name = str(cf.get("name") or "")
+                        cf_path = str(cf.get("path") or "")
+                        if TMP_DOWNLOAD_REGEX.search(cf_name) and not _is_ignorable_temp(cf_name) and cf_path not in initial_temp_paths:
+                            return ("failed", planned_path, "删除前复核检测到并发写入临时文件，已停止剩余删除", True)
+                        if MEDIA_REGEX.search(cf_name) and int(cf.get("size") or 0) <= 0:
+                            return ("failed", planned_path, "删除前复核检测到 0 字节写入中视频，已停止剩余删除", True)
+                    curr_ids_now = set(curr_id_cnt.keys())
+                    if planned_keep_ids and not planned_keep_ids.issubset(curr_ids_now):
+                        return ("failed", planned_path, "删除前复核发现计划保留对象已不在目录中，已停止剩余删除", True)
+                    if file_id in planned_keep_ids:
+                        return ("failed", planned_path, "目标对象属于计划保留项，已熔断禁止删除", True)
+
+                    matches = [f for f in curr_non_dir if str(f.get("id") or "") == file_id]
+                    if not matches:
+                        return ("target_missing", planned_path, "目标稳定 ID 已不在目录中（未计为本次删除）", False)
+                    if len(matches) > 1:
+                        return ("failed", planned_path, "同名组检测到重复稳定 ID，已停止删除", True)
+                    matching = matches[0]
+                    orig_size = int(original.get("size") if "size" in original else (item_entry.get("size") or 0))
+                    orig_mod = str(original.get("modified") or item_entry.get("modified") or "")
+                    if int(matching.get("size") or 0) != orig_size:
+                        return ("failed", planned_path, "同名文件内容大小已变化，已停止删除，需更新预览", True)
+                    if orig_mod and str(matching.get("modified") or "") != orig_mod:
+                        return ("failed", planned_path, "同名文件修改时间已变化，已停止删除，需更新预览", True)
+                    actual_path = str(matching.get("path") or "")
+                    if not actual_path or posixpath.dirname(actual_path.rstrip("/")) != norm_season_dir:
+                        return ("failed", actual_path or planned_path, "目标路径不在当前季目录范围内，已停止删除", True)
+
                 mutated_name_groups.add(group_key)
                 receipt = await cd2.delete_file(actual_path)
                 if not isinstance(receipt, dict) or not receipt.get("success"):
-                    raise RuntimeError("网盘未确认删除")
+                    return ("failed", actual_path, "网盘未确认删除", False)
+                return ("deleted", actual_path, "", False)
 
             # 1. 优先按顺序执行主视频删除
             for item in video_items:
                 fpath = item["path"]
                 fname = item["name"]
+                fid = str(item.get("file_id") or (original_files.get(fpath) or {}).get("id") or "")
+                if halted_mid_execution:
+                    remaining_items.append(fpath)
+                    continue
                 try:
-                    await delete_planned_file(fpath)
+                    del_status, actual_del_path, del_detail, is_instability = await delete_planned_file(item)
+                except Exception as de:
+                    del_status, actual_del_path, del_detail, is_instability = ("failed", fpath, _cleanup_error(de), False)
+
+                if del_status == "deleted":
                     deleted_video_paths.append(fpath)
+                    if fid:
+                        deleted_video_ids.add(fid)
+                        deleted_id_by_planned_path[fpath] = fid
                     deleted_files_this_season.append(fpath)
                     total_deleted_videos += 1
                     log.info("已安全清理冗余视频: %s (%s)", fname, item.get("reason", ""))
-                except Exception as de:
+                elif del_status == "target_missing":
+                    target_missing_items.append(fpath)
+                    errors.append(f"视频 {fname} 已不在目录中（未计为本次删除，关联附件已保留）")
+                    if deleted_files_this_season:
+                        halted_mid_execution = True
+                        halted_any = True
+                else:
                     has_execution_error = True
                     failed_items.append(fpath)
-                    errors.append(f"删除视频 {fname} 失败: {_cleanup_error(de)}")
+                    errors.append(f"删除视频 {fname} 失败: {del_detail}")
+                    if is_instability:
+                        halted_mid_execution = True
+                        halted_any = True
 
-            # 提取成功删除视频的词干名 (stem)，伴生文件必须严格依附于已确认删除的主文件
-            deleted_video_stems = {posixpath.splitext(posixpath.basename(p))[0] for p in deleted_video_paths}
-
-            # 2. 安全删除仅属于已确认删除视频的伴生文件，主视频删除失败严格保留附件
+            # 2. 仅删除归属本次已确认删除主视频（或已核验历史删除回执）的伴生文件；主视频未确认删除或目标已不在时严格保留附件
             for item in orphan_items:
                 fpath = item["path"]
                 fname = item["name"]
+                fid = str(item.get("file_id") or (original_files.get(fpath) or {}).get("id") or "")
+                if halted_mid_execution:
+                    remaining_items.append(fpath)
+                    continue
                 parent_path = item.get("parent_video_path")
-                if not ((parent_path and parent_path in deleted_video_paths)
-                        or (not parent_path and item.get("historical_parent"))):
+                parent_vid_id = str(item.get("parent_video_id") or "")
+                parent_confirmed = (
+                    (bool(parent_vid_id) and parent_vid_id in deleted_video_ids)
+                    or (bool(parent_path) and parent_path in deleted_video_paths)
+                    or (not parent_path and not parent_vid_id and bool(item.get("historical_parent")))
+                )
+                if not parent_confirmed:
                     failed_items.append(fpath)
                     errors.append(f"伴生文件 {fname} 的主视频尚未确认删除")
                     continue
                 try:
-                    await delete_planned_file(fpath)
+                    del_status, actual_del_path, del_detail, is_instability = await delete_planned_file(item)
+                except Exception as de:
+                    del_status, actual_del_path, del_detail, is_instability = ("failed", fpath, _cleanup_error(de), False)
+
+                if del_status == "deleted":
+                    if fid:
+                        deleted_id_by_planned_path[fpath] = fid
                     deleted_files_this_season.append(fpath)
                     total_deleted_orphans += 1
                     log.info("已安全清理伴生文件: %s", fname)
-                except Exception as de:
+                elif del_status == "target_missing":
+                    target_missing_items.append(fpath)
+                    errors.append(f"伴生文件 {fname} 已不在目录中（未计为本次删除）")
+                    if deleted_files_this_season:
+                        halted_mid_execution = True
+                        halted_any = True
+                else:
                     has_execution_error = True
                     failed_items.append(fpath)
-                    errors.append(f"删除伴生文件 {fname} 失败: {_cleanup_error(de)}")
+                    errors.append(f"删除伴生文件 {fname} 失败: {del_detail}")
+                    if is_instability:
+                        halted_mid_execution = True
+                        halted_any = True
 
-            # 3. 若有实际删除发生，仅强读一次真实目录用于双向实物核验与状态诊断
+            total_target_missing += len(target_missing_items)
+            total_failed += len(failed_items)
+            total_remaining += len(remaining_items)
+
+            # 3. 若有实际删除发生，强读实盘目录做双向实物核验与状态诊断
             if deleted_files_this_season:
                 affected_tasks.add(rec.task_id)
                 try:
                     fresh_files = await cd2.list_files(season_path, force_refresh=True)
-                    fresh_paths = {f.get("path") for f in fresh_files}
+                    fresh_by_path = {str(f.get("path") or ""): f for f in fresh_files if not f.get("isDirectory")}
+                    fresh_paths = set(fresh_by_path.keys())
+                    orig_by_path = {str(f.get("path") or ""): f for f in all_files if not f.get("isDirectory")}
                     orig_id_by_path = {
-                        str(f.get("path") or ""): str(f.get("id") or "")
-                        for f in all_files
-                        if not f.get("isDirectory") and f.get("id")
+                        p: str(f.get("id") or "")
+                        for p, f in orig_by_path.items()
+                        if f.get("id")
                     }
-                    fresh_ids = {
-                        str(f.get("id") or "")
+                    fresh_by_id = {
+                        str(f.get("id") or ""): f
                         for f in fresh_files
                         if not f.get("isDirectory") and f.get("id")
                     }
+                    fresh_ids = set(fresh_by_id.keys())
                     use_id_verify = bool(orig_id_by_path) and (bool(fresh_ids) or not fresh_files)
 
-                    # 双向核验：待删文件确已不在网盘，计划保留文件依然完整（支持 CD2 删除同名文件后 (1) 后缀自动收缩场景）
+                    # 双向核验：待删对象确已不在网盘，计划保留对象依然完整且大小未变（支持 CD2 删除同名文件后 (1) 后缀自动收缩）
                     phantom_files = [
                         p for p in deleted_files_this_season
                         if (
@@ -4439,16 +5032,27 @@ async def _clean_duplicates_impl(
                             else (p in fresh_paths)
                         )
                     ]
-                    missing_keep = [
-                        k["path"] for k in plan.get("to_keep", [])
-                        if (
-                            (orig_id_by_path[k["path"]] not in fresh_ids)
-                            if (use_id_verify and k.get("path") in orig_id_by_path)
-                            else (k.get("path") not in fresh_paths)
-                        )
-                    ]
+                    missing_keep: list[str] = []
+                    for k in plan.get("to_keep", []):
+                        kp = str(k.get("path") or "")
+                        kid = str(k.get("file_id") or orig_id_by_path.get(kp) or "")
+                        orig_k_size = int((orig_by_path.get(kp) or {}).get("size") or k.get("size") or 0)
+                        if use_id_verify and kid:
+                            fk = fresh_by_id.get(kid)
+                            if fk is None or (orig_k_size > 0 and int(fk.get("size") or 0) != orig_k_size):
+                                missing_keep.append(kp)
+                        else:
+                            fk = fresh_by_path.get(kp)
+                            if fk is None or (orig_k_size > 0 and int(fk.get("size") or 0) != orig_k_size):
+                                missing_keep.append(kp)
 
-                    verification_passed = (len(phantom_files) == 0 and len(missing_keep) == 0 and len(failed_items) == 0)
+                    verification_passed = (
+                        len(phantom_files) == 0
+                        and len(missing_keep) == 0
+                        and len(failed_items) == 0
+                        and len(target_missing_items) == 0
+                        and len(remaining_items) == 0
+                    )
 
                     # 复用初检正片过滤口径，基于实物重新诊断
                     fresh_parsed = [
@@ -4482,6 +5086,23 @@ async def _clean_duplicates_impl(
                         total_episodes=rec.total_episodes or len(fresh_files),
                         active_download_paths=active_dl_paths if was_airing else None,
                     )
+                    # 若用户明确手工保留了某组多份副本，且其余删除项均已核验通过，不应误判本轮失败；但仍保持 fresh_duplicates 让该季留在 review_needed
+                    manual_retained_multi = False
+                    if post_plan.get("can_clean") and plan_overrides:
+                        try:
+                            post_plan_manual = generate_review_clean_plan(
+                                verified_deleted_video_names=historical_names,
+                                files=fresh_files,
+                                season_number=rec.season_number,
+                                total_episodes=rec.total_episodes or len(fresh_files),
+                                active_download_paths=active_dl_paths if was_airing else None,
+                                strategy=plan.get("strategy", "consistency_first"),
+                                manual_keep_overrides=plan_overrides,
+                            )
+                            manual_retained_multi = not post_plan_manual.get("can_clean")
+                        except ValueError:
+                            manual_retained_multi = False
+
                     if post_plan.get("can_clean"):
                         ep_cnt = Counter(all_fresh_eps)
                         fresh_duplicates = sorted([n for n, c in ep_cnt.items() if c > 1])
@@ -4513,14 +5134,13 @@ async def _clean_duplicates_impl(
                             "note": post_plan.get("distinct_retention_note") or "多内容版本均已保留",
                         }
 
-                    if post_plan.get("can_clean"):
+                    if post_plan.get("can_clean") and not manual_retained_multi:
                         verification_passed = False
                         errors.append(f"{rec.show_name}：核验后仍有推荐清理项，请更新预览")
                     if not verification_passed and not errors:
                         errors.append(f"{rec.show_name}：清理后实物核验未通过")
                     if verification_passed:
                         if was_airing:
-                            # G02: 连载季清理稳定副本后必须返回连载留源，绝不越级归档
                             new_status = "airing"
                             new_detail = f"已清理 {len(deleted_video_paths)} 个稳定重复副本，保全连载期其余内容，已返回「连载留源」"
                         else:
@@ -4534,9 +5154,12 @@ async def _clean_duplicates_impl(
                             )
                             if (ev_after.get("tmdb_order_evidence") or {}).get("explanation") and new_status == "review_needed":
                                 new_detail = str(ev_after["tmdb_order_evidence"]["explanation"])
+                            if manual_retained_multi and fresh_duplicates:
+                                new_status = "review_needed"
+                                new_detail = f"已按人工选择完成本轮清理，第 {','.join(map(str, fresh_duplicates[:6]))} 集保留多版本继续留在待复核"
                         p_ev = ev_after.get("period_evidence") or {}
                         period_status = p_ev.get("source_status") or (rec.status if rec.status.startswith("period_") else "")
-                        if not was_airing and period_status in ("period_ready", "period_missing", "period_review"):
+                        if not was_airing and not manual_retained_multi and period_status in ("period_ready", "period_missing", "period_review"):
                             from app.core.segments import diagnose_periods
                             period_result = diagnose_periods(
                                 fresh_files, rec.season_number, p_ev.get("mapping") or {}, p_ev.get("ordinals") or {},
@@ -4550,7 +5173,7 @@ async def _clean_duplicates_impl(
                                 new_detail = "稳定副本已核验清理，沿用已确认的期段覆盖结论"
                                 fresh_recognized = json.loads(rec.recognized_episodes_json or "[]")
                                 fresh_missing = json.loads(rec.missing_episodes_json or "[]")
-                        if rec.status == "archive_check" and not was_airing:
+                        if rec.status == "archive_check" and not was_airing and not manual_retained_multi:
                             new_status = "archive_check"
                             new_detail = f"本季稳定副本已清理；{rec.status_detail or '归档端覆盖仍需核验'}"
                         op_status = "completed"
@@ -4558,13 +5181,29 @@ async def _clean_duplicates_impl(
                         new_status = "review_needed"
                         issue_desc = []
                         if phantom_files:
-                            issue_desc.append(f"{len(phantom_files)}个已删文件仍残留")
+                            issue_desc.append(f"{len(phantom_files)} 个已删文件仍残留")
                         if missing_keep:
-                            issue_desc.append(f"{len(missing_keep)}个保留文件缺失")
+                            issue_desc.append(f"{len(missing_keep)} 个保留文件缺失或变化")
+                        if target_missing_items:
+                            issue_desc.append(f"{len(target_missing_items)} 个目标已不在目录中")
                         if failed_items:
                             issue_desc.append(f"{len(failed_items)} 个文件未确认删除或已保留")
-                        new_detail = f"清理待核实: {', '.join(issue_desc)}"
+                        if remaining_items:
+                            issue_desc.append(f"{len(remaining_items)} 个剩余项未开始")
+                        new_detail = f"部分执行待核实: {', '.join(issue_desc)}"
                         op_status = "partial_success"
+                        _record_clean_diagnostic_log(
+                            db,
+                            rec=rec,
+                            diagnostic_id=last_diagnostic_id or uuid4().hex[:12],
+                            stage="during_delete" if halted_mid_execution else "after_delete",
+                            reason_code="object_changed",
+                            reason_codes=["object_changed"],
+                            deleted_videos=len(deleted_video_paths),
+                            deleted_companions=len(deleted_files_this_season) - len(deleted_video_paths),
+                            remaining_count=len(remaining_items),
+                            status="partial_halted",
+                        )
 
                     rec.local_episode_count = len(regular_fresh)
                     rec.recognized_episodes_json = json.dumps(fresh_recognized)
@@ -4586,9 +5225,15 @@ async def _clean_duplicates_impl(
                             "plan_id": plan.get("plan_id"),
                             "strategy": plan.get("strategy", "consistency_first"),
                             "manual_override_groups": plan.get("manual_override_groups") or [],
+                            "has_manual_override": bool(plan.get("has_manual_override") or plan.get("manual_override_groups")),
+                            "bound_from_confirmed_plan": bool(plan.get("bound_from_confirmed_plan")),
                             "version_note": plan["version_note"],
                             "deleted_paths": deleted_files_this_season,
+                            "deleted_videos": len(deleted_video_paths),
+                            "deleted_companions": len(deleted_files_this_season) - len(deleted_video_paths),
+                            "target_missing_paths": target_missing_items,
                             "failed_paths": failed_items,
+                            "remaining_paths": remaining_items,
                             "verification_passed": verification_passed,
                             "next_status": new_status,
                         }, ensure_ascii=False),
@@ -4620,21 +5265,61 @@ async def _clean_duplicates_impl(
         if owns_cd2:
             await cd2.close()
 
+    if single_blocked_response is not None and total_deleted_videos == 0 and total_deleted_orphans == 0:
+        return single_blocked_response
+
     is_ok = not errors
 
     if is_ok:
         outcome, label = "completed", "核对完成"
+        stage_out = "completed"
+        next_action_out = ""
     elif total_deleted_videos or total_deleted_orphans:
         outcome, label = "partial", "部分执行，仍需核对"
+        stage_out = "during_delete" if halted_any else "after_delete"
+        next_action_out = "reconcile_remaining"
     elif has_execution_error:
         outcome, label = "failed", "清理未确认成功"
+        stage_out = "during_delete"
+        next_action_out = "repreview"
     else:
         outcome, label = "skipped", "本次暂缓"
-    msg = f"{label}。删除回执涉及 {total_deleted_videos} 个视频、{total_deleted_orphans} 个伴生文件"
+        stage_out = "before_delete"
+        next_action_out = "repreview"
+
+    if outcome == "partial":
+        parts = [f"已确认删除 {total_deleted_videos} 个视频、{total_deleted_orphans} 个伴生文件"]
+        if total_target_missing:
+            parts.append(f"{total_target_missing} 项已不在目录中")
+        if total_failed:
+            parts.append(f"{total_failed} 项失败或未收到回执")
+        if total_remaining:
+            parts.append(f"{total_remaining} 项未开始")
+        msg = f"{label}。{'，'.join(parts)}"
+    else:
+        msg = f"{label}。删除回执涉及 {total_deleted_videos} 个视频、{total_deleted_orphans} 个伴生文件"
     if errors:
         msg += f"，遇到 {len(errors)} 项提醒: {'; '.join(errors[:2])}"
 
-    return CleanupResponse(ok=is_ok, outcome=outcome, message=msg, warnings=errors)
+    return CleanupResponse(
+        ok=is_ok,
+        outcome=outcome,
+        message=msg,
+        warnings=errors,
+        stage=stage_out,
+        season_number=int(last_rec.season_number) if (last_rec is not None and len(records) == 1) else None,
+        season_record_id=last_rec.id if (last_rec is not None and len(records) == 1) else "",
+        show_name=last_rec.show_name if (last_rec is not None and len(records) == 1) else "",
+        deleted_videos=total_deleted_videos,
+        deleted_companions=total_deleted_orphans,
+        target_missing_count=total_target_missing,
+        failed_count=total_failed,
+        remaining_count=total_remaining,
+        next_action=next_action_out,
+        diagnostic_id=last_diagnostic_id,
+        source_path=last_rec.season_path if (last_rec is not None and len(records) == 1) else "",
+        archive_target_path=(last_rec.archive_target_path or "") if (last_rec is not None and len(records) == 1) else "",
+    )
 
 
 # ---------- 试跑预览与源端冗余清理 ----------
@@ -4650,6 +5335,7 @@ class CleanPreviewItem(BaseModel):
     to_delete: list[dict]
     plan_id: str = ""
     rules_version: str = REVIEW_RULES_VERSION
+    plan_schema_version: int = CLEAN_PLAN_SCHEMA_VERSION
     strategy: str = "consistency_first"
     season_consensus_summary: str = ""
     decision_groups: list[dict[str, Any]] = []
@@ -4663,6 +5349,16 @@ class CleanPreviewItem(BaseModel):
     all_distinct_retained: bool = False
     distinct_retention_note: str = ""
     is_airing: bool = False
+    total_episodes: int = 0
+    recognized_count: int = 0
+    duplicate_group_count: int = 0
+    to_delete_video_count: int = 0
+    to_delete_companion_count: int = 0
+    source_path: str = ""
+    archive_target_path: str = ""
+    identity_unverified: bool = False
+    identity_issues: list[dict[str, Any]] = []
+    reason_code: str = ""
 
 
 class CleanPreviewResponse(BaseModel):
@@ -4699,7 +5395,7 @@ async def clean_duplicates_preview(
         for rec in records:
             season_path = rec.season_path
             work_context = contexts.get(rec.id, {})
-            was_airing = bool(work_context.get("airing_protected") or work_context.get("main_category") == "airing")
+            was_airing = _is_record_airing_protected(rec, work_context)
             if was_airing and not activity_checked:
                 active_dl_paths = await _active_cleanup_paths()
                 activity_checked = True
@@ -4709,7 +5405,9 @@ async def clean_duplicates_preview(
             if blocked:
                 previews.append(CleanPreviewItem(season_record_id=rec.id, show_name=rec.show_name,
                     season_number=rec.season_number, can_clean=False, reason=blocked,
-                    version_note="", to_keep=[], to_delete=[], is_airing=was_airing))
+                    version_note="", to_keep=[], to_delete=[], is_airing=was_airing,
+                    total_episodes=int(rec.total_episodes or 0), source_path=season_path,
+                    archive_target_path=rec.archive_target_path or "", reason_code="protection_changed"))
                 continue
             try:
                 all_files = await cd2.list_files(season_path, force_refresh=True)
@@ -4760,6 +5458,7 @@ async def clean_duplicates_preview(
                 continue
             already_resolved = bool(
                 not plan.get("can_clean")
+                and not plan.get("identity_unverified")
                 and plan.get("status") == "clean_done"
                 and not plan.get("unparsed_videos")
                 and not plan.get("preserved_subdirs")
@@ -4771,15 +5470,44 @@ async def clean_duplicates_preview(
                 if already_resolved
                 else ""
             )
-            token = media_plans.new_plan_id()
-            pending_plans.append((token, rec.task_id, {
-                "task_id": rec.task_id, "season_record_id": rec.id, "season_path": season_path,
-                "show_path": rec.show_path, "force_clean": body.force_clean, "rules_version": REVIEW_RULES_VERSION,
-                "strategy": plan.get("strategy", "consistency_first"),
-                "manual_keep_overrides": rec_overrides or {},
-                "file_fingerprints": plan.get("file_fingerprints") or {},
-                "to_keep": plan.get("to_keep") or [], "to_delete": plan.get("to_delete") or [],
-            }))
+            to_del_list = list(plan.get("to_delete", []))
+            to_keep_list = list(plan.get("to_keep", []))
+            del_video_cnt = sum(1 for d in to_del_list if is_video_file(str(d.get("name") or "")))
+            del_comp_cnt = len(to_del_list) - del_video_cnt
+            recog_ep_set = {
+                int(e)
+                for k in to_keep_list
+                if k.get("content_kind", "regular") == "regular"
+                for e in (k.get("episodes") or ([k["episode"]] if isinstance(k.get("episode"), int) else []))
+                if isinstance(e, int) and e > 0
+            }
+            previewed_at_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            token = ""
+            if not plan.get("identity_unverified"):
+                token = media_plans.new_plan_id()
+                snapshot = build_confirmed_clean_snapshot(
+                    plan,
+                    task_id=rec.task_id,
+                    season_record_id=rec.id,
+                    show_name=rec.show_name,
+                    season_number=rec.season_number,
+                    show_path=rec.show_path,
+                    season_path=season_path,
+                    total_episodes=total_eps,
+                    total_episodes_basis="record" if rec.total_episodes else "file_count",
+                    force_clean=body.force_clean,
+                    manual_keep_overrides=rec_overrides or {},
+                    protection_state={
+                        "was_airing": bool(was_airing),
+                        "work_category": str(work_context.get("main_category") or ""),
+                        "record_status": str(rec.status or ""),
+                        "has_active_downloads": bool(active_dl_paths),
+                        "active_download_checked": bool(activity_checked),
+                        "deferred_count": len(plan.get("deferred_files") or []),
+                    },
+                    previewed_at=previewed_at_utc,
+                )
+                pending_plans.append((token, rec.task_id, snapshot))
             previews.append(CleanPreviewItem(
                 season_record_id=rec.id,
                 show_name=rec.show_name,
@@ -4787,10 +5515,11 @@ async def clean_duplicates_preview(
                 can_clean=bool(plan.get("can_clean", False)),
                 reason=str(plan.get("reason", "")),
                 version_note=str(plan.get("version_note", "")),
-                to_keep=list(plan.get("to_keep", [])),
-                to_delete=list(plan.get("to_delete", [])),
+                to_keep=to_keep_list,
+                to_delete=to_del_list,
                 plan_id=token,
                 rules_version=str(plan.get("rules_version", REVIEW_RULES_VERSION)),
+                plan_schema_version=CLEAN_PLAN_SCHEMA_VERSION,
                 strategy=str(plan.get("strategy", "consistency_first")),
                 season_consensus_summary=str(plan.get("season_consensus_summary", "")),
                 decision_groups=list(plan.get("decision_groups") or []),
@@ -4804,6 +5533,16 @@ async def clean_duplicates_preview(
                 all_distinct_retained=bool(plan.get("all_distinct_retained", False)),
                 distinct_retention_note=str(plan.get("distinct_retention_note", "")),
                 is_airing=was_airing,
+                total_episodes=int(rec.total_episodes or 0),
+                recognized_count=len(recog_ep_set),
+                duplicate_group_count=len(plan.get("decision_groups") or []),
+                to_delete_video_count=del_video_cnt,
+                to_delete_companion_count=del_comp_cnt,
+                source_path=season_path,
+                archive_target_path=rec.archive_target_path or "",
+                identity_unverified=bool(plan.get("identity_unverified", False)),
+                identity_issues=list(plan.get("identity_issues") or []),
+                reason_code=str(plan.get("reason_code") or ""),
             ))
     finally:
         await cd2.close()
@@ -6563,35 +7302,60 @@ async def build_recommended_batch_plan(
                     "reason": err_msg or "未知错误",
                 })
                 continue
-            if c_plan.get("can_clean") or c_plan.get("all_distinct_retained") or (c_plan.get("status") == "clean_done" and not c_plan.get("unparsed_videos") and not c_plan.get("preserved_subdirs") and not c_plan.get("deferred_files")):
+            if c_plan.get("can_clean") or c_plan.get("all_distinct_retained") or (not c_plan.get("identity_unverified") and c_plan.get("status") == "clean_done" and not c_plan.get("unparsed_videos") and not c_plan.get("preserved_subdirs") and not c_plan.get("deferred_files")):
                 to_del = c_plan.get("to_delete") or []
                 to_keep = c_plan.get("to_keep") or []
+                row_obj = row_by_id.get(rec_id)
+                s_num = int(w.get("season_number") or 1)
+                tot_ep = int(w.get("total_episodes") or (row_obj.total_episodes if row_obj else 0) or len(c_plan.get("file_fingerprints") or {}))
+                was_airing_item = bool(w.get("airing_protected") or (row_obj and row_obj.status == "airing"))
+                snap = build_confirmed_clean_snapshot(
+                    c_plan,
+                    task_id=body.task_id,
+                    season_record_id=rec_id,
+                    show_name=w.get("show_name") or "",
+                    season_number=s_num,
+                    show_path=(row_obj.show_path if row_obj else posixpath.dirname(w.get("season_path") or "")),
+                    season_path=w.get("season_path") or "",
+                    total_episodes=tot_ep,
+                    total_episodes_basis="record" if (w.get("total_episodes") or (row_obj and row_obj.total_episodes)) else "file_count",
+                    force_clean=False,
+                    manual_keep_overrides={},
+                    protection_state={
+                        "was_airing": was_airing_item,
+                        "work_category": str(w.get("main_category") or "review"),
+                        "record_status": str(row_obj.status if row_obj else ""),
+                        "deferred_count": len(c_plan.get("deferred_files") or []),
+                    },
+                    previewed_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                )
                 clean_items.append({
-                    "season_record_id": rec_id,
-                    "show_name": w.get("show_name") or "",
-                    "season_number": int(w.get("season_number") or 1),
-                    "season_path": w.get("season_path") or "",
-                    "airing_protected": bool(w.get("airing_protected")),
+                    **snap,
+                    "airing_protected": was_airing_item,
                     "plan_id": c_plan.get("plan_id") or "",
-                    "rules_version": c_plan.get("rules_version") or REVIEW_RULES_VERSION,
                     "can_clean": bool(c_plan.get("can_clean")),
                     "all_distinct_retained": bool(c_plan.get("all_distinct_retained")),
                     "distinct_retention_note": str(c_plan.get("distinct_retention_note") or ""),
                     "version_note": str(c_plan.get("version_note") or ""),
-                    "to_delete": to_del,
-                    "to_keep": to_keep,
                     "delete_count": len(to_del),
                     "keep_count": len(to_keep),
                     "reclaimable_bytes": int(c_plan.get("reclaimable_bytes") or 0),
-                    "file_fingerprints": c_plan.get("file_fingerprints") or {},
                     "predicted_next_category": w.get("predicted_next_category") or "",
                     "predicted_next_label": w.get("predicted_next_category_label") or "",
                 })
             else:
-                skipped_items.append({"kind": "clean_duplicates", "season_record_id": rec_id,
+                skipped_items.append({
+                    "kind": "clean_duplicates",
+                    "season_record_id": rec_id,
                     "title": f"{w.get('show_name')} S{int(w.get('season_number') or 1):02d}",
                     "reason": c_plan.get("reason") or "尚无可安全执行的清理动作",
-                    "reason_type": "deferred" if c_plan.get("deferred_files") else "inventory_blocked"})
+                    "reason_code": str(c_plan.get("reason_code") or ""),
+                    "reason_type": (
+                        "identity_unverified"
+                        if c_plan.get("identity_unverified")
+                        else ("deferred" if c_plan.get("deferred_files") else "inventory_blocked")
+                    ),
+                })
 
         # 2B. 扫描并清理任务内各活动剧集根与季目录下的历史遗留「合并保留」冗余刮削目录 (v2.5.85)
         if include_clean:
@@ -6729,6 +7493,7 @@ async def build_recommended_batch_plan(
         "plan_id": plan_id,
         "mode": mode,
         "rules_version": REVIEW_RULES_VERSION,
+        "plan_schema_version": CLEAN_PLAN_SCHEMA_VERSION,
         "task_id": body.task_id,
         "created_at": datetime.now().isoformat(),
         "counts": {
@@ -6762,6 +7527,7 @@ async def build_recommended_batch_plan(
         "plan_id": plan_id,
         "mode": mode,
         "rules_version": REVIEW_RULES_VERSION,
+        "plan_schema_version": CLEAN_PLAN_SCHEMA_VERSION,
         "task_id": body.task_id,
         "created_at": plan_payload["created_at"],
         "counts": plan_payload["counts"],
@@ -6870,12 +7636,28 @@ async def _run_recommended_batch_plan_locked(
             except Exception:
                 pass
 
+    loaded_from_journal = body.plan_id not in _RECOMMENDED_BATCH_PLANS
     plan = _RECOMMENDED_BATCH_PLANS.get(body.plan_id) or batch_journal.load(body.plan_id)
     if not plan or plan.get("task_id") != body.task_id:
         raise HTTPException(status_code=404, detail="未找到匹配且有效的批量推荐处理计划，请重新生成预览")
 
-    if plan.get("rules_version") and plan["rules_version"] != REVIEW_RULES_VERSION:
-        return {"ok": False, "needs_repreview": True, "message": "处理规则已更新，请重新生成本批次预览；旧版计划不会继续执行"}
+    has_legacy_clean_items = any(
+        (c.get("file_fingerprints") or c.get("to_delete") or c.get("to_keep") or c.get("plan_id"))
+        and not _is_confirmed_clean_plan_valid(c)
+        for c in (plan.get("clean_items") or [])
+    )
+    if (
+        (plan.get("rules_version") and plan["rules_version"] != REVIEW_RULES_VERSION)
+        or (plan.get("plan_schema_version") is not None and plan.get("plan_schema_version") != CLEAN_PLAN_SCHEMA_VERSION)
+        or (loaded_from_journal and not plan.get("inflight_step") and (plan.get("rules_version") != REVIEW_RULES_VERSION or plan.get("plan_schema_version") != CLEAN_PLAN_SCHEMA_VERSION))
+        or has_legacy_clean_items
+    ):
+        return {
+            "ok": False,
+            "needs_repreview": True,
+            "reason_code": "plan_expired",
+            "message": "处理规则或计划结构已更新，请重新生成本批次预览；旧版计划不会继续执行",
+        }
     _RECOMMENDED_BATCH_PLANS[body.plan_id] = plan
     if plan.get("inflight_step") or plan.get("requires_repreview"):
         return {"ok": False, "needs_repreview": True, "message": "上次执行在文件操作中中断，请更新剩余项预览，先对账再继续"}
@@ -6887,39 +7669,87 @@ async def _run_recommended_batch_plan_locked(
     legacy_hebing_items = plan.get("legacy_hebing_items") or []
     total_steps = len(merge_items) + len(clean_items) + len(redundant_items) + len(legacy_hebing_items)
 
-    # G24: 并发对所有待删清理项做局部文件指纹复核（Semaphore=10），发现真正新增或变化视频则阻断并提示重新预览
+    # G24: 并发对所有待删清理项执行与单季完全一致的只读对象对齐与差异诊断（Semaphore=10）
     pending_clean_checks = [
         c_item for c_item in clean_items
         if step_receipts.get(f"clean:{c_item['season_record_id']}", {}).get("status") != "completed"
-        and (c_item.get("file_fingerprints") or {})
+        and (c_item.get("confirmed_objects") is not None or (c_item.get("file_fingerprints") or {}))
     ]
-    _emit("fingerprint_check", f"正在并发校验 {len(pending_clean_checks)} 个待清理目录文件指纹...", 0, total_steps)
+    _emit("fingerprint_check", f"正在并发校验 {len(pending_clean_checks)} 个待清理目录对象一致性...", 0, total_steps)
 
     cd2_check = CloudDrive2Client()
     changed_seasons: list[dict[str, Any]] = []
     sem = asyncio.Semaphore(10)
+    batch_deleted_history = await _verified_deleted_names(db, [c["season_record_id"] for c in pending_clean_checks])
+    binding_enabled = bool(getattr(get_settings(), "clean_object_binding_enabled", True))
 
     async def _check_one_fp(c_item: dict[str, Any]) -> dict[str, Any] | None:
-        saved_fps = c_item.get("file_fingerprints") or {}
         async with sem:
             try:
                 curr_files = await asyncio.wait_for(
                     cd2_check.list_files(c_item["season_path"], force_refresh=True),
                     timeout=15.0,
                 )
-                del_paths = {d.get("path", "") for d in (c_item.get("to_delete") or []) if d.get("path")}
-                diff = compare_plan_fingerprints(saved_fps, curr_files, del_paths)
-                if diff.get("needs_repreview"):
-                    return {
-                        "season_record_id": c_item["season_record_id"],
-                        "show_name": c_item["show_name"],
-                        "season_number": c_item["season_number"],
-                        "added_videos": diff["added_videos"],
-                        "modified_videos": diff["modified_videos"],
-                        "modified_details": diff.get("modified_details", {}),
-                    }
+                if _is_confirmed_clean_plan_valid(c_item):
+                    s_num = int(c_item.get("season_number") or 1)
+                    tot_ep = int(c_item.get("total_episodes") or len(curr_files))
+                    v_res = verify_confirmed_clean_plan(
+                        c_item,
+                        curr_files,
+                        season_number=s_num,
+                        total_episodes=tot_ep,
+                        force_clean=bool(c_item.get("force_clean")),
+                        verified_deleted_video_names=batch_deleted_history.get(c_item["season_record_id"], set()),
+                        object_binding_enabled=binding_enabled,
+                        protection_context={"show_name": c_item.get("show_name") or "", "season_path": c_item.get("season_path") or ""},
+                    )
+                    if not v_res["ok"] and v_res.get("retryable_metadata_gap"):
+                        try:
+                            curr_retry = await asyncio.wait_for(
+                                cd2_check.list_files(c_item["season_path"], force_refresh=True),
+                                timeout=15.0,
+                            )
+                            v_res = verify_confirmed_clean_plan(
+                                c_item,
+                                curr_retry,
+                                season_number=s_num,
+                                total_episodes=tot_ep,
+                                force_clean=bool(c_item.get("force_clean")),
+                                verified_deleted_video_names=batch_deleted_history.get(c_item["season_record_id"], set()),
+                                object_binding_enabled=binding_enabled,
+                                protection_context={"show_name": c_item.get("show_name") or "", "season_path": c_item.get("season_path") or ""},
+                            )
+                        except Exception:
+                            pass
+                    if not v_res["ok"]:
+                        return {
+                            "season_record_id": c_item["season_record_id"],
+                            "show_name": c_item["show_name"],
+                            "season_number": c_item["season_number"],
+                            "reason_code": v_res["reason_code"],
+                            "reason_codes": v_res["reason_codes"],
+                            "message": v_res["message"],
+                            "warnings": v_res["warnings"],
+                            "changes": v_res["changes"],
+                            "added_videos": [ch["current_name"] for ch in v_res["changes"] if "added" in (ch.get("changed_fields") or [])],
+                            "modified_videos": [ch["current_name"] or ch["confirmed_name"] for ch in v_res["changes"] if ch.get("kind") == "video" and "added" not in (ch.get("changed_fields") or [])],
+                        }
+                else:
+                    saved_fps = c_item.get("file_fingerprints") or {}
+                    del_paths = {d.get("path", "") for d in (c_item.get("to_delete") or []) if d.get("path")}
+                    diff = compare_plan_fingerprints(saved_fps, curr_files, del_paths)
+                    if diff.get("needs_repreview"):
+                        return {
+                            "season_record_id": c_item["season_record_id"],
+                            "show_name": c_item["show_name"],
+                            "season_number": c_item["season_number"],
+                            "reason_code": "object_changed",
+                            "added_videos": diff["added_videos"],
+                            "modified_videos": diff["modified_videos"],
+                            "modified_details": diff.get("modified_details", {}),
+                        }
             except Exception as exc:
-                return {"season_record_id": c_item["season_record_id"], "show_name": c_item["show_name"], "season_number": c_item["season_number"], "error": f"文件指纹读取失败: {type(exc).__name__}", "added_videos": [], "modified_videos": []}
+                return {"season_record_id": c_item["season_record_id"], "show_name": c_item["show_name"], "season_number": c_item["season_number"], "reason_code": "protection_changed", "error": f"文件指纹读取失败: {type(exc).__name__}", "added_videos": [], "modified_videos": []}
         return None
 
     try:

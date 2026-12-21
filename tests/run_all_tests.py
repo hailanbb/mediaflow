@@ -21,6 +21,8 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.43 待复核清理确定性排序、对象对齐、16组主测试/128组合、clean-check与写前核验后端验收", "cmd": [sys.executable, "tests/test_v2643_review_clean_stability.py"], "type": "python"},
+    {"name": "v2.6.43 待复核清理单季标题、快选竞态防护、只读差异核对与诚实部分回执前端验收", "cmd": ["node", "tests/test_v2643_review_clean_ui.js"], "type": "node"},
     {"name": "v2.6.40 系统配置中心、网盘实盘治理下线、防自锁与接口状态全链路后端验收", "cmd": [sys.executable, "tests/test_v2640_system_settings_and_decommission.py"], "type": "python"},
     {"name": "v2.6.40 系统配置中心无障碍交互、草稿防落盘与定时器停启前端验收", "cmd": ["node", "tests/test_v2640_system_settings_ui.js"], "type": "node"},
     {"name": "v2.6.39 外部系统开放 API (OpenAPI 3.1 / data-meta / 黑盒异常工单 / PT站脱敏检索与裁决) 全链路验收", "cmd": [sys.executable, "tests/test_v2639_open_api_v1.py"], "type": "python"},

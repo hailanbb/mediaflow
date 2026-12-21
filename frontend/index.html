@@ -2416,16 +2416,25 @@
         <span id="cleanPreviewStatusLive" role="status" aria-live="polite" class="text-[11px] text-slate-500 dark:text-slate-400"></span>
       </fieldset>
 
-      <div class="space-y-3 overflow-y-auto pr-1 flex-1 text-xs" id="cleanPreviewBody">
-        <!-- 动态生成预览内容 -->
+      <div class="space-y-3 overflow-y-auto pr-1 flex-1 text-xs">
+        <div id="cleanPreviewDiffPanel" role="status" aria-live="polite" class="hidden space-y-2"></div>
+        <div class="space-y-3" id="cleanPreviewBody">
+          <!-- 动态生成预览内容 -->
+        </div>
       </div>
 
-      <div class="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-        <button type="button" onclick="closeModal('cleanPreviewModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">关闭</button>
-        <button type="button" id="cleanPreviewConfirmBtn" onclick="confirmCleanFromPreview()" class="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm">
-          <i class="fa-solid fa-broom text-xs" aria-hidden="true"></i>
-          <span>按此计划执行清理</span>
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+        <button type="button" id="cleanPreviewCheckBtn" onclick="checkCleanPlanDiffFromPreview()" disabled class="px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-slate-700 disabled:opacity-40 text-indigo-700 dark:text-indigo-300 text-xs font-semibold flex items-center gap-1.5">
+          <i class="fa-solid fa-magnifying-glass-chart text-xs" aria-hidden="true"></i>
+          <span>仅核对差异</span>
         </button>
+        <div class="flex justify-end gap-2">
+          <button type="button" onclick="closeModal('cleanPreviewModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">关闭</button>
+          <button type="button" id="cleanPreviewConfirmBtn" onclick="confirmCleanFromPreview()" class="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm">
+            <i class="fa-solid fa-broom text-xs" aria-hidden="true"></i>
+            <span>按此计划执行清理</span>
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -9377,9 +9386,10 @@
     let currentActionRecordId = null;
 
 
-    // ── 10.1 复核清理试跑预览（v2.6.25 支持一致版本优先、手工修改保留项与零副本状态同步） ──
+    // ── 10.1 复核清理试跑预览（v2.6.25 一致优先/手工干预 + v2.6.43 竞态防护、只读差异核对与逐集诊断） ──
     let cleanPreviewSequence = 0;
     let confirmedCleanPlan = null;
+    let cleanPreviewSubmitting = false;
     let cleanPreviewContext = {
       ids: [],
       title: '',
@@ -9387,6 +9397,9 @@
       strategy: 'consistency_first',
       manualOverrides: {},
       debounceTimer: null,
+      selectionVersion: 0,
+      lastPreviewsById: {},
+      lastDiffById: {},
     };
 
     function formatCleanBytes(bytes) {
@@ -9403,21 +9416,177 @@
       if (el) el.textContent = msg || '';
     }
 
+    function clearCleanPreviewDiffPanel() {
+      const panel = document.getElementById('cleanPreviewDiffPanel');
+      if (panel) {
+        panel.innerHTML = '';
+        if (panel.classList && typeof panel.classList.add === 'function') {
+          panel.classList.add('hidden');
+        }
+      }
+    }
+
+    function invalidateCleanPreviewDraft(statusMsg = '') {
+      // 勾选或切换策略当下立即废弃旧请求序号与旧确认计划，杜绝晚到旧响应重新激活提交按钮
+      ++cleanPreviewSequence;
+      confirmedCleanPlan = null;
+      if (cleanPreviewContext) {
+        cleanPreviewContext.selectionVersion = (cleanPreviewContext.selectionVersion || 0) + 1;
+        if (cleanPreviewContext.debounceTimer) {
+          clearTimeout(cleanPreviewContext.debounceTimer);
+          cleanPreviewContext.debounceTimer = null;
+        }
+      }
+      const confirmBtn = document.getElementById('cleanPreviewConfirmBtn');
+      const checkBtn = document.getElementById('cleanPreviewCheckBtn');
+      if (confirmBtn) confirmBtn.disabled = true;
+      if (checkBtn) checkBtn.disabled = true;
+      clearCleanPreviewDiffPanel();
+      if (statusMsg) setCleanPreviewLiveStatus(statusMsg);
+    }
+
+    function renderCleanPathLinksHtml(sourcePath, archivePath) {
+      const src = String(sourcePath || '').trim();
+      const arc = String(archivePath || '').trim();
+      if (!src && !arc) return '';
+      const escAttr = typeof escapeJsAttr === 'function' ? escapeJsAttr : (s => String(s ?? '').replace(/'/g, "\\'"));
+      const renderEntry = (pathVal, label) => {
+        if (!pathVal) return '';
+        const jump = (typeof renderCd2DirJumpBtn === 'function')
+          ? renderCd2DirJumpBtn(pathVal, label, `打开${label}目录：${pathVal}`)
+          : '';
+        const copyBtn = `<button type="button" onclick="copyCd2PathText('${escAttr(pathVal)}', this)" class="px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 text-[10px] font-medium" title="复制完整路径：${escapeHtml(pathVal)}">复制${escapeHtml(label)}路径</button>`;
+        if (jump) return `<span class="inline-flex items-center gap-1">${jump}${copyBtn}</span>`;
+        return `<span class="inline-flex items-center gap-1 text-[10px] text-slate-500 dark:text-slate-400"><span class="font-semibold">${escapeHtml(label)}</span>${copyBtn}</span>`;
+      };
+      const parts = [renderEntry(src, '源端'), renderEntry(arc, '归档目标')].filter(Boolean);
+      if (!parts.length) return '';
+      return `<div class="flex flex-wrap items-center gap-2 text-[11px]">${parts.join('')}</div>`;
+    }
+
+    function renderCleanDiffReportHtml(res, itemMeta = null, opts = null) {
+      const escAttr = typeof escapeJsAttr === 'function' ? escapeJsAttr : (s => String(s ?? '').replace(/'/g, "\\'"));
+      const inModal = Boolean(opts && opts.inModal);
+      const recId = String((res && res.season_record_id) || (itemMeta && itemMeta.id) || '');
+      const showName = String((res && res.show_name) || (itemMeta && itemMeta.showName) || (itemMeta && itemMeta.name) || '当前剧季');
+      const sNum = Number((res && res.season_number) || (itemMeta && itemMeta.seasonNumber) || 0);
+      const sTag = sNum > 0 ? `S${String(sNum).padStart(2, '0')}` : '';
+      const delV = Number((res && res.deleted_videos) || 0);
+      const delC = Number((res && res.deleted_companions) || 0);
+      const srcPath = String((res && res.source_path) || (itemMeta && itemMeta.sourcePath) || '');
+      const arcPath = String((res && res.archive_target_path) || (itemMeta && itemMeta.archiveTargetPath) || '');
+      const pathLinks = renderCleanPathLinksHtml(srcPath, arcPath);
+
+      // 1. 只读核对通过（无差异）
+      if (res && res.ok && res.outcome === 'verified') {
+        const sc = res.summary_counts || {};
+        return `
+          <div class="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 space-y-1.5 text-xs">
+            <div class="font-bold text-emerald-800 dark:text-emerald-200 flex items-center justify-between flex-wrap gap-1">
+              <span>✓ ${escapeHtml(showName)} ${escapeHtml(sTag)} · 当前实盘稳定（本次未执行删除）</span>
+              <span class="text-[11px] font-normal">保留 ${Number(sc.confirmed_keep || 0)} 项 · 待删 ${Number(sc.confirmed_delete || 0)} 项</span>
+            </div>
+            <div class="text-emerald-700 dark:text-emerald-300">${escapeHtml(res.message || '实盘对象与已确认清单一致。正式确认时仍会再次核实。')}</div>
+            ${pathLinks}
+          </div>`;
+      }
+
+      // 2. 部分执行（严禁描述成“未删除”，必须展示真实已完成与剩余统计）
+      const isPartial = Boolean((res && res.outcome === 'partial') || (delV + delC > 0 && !(res && res.ok)));
+      if (isPartial) {
+        const missCnt = Number((res && res.target_missing_count) || 0);
+        const failCnt = Number((res && res.failed_count) || 0);
+        const remCnt = Number((res && res.remaining_count) || 0);
+        return `
+          <div class="p-3 rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 space-y-2 text-xs">
+            <div class="font-bold text-amber-900 dark:text-amber-200">
+              ${escapeHtml(showName)} ${escapeHtml(sTag)} · 部分执行，仍需核对剩余文件
+            </div>
+            <div class="flex flex-wrap gap-2 text-[11px] text-slate-700 dark:text-slate-200">
+              <span class="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 font-semibold">已确认删除：${delV} 视频 / ${delC} 伴生</span>
+              ${missCnt > 0 ? `<span class="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200">目标已不在：${missCnt}</span>` : ''}
+              ${failCnt > 0 ? `<span class="px-2 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-200">未收到回执/失败：${failCnt}</span>` : ''}
+              ${remCnt > 0 ? `<span class="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200">未开始：${remCnt}</span>` : ''}
+            </div>
+            <div class="text-slate-700 dark:text-slate-300">${escapeHtml((res && res.message) || '写入过程发现变化或失败，已停止剩余项，请先核对剩余文件后再生成新清单。')}</div>
+            <div class="flex flex-wrap items-center gap-2 pt-1">
+              ${recId ? `<button type="button" onclick="reopenCleanPreviewAfterDiff('${escAttr(recId)}', false)" class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold">核对剩余文件</button>` : ''}
+              ${pathLinks}
+            </div>
+          </div>`;
+      }
+
+      // 3. 删除前拦截（确认零写入时明确提示“本次未删除文件”，并默认仅展开有差异的集）
+      const changes = Array.isArray(res && res.changes) ? res.changes : [];
+      const epGroups = new Map();
+      for (const ch of changes) {
+        const key = String(ch.episode_label || '本季');
+        if (!epGroups.has(key)) epGroups.set(key, []);
+        epGroups.get(key).push(ch);
+      }
+      const roleBadge = (role) => {
+        if (role === 'keep') return '<span class="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 font-semibold">保留</span>';
+        if (role === 'delete') return '<span class="px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-900/50 text-red-700 dark:text-red-300 font-semibold">待删除</span>';
+        return '<span class="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300">不在清单</span>';
+      };
+      const diffGroupsHtml = Array.from(epGroups.entries()).map(([epLbl, rows]) => `
+        <details open class="rounded-lg border border-amber-200 dark:border-amber-800/70 bg-white/90 dark:bg-slate-900/70 p-2 space-y-1.5">
+          <summary class="cursor-pointer font-semibold text-slate-800 dark:text-slate-100">
+            ${escapeHtml(epLbl)} · ${rows.length} 项差异需要核对
+          </summary>
+          <div class="space-y-1.5 pt-1">
+            ${rows.map(ch => `
+              <div class="p-2 rounded border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50 space-y-1 text-[11px]">
+                <div class="flex flex-wrap items-center justify-between gap-1">
+                  <span class="font-semibold text-slate-800 dark:text-slate-100">${ch.kind === 'companion' ? '单集伴生' : '视频'} · ${escapeHtml(ch.object_label || '')}${ch.file_id_short && ch.file_id_short !== ch.object_label ? ` (${escapeHtml(ch.file_id_short)})` : ''}</span>
+                  <span class="text-amber-700 dark:text-amber-300 font-medium">${escapeHtml(ch.detail || '')}</span>
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 font-mono text-[10px]">
+                  <div class="p-1.5 rounded bg-white dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-700">
+                    <div class="flex items-center gap-1.5 mb-0.5 font-sans"><span class="text-slate-500">刚才确认：</span>${roleBadge(ch.confirmed_role)}</div>
+                    <div class="break-all text-slate-700 dark:text-slate-200">${escapeHtml(ch.confirmed_name || '—')}</div>
+                    <div class="text-slate-500 mt-0.5">${ch.confirmed_size != null ? escapeHtml(formatCleanBytes(ch.confirmed_size)) : '—'}${ch.confirmed_modified ? ` · ${escapeHtml(ch.confirmed_modified)}` : ''}${ch.confirmed_parent_name ? ` · 属主 ${escapeHtml(ch.confirmed_parent_name)}` : ''}</div>
+                  </div>
+                  <div class="p-1.5 rounded bg-white dark:bg-slate-900/70 border border-amber-200/80 dark:border-amber-800/60">
+                    <div class="flex items-center gap-1.5 mb-0.5 font-sans"><span class="text-slate-500">当前复核：</span>${roleBadge(ch.recomputed_role)}</div>
+                    <div class="break-all text-slate-700 dark:text-slate-200">${escapeHtml(ch.current_name || '—')}</div>
+                    <div class="text-slate-500 mt-0.5">${ch.current_size != null ? escapeHtml(formatCleanBytes(ch.current_size)) : '—'}${ch.current_modified ? ` · ${escapeHtml(ch.current_modified)}` : ''}${ch.current_parent_name ? ` · 属主 ${escapeHtml(ch.current_parent_name)}` : ''}</div>
+                  </div>
+                </div>
+              </div>
+            `).join('')}
+          </div>
+        </details>
+      `).join('');
+
+      const headlineTail = epGroups.size > 0 ? ` · ${sTag || '本季'} 有 ${epGroups.size} 组选择需要核对` : '';
+      return `
+        <div class="p-3 rounded-xl bg-rose-50/80 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800/80 space-y-2 text-xs">
+          <div class="font-bold text-rose-900 dark:text-rose-200">
+            本次未删除文件 · ${escapeHtml(showName)} ${escapeHtml(sTag)}${escapeHtml(headlineTail)}
+          </div>
+          <div class="text-slate-700 dark:text-slate-200">${escapeHtml((res && res.message) || '实盘清单已变化，本次未执行删除。')}</div>
+          ${diffGroupsHtml}
+          <div class="flex flex-wrap items-center gap-2 pt-1">
+            ${recId ? `<button type="button" onclick="reopenCleanPreviewAfterDiff('${escAttr(recId)}', true)" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold">重新预览</button>` : ''}
+            ${inModal ? `<button type="button" onclick="closeModal('cleanPreviewModal')" class="px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-medium">暂不处理</button>` : ''}
+            ${pathLinks}
+          </div>
+        </div>`;
+    }
+
     function onCleanStrategyChange(strategy) {
       const next = strategy === 'quality_first' ? 'quality_first' : 'consistency_first';
       cleanPreviewContext.strategy = next;
       cleanPreviewContext.manualOverrides = {};
-      setCleanPreviewLiveStatus('已切换策略，正在重新生成确认清单…');
+      invalidateCleanPreviewDraft('已切换策略，正在重新生成确认清单…');
       if (cleanPreviewContext.ids.length) {
         fetchAndRenderCleanPreview(false);
       }
     }
 
     function scheduleCleanOverrideRefresh() {
-      const confirmBtn = document.getElementById('cleanPreviewConfirmBtn');
-      if (confirmBtn) confirmBtn.disabled = true;
-      setCleanPreviewLiveStatus('已调整保留选择，正在重新核算伴生清单…');
-      if (cleanPreviewContext.debounceTimer) clearTimeout(cleanPreviewContext.debounceTimer);
+      invalidateCleanPreviewDraft('已调整保留选择，正在重新核算伴生清单…');
       cleanPreviewContext.debounceTimer = setTimeout(() => {
         cleanPreviewContext.debounceTimer = null;
         fetchAndRenderCleanPreview(false);
@@ -9476,14 +9645,36 @@
       const regularKeep = toKeepAll.filter(f => !isSpecialFile(f));
       const specialsKeep = toKeepAll.filter(isSpecialFile);
 
+      const videoExtRe = /\.(?:mp4|mkv|avi|mov|m4v|ts|m2ts|wmv|flv|webm|mpg|mpeg|strm|rmvb|vob|iso)$/i;
+      const delVideoCnt = typeof p.to_delete_video_count === 'number'
+        ? p.to_delete_video_count
+        : toDeleteAll.filter(f => videoExtRe.test(String(f.name || ''))).length;
+      const delCompCnt = typeof p.to_delete_companion_count === 'number'
+        ? p.to_delete_companion_count
+        : Math.max(0, toDeleteAll.length - delVideoCnt);
+      const pathLinksHtml = (typeof renderCleanPathLinksHtml === 'function')
+        ? renderCleanPathLinksHtml(p.source_path, p.archive_target_path)
+        : '';
+
       let html = `
-        <div class="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 space-y-1">
+        <div class="p-3 rounded-xl bg-indigo-50/70 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 space-y-1.5">
           <div class="font-bold text-indigo-900 dark:text-indigo-300 flex items-center justify-between flex-wrap gap-1.5">
             <span class="flex items-center gap-1.5"><i class="fa-solid fa-circle-info" aria-hidden="true"></i><span>决策结论</span></span>
             ${p.season_consensus_summary ? `<span class="text-[11px] px-2 py-0.5 rounded bg-white/80 dark:bg-slate-900/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 font-medium">${escapeHtml(p.season_consensus_summary)}</span>` : ''}
           </div>
           <div class="text-slate-700 dark:text-slate-200">${escapeHtml(p.version_note || p.reason || '')}</div>
+          ${pathLinksHtml}
         </div>`;
+
+      if (p.identity_unverified) {
+        const issues = Array.isArray(p.identity_issues) ? p.identity_issues : [];
+        html += `
+          <div class="p-3 rounded-xl bg-rose-50/85 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200 space-y-1">
+            <div class="font-bold flex items-center gap-1.5"><i class="fa-solid fa-shield-exclamation" aria-hidden="true"></i><span>对象身份未核实 · 已禁止自动删除（零删除保护）</span></div>
+            <div class="text-[11px]">${escapeHtml(p.reason || '检测到同名副本缺少稳定文件 ID 或存在重复标识，请先核实网盘元数据后再处理。')}</div>
+            ${issues.length ? `<ul class="list-disc pl-4 text-[11px] space-y-0.5">${issues.map(it => `<li>${escapeHtml(it.episode_label || '本季')}：${escapeHtml(it.reason || '')}${Array.isArray(it.missing_fields) && it.missing_fields.length ? `（缺字段：${escapeHtml(it.missing_fields.join(', '))}）` : ''}</li>`).join('')}</ul>` : ''}
+          </div>`;
+      }
 
       if (p.already_resolved_on_disk) {
         html += `
@@ -9504,20 +9695,24 @@
           const cands = Array.isArray(g.candidates) ? g.candidates : [];
           const keptCount = cands.filter(c => c.selected_action === 'keep').length;
           const groupDomId = `dg-${escapeHtml(recId)}-${gIdx}`;
+          const grpUnverified = Boolean(g.identity_unverified || p.identity_unverified);
           const rows = cands.map((c, cIdx) => {
             const isKeep = c.selected_action === 'keep';
             const isLastKept = isKeep && keptCount <= 1;
             const inputId = `${groupDomId}-c${cIdx}`;
             const tok = String(c.select_token || c.file_id || c.path || c.name || '');
             const compCnt = Array.isArray(c.companions) ? c.companions.length : 0;
+            const shortId = String(c.file_id_short || (c.file_id ? (String(c.file_id).length <= 14 ? c.file_id : `…${String(c.file_id).slice(-10)}`) : ''));
             return `
               <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2 rounded-lg border ${isKeep ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800/70' : 'bg-red-50/40 dark:bg-red-950/15 border-red-200/80 dark:border-red-900/50'}">
                 <div class="flex items-start gap-2 min-w-0 flex-1">
-                  <input type="checkbox" id="${inputId}" data-cand-token="${escapeHtml(tok)}" ${isKeep ? 'checked' : ''} aria-disabled="${isLastKept ? 'true' : 'false'}" onchange="toggleCleanCandidateKeep('${escapeJsAttr(recId)}', '${escapeJsAttr(g.group_id)}', '${escapeJsAttr(tok)}', this)" class="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer flex-shrink-0">
+                  <input type="checkbox" id="${inputId}" data-cand-token="${escapeHtml(tok)}" ${isKeep ? 'checked' : ''} ${grpUnverified ? 'disabled' : ''} aria-disabled="${(grpUnverified || isLastKept) ? 'true' : 'false'}" onchange="toggleCleanCandidateKeep('${escapeJsAttr(recId)}', '${escapeJsAttr(g.group_id)}', '${escapeJsAttr(tok)}', this)" class="mt-0.5 w-4 h-4 accent-emerald-600 cursor-pointer flex-shrink-0">
                   <label for="${inputId}" class="min-w-0 flex-1 cursor-pointer space-y-0.5">
                     <div class="font-mono text-[11px] break-all ${isKeep ? 'text-slate-900 dark:text-slate-100 font-semibold' : 'text-red-700 dark:text-red-300 line-through'}">${escapeHtml(c.name)}</div>
                     <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
                       <span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">${escapeHtml(fmtBytes(c.size))}</span>
+                      ${shortId ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-mono" title="稳定文件短标识">ID:${escapeHtml(shortId)}</span>` : '<span class="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300 font-semibold">缺 ID</span>'}
+                      ${c.modified ? `<span class="text-slate-500 font-mono">${escapeHtml(c.modified)}</span>` : ''}
                       ${c.profile_summary ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">${escapeHtml(c.profile_summary)}</span>` : ''}
                       ${c.matches_season_consensus ? `<span class="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 font-semibold">与其余 ${c.consensus_match_count || ''} 集一致</span>` : ''}
                       ${c.recommended_keep ? `<span class="px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-900/50 text-sky-700 dark:text-sky-300">系统推荐</span>` : ''}
@@ -9526,15 +9721,15 @@
                   </label>
                 </div>
                 <div class="flex items-center gap-1.5 flex-shrink-0 self-end sm:self-center">
-                  <span class="text-[10px] font-semibold ${isKeep ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}">${isKeep ? '保留' : '待删除'}</span>
-                  ${(!isKeep || keptCount > 1) ? `<button type="button" onclick="keepOnlyCleanCandidate('${escapeJsAttr(recId)}', '${escapeJsAttr(g.group_id)}', '${escapeJsAttr(tok)}')" class="px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 text-[10px] font-semibold hover:bg-indigo-50">只保留此版</button>` : ''}
+                  <span class="text-[10px] font-semibold ${isKeep ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}">${grpUnverified ? '已保护' : (isKeep ? '保留' : '待删除')}</span>
+                  ${(!grpUnverified && (!isKeep || keptCount > 1)) ? `<button type="button" onclick="keepOnlyCleanCandidate('${escapeJsAttr(recId)}', '${escapeJsAttr(g.group_id)}', '${escapeJsAttr(tok)}')" class="px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 text-[10px] font-semibold hover:bg-indigo-50">只保留此版</button>` : ''}
                 </div>
               </div>`;
           }).join('');
           return `
-            <fieldset data-decision-group="${escapeHtml(g.group_id)}" class="rounded-xl border border-amber-200 dark:border-amber-800/70 p-2.5 space-y-1.5 bg-white/80 dark:bg-slate-900/60">
+            <fieldset data-decision-group="${escapeHtml(g.group_id)}" class="rounded-xl border ${grpUnverified ? 'border-rose-300 dark:border-rose-800' : 'border-amber-200 dark:border-amber-800/70'} p-2.5 space-y-1.5 bg-white/80 dark:bg-slate-900/60">
               <legend class="px-1.5 text-[11px] font-bold text-slate-800 dark:text-slate-100">
-                ${escapeHtml(g.episode_label || '')} · ${escapeHtml(g.content_label || '正片·普通版')}（${cands.length} 个版本${g.is_manual_override ? ' · 已手工修改' : ''}）
+                ${escapeHtml(g.episode_label || '')} · ${escapeHtml(g.content_label || '正片·普通版')}（${cands.length} 个版本${g.is_manual_override ? ' · 已手工修改' : ''}${grpUnverified ? ' · 身份未核实' : ''}）
               </legend>
               ${rows}
             </fieldset>`;
@@ -9583,11 +9778,11 @@
           </div>`;
       }
 
-      // 3. 待删文件
+      // 3. 待删文件（明确区分视频数与伴生数）
       html += `
         <div class="space-y-1.5">
-          <div class="font-bold text-red-600 dark:text-red-400 flex items-center justify-between">
-            <span>✕ 将删除的副本及伴生文件 (${toDeleteAll.length} 项${p.reclaimable_bytes ? ` · 预计释放 ${escapeHtml(fmtBytes(p.reclaimable_bytes))}` : ''})</span>
+          <div class="font-bold text-red-600 dark:text-red-400 flex items-center justify-between flex-wrap gap-1">
+            <span>✕ 将删除的副本及伴生文件（${delVideoCnt} 个视频 · ${delCompCnt} 个伴生${p.reclaimable_bytes ? ` · 预计释放 ${escapeHtml(fmtBytes(p.reclaimable_bytes))}` : ''}）</span>
           </div>
           <div class="max-h-40 overflow-y-auto space-y-1 p-2 rounded-lg bg-red-50/30 dark:bg-red-950/20 border border-red-200 dark:border-red-900/40 font-mono text-[11px]">`;
       if (toDeleteAll.length > 0) {
@@ -9621,31 +9816,48 @@
       const showLoading = !(opts && opts.showLoading === false);
       const hasCtx = typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext;
       if (hasCtx && !isRefresh) {
+        if (cleanPreviewContext.debounceTimer) {
+          clearTimeout(cleanPreviewContext.debounceTimer);
+          cleanPreviewContext.debounceTimer = null;
+        }
+        const initialOverrides = (opts && opts.initialOverrides && typeof opts.initialOverrides === 'object')
+          ? opts.initialOverrides
+          : {};
+        const initialStrategy = (opts && opts.strategy === 'quality_first') ? 'quality_first' : 'consistency_first';
         cleanPreviewContext = {
           ids,
-          title: title || `核对 ${ids.length} 季副本清理清单`,
+          title: title || `核对所选 ${ids.length} 个剧季副本清理清单`,
           forceClean: Boolean(forceClean),
-          strategy: 'consistency_first',
-          manualOverrides: {},
+          strategy: initialStrategy,
+          manualOverrides: initialOverrides,
           debounceTimer: null,
+          selectionVersion: (cleanPreviewContext.selectionVersion || 0) + 1,
+          lastPreviewsById: {},
+          lastDiffById: {},
         };
         const rCons = document.getElementById('cleanStrategyConsistency');
         const rQual = document.getElementById('cleanStrategyQuality');
-        if (rCons) rCons.checked = true;
-        if (rQual) rQual.checked = false;
+        if (rCons) rCons.checked = initialStrategy !== 'quality_first';
+        if (rQual) rQual.checked = initialStrategy === 'quality_first';
       }
       const activeStrategy = hasCtx ? (cleanPreviewContext.strategy || 'consistency_first') : 'consistency_first';
       const activeOverrides = hasCtx ? (cleanPreviewContext.manualOverrides || {}) : {};
+      const reqIdsKey = ids.join(',');
+      const reqSelectionVersion = hasCtx ? (cleanPreviewContext.selectionVersion || 0) : 0;
       const sequence = ++cleanPreviewSequence;
       const taskId = currentTaskId;
       confirmedCleanPlan = null;
       const body = document.getElementById('cleanPreviewBody');
       const confirmButton = document.getElementById('cleanPreviewConfirmBtn');
+      const checkButton = document.getElementById('cleanPreviewCheckBtn');
       const liveEl = document.getElementById('cleanPreviewStatusLive');
+      const titleEl = document.getElementById('cleanPreviewTitle');
       if (confirmButton) confirmButton.disabled = true;
+      if (checkButton) checkButton.disabled = true;
+      if (typeof clearCleanPreviewDiffPanel === 'function') clearCleanPreviewDiffPanel();
       if (!isRefresh) {
         if (liveEl) liveEl.textContent = '';
-        document.getElementById('cleanPreviewTitle').textContent = title || `核对 ${ids.length} 季副本清理清单`;
+        if (titleEl) titleEl.textContent = title || (ids.length === 1 ? '复核清理计划预览' : `核对所选 ${ids.length} 个剧季副本清理清单`);
         openModal('cleanPreviewModal');
       }
       if (showLoading && body) body.textContent = '正在核对保留和删除的文件…';
@@ -9663,38 +9875,93 @@
           method: 'POST',
           body: JSON.stringify(payload),
         });
-        if (sequence !== cleanPreviewSequence || taskId !== currentTaskId) return;
+        if (
+          sequence !== cleanPreviewSequence ||
+          taskId !== currentTaskId ||
+          (hasCtx && (
+            (cleanPreviewContext.ids || []).join(',') !== reqIdsKey ||
+            (cleanPreviewContext.strategy || 'consistency_first') !== activeStrategy ||
+            (cleanPreviewContext.selectionVersion || 0) !== reqSelectionVersion
+          ))
+        ) return;
         if (!response.ok || !Array.isArray(response.previews)) throw new Error(response.message || '预览未完成');
         const byId = new Map(response.previews.map(row => [row.season_record_id, row]));
         const items = [];
         const resolvedIds = [];
+        const videoExtRe = /\.(?:mp4|mkv|avi|mov|m4v|ts|m2ts|wmv|flv|webm|mpg|mpeg|strm|rmvb|vob|iso)$/i;
+        if (hasCtx) {
+          cleanPreviewContext.lastPreviewsById = Object.fromEntries(byId.entries());
+        }
+        if (ids.length === 1 && titleEl) {
+          const singleRow = byId.get(ids[0]);
+          if (singleRow) {
+            const sTag = `S${String(singleRow.season_number || 1).padStart(2, '0')}`;
+            const totEp = Number(singleRow.total_episodes || 0);
+            const recCnt = Number(singleRow.recognized_count || 0);
+            const dupGrpCnt = typeof singleRow.duplicate_group_count === 'number'
+              ? singleRow.duplicate_group_count
+              : (Array.isArray(singleRow.decision_groups) ? singleRow.decision_groups.length : 0);
+            const epPart = (totEp > 0 && recCnt >= totEp)
+              ? ` · ${recCnt} 集已齐`
+              : (totEp > 0 && recCnt > 0 ? ` · 已识别 ${recCnt}/${totEp} 集` : '');
+            const dupPart = dupGrpCnt > 0 ? ` · ${dupGrpCnt} 集有多个版本` : '';
+            titleEl.textContent = `《${singleRow.show_name}》${sTag}${epPart}${dupPart}`;
+          }
+        }
         if (body) {
           body.innerHTML = ids.map(id => {
             const row = byId.get(id);
             if (!row) return `<p>${escapeHtml(findShowDisplayName(id))}：未取得清单，本次跳过。</p>`;
-            const name = `${row.show_name} S${String(row.season_number).padStart(2, '0')}`;
-            if (row.plan_id && row.can_clean && row.to_delete?.length) {
-              items.push({ id, name, planId: row.plan_id });
+            const sNum = Number(row.season_number || 1);
+            const sTag = `S${String(sNum).padStart(2, '0')}`;
+            const name = `${row.show_name} ${sTag}`;
+            const delList = Array.isArray(row.to_delete) ? row.to_delete : [];
+            const delVideoCnt = typeof row.to_delete_video_count === 'number'
+              ? row.to_delete_video_count
+              : delList.filter(f => videoExtRe.test(String(f.name || ''))).length;
+            const delCompCnt = typeof row.to_delete_companion_count === 'number'
+              ? row.to_delete_companion_count
+              : Math.max(0, delList.length - delVideoCnt);
+            if (row.plan_id && row.can_clean && delList.length && !row.identity_unverified) {
+              items.push({
+                id,
+                name,
+                showName: row.show_name,
+                seasonNumber: sNum,
+                planId: row.plan_id,
+                sourcePath: row.source_path || '',
+                archiveTargetPath: row.archive_target_path || '',
+              });
             } else if (row.already_resolved_on_disk) {
-              resolvedIds.push({ id, name });
+              resolvedIds.push({ id, name, seasonNumber: sNum });
             }
-            const summary = `${escapeHtml(name)} · 保留 ${row.to_keep?.length || 0} 项 · 删除 ${row.to_delete?.length || 0} 项${row.already_resolved_on_disk ? ' · 网盘已无副本' : ''}`;
+            const summary = `${escapeHtml(name)} · 保留 ${row.to_keep?.length || 0} 项 · 删除 ${delVideoCnt} 个视频、${delCompCnt} 个伴生${row.already_resolved_on_disk ? ' · 网盘已无副本' : ''}${row.identity_unverified ? ' · 身份未核实' : ''}`;
             return `<details class="rounded border p-2" ${ids.length === 1 ? 'open' : ''}><summary class="cursor-pointer font-semibold">${summary}</summary><div class="mt-2 space-y-2.5">${renderCleanSeasonPreview(row)}</div></details>`;
           }).join('');
         }
         confirmedCleanPlan = {
           taskId,
+          idsKey: reqIdsKey,
+          selectionVersion: reqSelectionVersion,
           items,
           resolvedIds,
           forceClean: Boolean(forceClean),
           strategy: activeStrategy,
         };
+        if (checkButton) {
+          checkButton.disabled = items.length === 0;
+        }
         if (confirmButton) {
           if (items.length && resolvedIds.length) {
-            confirmButton.textContent = `确认清理 ${items.length} 季并同步 ${resolvedIds.length} 季状态`;
+            confirmButton.textContent = items.length === 1
+              ? `确认清理 S${String(items[0].seasonNumber || 1).padStart(2, '0')} 的副本（另同步 ${resolvedIds.length} 季状态）`
+              : `确认清理所选 ${items.length} 个剧季（另同步 ${resolvedIds.length} 季状态）`;
             confirmButton.disabled = false;
-          } else if (items.length) {
-            confirmButton.textContent = `确认清理 ${items.length} 季`;
+          } else if (items.length === 1) {
+            confirmButton.textContent = `确认清理 S${String(items[0].seasonNumber || 1).padStart(2, '0')} 的副本`;
+            confirmButton.disabled = false;
+          } else if (items.length > 1) {
+            confirmButton.textContent = `确认清理所选 ${items.length} 个剧季`;
             confirmButton.disabled = false;
           } else if (resolvedIds.length) {
             confirmButton.textContent = `同步最新状态 (${resolvedIds.length} 季)`;
@@ -9715,6 +9982,110 @@
           if (liveEl) liveEl.textContent = `清单更新失败：${error.message}`;
         }
       }
+    }
+
+    async function checkCleanPlanDiffFromPreview() {
+      const plan = confirmedCleanPlan;
+      if (!plan || plan.taskId !== currentTaskId || !Array.isArray(plan.items) || !plan.items.length) return;
+      const checkBtn = document.getElementById('cleanPreviewCheckBtn');
+      const confirmBtn = document.getElementById('cleanPreviewConfirmBtn');
+      const panel = document.getElementById('cleanPreviewDiffPanel');
+      const checkSeq = cleanPreviewSequence;
+      if (checkBtn) checkBtn.disabled = true;
+      setCleanPreviewLiveStatus('正在只读核对实盘清单差异（绝不删除文件）…');
+      try {
+        const blocks = [];
+        let anyBlocked = false;
+        for (const it of plan.items) {
+          const res = await api('/api/archive/clean-check', {
+            method: 'POST',
+            body: JSON.stringify({
+              task_id: plan.taskId,
+              season_record_id: it.id,
+              season_record_ids: [it.id],
+              plan_id: it.planId,
+              force_clean: plan.forceClean,
+            }),
+          });
+          if (checkSeq !== cleanPreviewSequence || plan.taskId !== currentTaskId) return;
+          if (typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext) {
+            cleanPreviewContext.lastDiffById = cleanPreviewContext.lastDiffById || {};
+            cleanPreviewContext.lastDiffById[it.id] = res;
+          }
+          if (!res.ok) anyBlocked = true;
+          blocks.push(renderCleanDiffReportHtml(res, it, { inModal: true }));
+        }
+        if (panel) {
+          panel.innerHTML = blocks.join('');
+          if (panel.classList && typeof panel.classList.remove === 'function') {
+            panel.classList.remove('hidden');
+          }
+        }
+        if (anyBlocked) {
+          confirmedCleanPlan = null;
+          if (confirmBtn) confirmBtn.disabled = true;
+          setCleanPreviewLiveStatus('检测到实盘差异，本次未删除文件，请查看差异或重新预览。');
+        } else {
+          setCleanPreviewLiveStatus('只读核对通过：当前实盘与已确认清单一致。');
+        }
+      } catch (err) {
+        if (checkSeq === cleanPreviewSequence) {
+          setCleanPreviewLiveStatus(`差异核对失败：${err.message}`);
+        }
+      } finally {
+        if (checkBtn && checkSeq === cleanPreviewSequence && confirmedCleanPlan && confirmedCleanPlan.items.length) {
+          checkBtn.disabled = false;
+        }
+      }
+    }
+
+    async function reopenCleanPreviewAfterDiff(recordId, preserveUnchangedOverrides = false) {
+      const recId = String(recordId || '').trim();
+      if (!recId) return;
+      const progModal = document.getElementById('downloadProgressModal');
+      if (progModal && progModal.classList && !progModal.classList.contains('hidden')) {
+        closeModal('downloadProgressModal');
+      }
+      const nextOverrides = {};
+      if (preserveUnchangedOverrides && typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext) {
+        const oldRecMap = (cleanPreviewContext.manualOverrides || {})[recId];
+        const prevRow = (cleanPreviewContext.lastPreviewsById || {})[recId];
+        const lastDiff = (cleanPreviewContext.lastDiffById || {})[recId];
+        if (oldRecMap && prevRow && Array.isArray(prevRow.decision_groups)) {
+          const changedEps = new Set();
+          for (const ch of ((lastDiff && Array.isArray(lastDiff.changes)) ? lastDiff.changes : [])) {
+            for (const ep of (Array.isArray(ch.episodes) ? ch.episodes : [])) {
+              changedEps.add(Number(ep));
+            }
+          }
+          const keptMap = {};
+          for (const dg of prevRow.decision_groups) {
+            const gid = String(dg.group_id || '');
+            if (!gid || !oldRecMap[gid] || dg.identity_unverified) continue;
+            const grpEps = Array.isArray(dg.episodes) ? dg.episodes : [];
+            const isChangedGroup = grpEps.some(e => changedEps.has(Number(e)));
+            if (isChangedGroup) continue;
+            // 仅对仍具稳定 ID 且未发生差异的组回填原人工选择
+            const validStableIds = new Set(
+              (Array.isArray(dg.candidates) ? dg.candidates : [])
+                .map(c => String(c.file_id || ''))
+                .filter(Boolean)
+            );
+            const preserved = oldRecMap[gid].filter(tok => validStableIds.has(String(tok || '')));
+            if (preserved.length > 0) keptMap[gid] = preserved;
+          }
+          if (Object.keys(keptMap).length > 0) {
+            nextOverrides[recId] = keptMap;
+          }
+        }
+      }
+      const strategy = (typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext && cleanPreviewContext.strategy) || 'consistency_first';
+      const forceClean = Boolean(typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext && cleanPreviewContext.forceClean);
+      await openCleanPreview([recId], '', forceClean, {
+        isRefresh: false,
+        strategy,
+        initialOverrides: nextOverrides,
+      });
     }
 
     // ── 10.2 清理源端冗余残留 ────────────────────────────────
@@ -10377,7 +10748,16 @@
     function openModal(id) { document.getElementById(id).classList.remove('hidden'); }
     function closeModal(id, keepReviewQueue = false) {
       if (id === 'archiveModal') ++archivePreviewSequence;
-      if (id === 'cleanPreviewModal') { ++cleanPreviewSequence; confirmedCleanPlan = null; }
+      if (id === 'cleanPreviewModal') {
+        ++cleanPreviewSequence;
+        confirmedCleanPlan = null;
+        if (typeof cleanPreviewSubmitting !== 'undefined') cleanPreviewSubmitting = false;
+        if (typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext && cleanPreviewContext.debounceTimer) {
+          clearTimeout(cleanPreviewContext.debounceTimer);
+          cleanPreviewContext.debounceTimer = null;
+        }
+        if (typeof clearCleanPreviewDiffPanel === 'function') clearCleanPreviewDiffPanel();
+      }
       if (id === 'batchDiscardModal') {
         batchDiscardSequence += 1;
         batchDiscardPreview = null;
@@ -14913,85 +15293,110 @@
     async function confirmCleanFromPreview() {
       const plan = confirmedCleanPlan;
       if (!plan || plan.taskId !== currentTaskId) return;
+      if (typeof cleanPreviewSubmitting !== 'undefined' && cleanPreviewSubmitting) return;
+      if (typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext && Array.isArray(cleanPreviewContext.ids) && cleanPreviewContext.ids.length) {
+        if (
+          (plan.idsKey && plan.idsKey !== cleanPreviewContext.ids.join(',')) ||
+          (plan.strategy && plan.strategy !== (cleanPreviewContext.strategy || 'consistency_first')) ||
+          (typeof plan.selectionVersion === 'number' && plan.selectionVersion !== (cleanPreviewContext.selectionVersion || 0))
+        ) return;
+      }
       const items = Array.isArray(plan.items) ? plan.items : [];
       const resolvedIds = Array.isArray(plan.resolvedIds) ? plan.resolvedIds : [];
       if (!items.length && !resolvedIds.length) return;
-      closeModal('cleanPreviewModal');
+      confirmedCleanPlan = null;
+      if (typeof cleanPreviewSubmitting !== 'undefined') cleanPreviewSubmitting = true;
+      try {
+        closeModal('cleanPreviewModal');
 
-      if (!items.length && resolvedIds.length) {
-        try {
-          const res = await api(`/api/tasks/${plan.taskId}/refresh-modified`, {
-            method: 'POST',
-            body: JSON.stringify({ record_ids: resolvedIds.map(r => r.id) }),
-          });
-          const task = taskList.find(t => t.id === plan.taskId);
-          if (task) task._seasonsLoaded = false;
-          await loadTasks();
-          if (currentTaskId === plan.taskId) await selectTask(plan.taskId);
-          alert(res.message || `已同步 ${resolvedIds.length} 季最新状态`);
-        } catch (err) {
-          alert(`同步状态失败：${err.message}`);
-        }
-        return;
-      }
-
-      await runBatchPipeline({
-        title: `按预览清理副本 (${items.length} 项${resolvedIds.length ? ` + 同步 ${resolvedIds.length} 季` : ''})`,
-        subtitle: '正在核对清单，再逐季清理已确认的文件。',
-        iconClass: 'fa-broom',
-        iconWrapClass: 'bg-amber-100 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400',
-        barGradientClass: 'from-amber-500 to-orange-600',
-        concurrency: 2,
-        taskId: plan.taskId,
-        items,
-        processItem: async (item, i, total, appendLog, abortSignal) => {
-          appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🧹 正在清理冗余: <b>【${escapeHtml(item.name)}】</b>...</span>`);
+        if (!items.length && resolvedIds.length) {
           try {
-            const res = await api('/api/archive/clean', {
+            const res = await api(`/api/tasks/${plan.taskId}/refresh-modified`, {
               method: 'POST',
-              body: JSON.stringify({
-                task_id: plan.taskId,
-                season_record_ids: [item.id],
-                plan_id: item.planId,
-                force_clean: plan.forceClean,
-                strategy: plan.strategy || 'consistency_first',
-              }),
-              signal: abortSignal
+              body: JSON.stringify({ record_ids: resolvedIds.map(r => r.id) }),
             });
-            if (res.ok) {
-              appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 清理成功: 【${escapeHtml(item.name)}】${escapeHtml(res.message || '已处理清单中的文件')}</span>`);
-              return { success: true };
-            } else {
-              const partial = res.outcome === 'partial';
-              const skipped = res.outcome === 'skipped';
-              const label = partial ? '部分执行' : skipped ? '暂缓清理' : '清理失败';
-              appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ${label}：【${escapeHtml(item.name)}】${escapeHtml(res.message || '请更新清单')}</span>`);
-              if (Array.isArray(res.warnings) && res.warnings.length > 2) {
-                const rows = res.warnings.map(w => `<li>${escapeHtml(w)}</li>`).join('');
-                appendLog(`<details><summary>查看全部 ${res.warnings.length} 项提醒</summary><ul>${rows}</ul></details>`);
-              }
-              return { partial, skipped };
-            }
+            const task = taskList.find(t => t.id === plan.taskId);
+            if (task) task._seasonsLoaded = false;
+            await loadTasks();
+            if (currentTaskId === plan.taskId) await selectTask(plan.taskId);
+            alert(res.message || `已同步 ${resolvedIds.length} 季最新状态`);
           } catch (err) {
-            appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 清理失败: 【${escapeHtml(item.name)}】${escapeHtml(err.message)}</span>`);
-            return { success: false };
+            alert(`同步状态失败：${err.message}`);
           }
-        },
-        onFinish: async () => {
-          if (resolvedIds.length) {
-            try {
-              await api(`/api/tasks/${plan.taskId}/refresh-modified`, {
-                method: 'POST',
-                body: JSON.stringify({ record_ids: resolvedIds.map(r => r.id) }),
-              });
-            } catch (_) {}
-          }
-          const task = taskList.find(t => t.id === plan.taskId);
-          if (task) task._seasonsLoaded = false;
-          await loadTasks();
-          if (currentTaskId === plan.taskId) await selectTask(plan.taskId);
+          return;
         }
-      });
+
+        const singleTitle = items.length === 1
+          ? `清理 ${items[0].name} 的副本${resolvedIds.length ? `（另同步 ${resolvedIds.length} 季状态）` : ''}`
+          : `按预览清理所选 ${items.length} 个剧季${resolvedIds.length ? `（另同步 ${resolvedIds.length} 季状态）` : ''}`;
+
+        await runBatchPipeline({
+          title: singleTitle,
+          subtitle: '正在逐项核实已确认对象与伴生归属，再安全清理副本。',
+          iconClass: 'fa-broom',
+          iconWrapClass: 'bg-amber-100 dark:bg-amber-950/70 text-amber-600 dark:text-amber-400',
+          barGradientClass: 'from-amber-500 to-orange-600',
+          concurrency: 2,
+          taskId: plan.taskId,
+          items,
+          processItem: async (item, i, total, appendLog, abortSignal) => {
+            appendLog(`<span class="text-slate-400">[${getNowTimestamp()}] 🧹 正在核实并清理副本: <b>【${escapeHtml(item.name)}】</b>...</span>`);
+            try {
+              const res = await api('/api/archive/clean', {
+                method: 'POST',
+                body: JSON.stringify({
+                  task_id: plan.taskId,
+                  season_record_ids: [item.id],
+                  plan_id: item.planId,
+                  force_clean: plan.forceClean,
+                  strategy: plan.strategy || 'consistency_first',
+                }),
+                signal: abortSignal
+              });
+              if (res.ok) {
+                appendLog(`<span class="text-emerald-400 font-bold">[${getNowTimestamp()}] ✓ 清理成功: 【${escapeHtml(item.name)}】${escapeHtml(res.message || '已处理清单中的文件')}</span>`);
+                return { success: true };
+              } else {
+                const partial = res.outcome === 'partial';
+                const skipped = res.outcome === 'skipped';
+                const label = partial ? '部分执行' : skipped ? '暂缓清理' : '清理失败';
+                if (typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext) {
+                  cleanPreviewContext.lastDiffById = cleanPreviewContext.lastDiffById || {};
+                  cleanPreviewContext.lastDiffById[item.id] = res;
+                }
+                appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ${label}：【${escapeHtml(item.name)}】${escapeHtml(res.message || '请更新清单')}</span>`);
+                if (typeof renderCleanDiffReportHtml === 'function' && (partial || (Array.isArray(res.changes) && res.changes.length > 0))) {
+                  appendLog(renderCleanDiffReportHtml(res, item, { inModal: false }));
+                }
+                if (Array.isArray(res.warnings) && res.warnings.length > 2) {
+                  const rows = res.warnings.map(w => `<li>${escapeHtml(w)}</li>`).join('');
+                  appendLog(`<details><summary>查看全部 ${res.warnings.length} 项提醒</summary><ul>${rows}</ul></details>`);
+                }
+                return { partial, skipped };
+              }
+            } catch (err) {
+              appendLog(`<span class="text-rose-400 font-bold">[${getNowTimestamp()}] ✗ 清理失败: 【${escapeHtml(item.name)}】${escapeHtml(err.message)}</span>`);
+              return { success: false };
+            }
+          },
+          onFinish: async () => {
+            if (resolvedIds.length) {
+              try {
+                await api(`/api/tasks/${plan.taskId}/refresh-modified`, {
+                  method: 'POST',
+                  body: JSON.stringify({ record_ids: resolvedIds.map(r => r.id) }),
+                });
+              } catch (_) {}
+            }
+            const task = taskList.find(t => t.id === plan.taskId);
+            if (task) task._seasonsLoaded = false;
+            await loadTasks();
+            if (currentTaskId === plan.taskId) await selectTask(plan.taskId);
+          }
+        });
+      } finally {
+        if (typeof cleanPreviewSubmitting !== 'undefined') cleanPreviewSubmitting = false;
+      }
     }
 
     async function confirmDownloadDone() {
