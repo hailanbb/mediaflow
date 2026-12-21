@@ -770,6 +770,74 @@ class ReviewCleanStabilityV2643Tests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual({d["id"] for d in cd2_ok.delete_calls}, {f"B{ep}" for ep in DUP_EPS})
             self.assertEqual({f["id"] for f in cd2_ok.files}, {f"A{ep}" for ep in range(1, 11)})
 
+    # ── 9. 真实 Emby 刮削目录（含单集 .nfo 与 -thumb.jpg）下 CD2 同名 (1) 交换一步直清 ──
+
+    async def test_emby_scraped_nfo_and_thumb_survive_cd2_dup_suffix_swap_without_false_pause(self):
+        """复现真实 115 + Emby 刮削场景：每集均有标准名 .nfo / -thumb.jpg，当 6 组重复视频发生 (1) 交换时，
+        一步直接确认清理成功（无论删除后 CD2 立即收缩 (1) 还是延迟收缩），零误拦、零误删刮削文件。
+        """
+        def _build_with_emby_scrapes() -> list[dict]:
+            items = _build_demo_s02_files()
+            for ep in range(1, 11):
+                stem = f"Demo.S02E{ep:02d}.1080p.WEB-DL.AVC-CHDWEB"
+                items.append(_make_entry(f"{stem}.nfo", f"NFO_{ep}", size=2400))
+                items.append(_make_entry(f"{stem}-thumb.jpg", f"THUMB_{ep}", size=180_000))
+            items.append(_make_entry("season.nfo", "SEASON_NFO", size=1200))
+            items.append(_make_entry("poster.jpg", "POSTER_JPG", size=450_000))
+            return items
+
+        # 9A. 全部 6 个重复集同时发生 (1) 交换，且删除后 CD2 延迟收缩（保留视频仍暂带 (1) 后缀）
+        def _swap_all_six(cd2_inst, *_):
+            cur = [dict(f) for f in cd2_inst.files]
+            for ep in DUP_EPS:
+                cur = _swap_ep_names(cur, ep)
+            cd2_inst.set_files(cur)
+
+        prev_a, res_a, cd2_a, rec_a = await self._preview_and_execute(
+            _build_with_emby_scrapes(),
+            mutate_after_preview=_swap_all_six,
+            rec_id="emby_swap_delayed_shrink",
+        )
+        self.assertTrue(prev_a.can_clean)
+        self.assertEqual(prev_a.to_delete_video_count, 6)
+        self.assertEqual(prev_a.to_delete_companion_count, 0)
+        self.assertTrue(res_a.ok, f"带 Emby NFO/thumb 时 (1) 交换不得触发假暂缓: {res_a.message} / {res_a.warnings}")
+        self.assertEqual(res_a.deleted_videos, 6)
+        self.assertEqual(res_a.deleted_companions, 0)
+        self.assertEqual({d["id"] for d in cd2_a.delete_calls}, {f"B{ep}" for ep in DUP_EPS})
+        surviving_ids_a = {f["id"] for f in cd2_a.files}
+        self.assertTrue({f"A{ep}" for ep in range(1, 11)}.issubset(surviving_ids_a))
+        self.assertTrue({f"NFO_{ep}" for ep in range(1, 11)}.issubset(surviving_ids_a))
+        self.assertTrue({f"THUMB_{ep}" for ep in range(1, 11)}.issubset(surviving_ids_a))
+        self.assertEqual(rec_a.status, "archive_ready")
+
+        # 9B. 全部 6 个重复集发生 (1) 交换，且每次删除后 CD2 立即将剩余唯一视频从 (1).mkv 收缩回标准名 .mkv
+        rec_b = self._seed_record(rec_id="emby_swap_immediate_shrink")
+
+        def _shrink_on_delete(cd2_inst: _ScriptedCD2, path: str):
+            hit = next((f for f in cd2_inst.files if f["path"] == path), None)
+            if hit is None:
+                return {"success": False}
+            cd2_inst.files.remove(hit)
+            cd2_inst.delete_calls.append({"path": path, "id": hit.get("id", ""), "phys_tag": hit.get("_phys_tag", "")})
+            # 若同基础名仅剩 1 份带 (1) 的视频，模拟 CD2 自动去掉 (1) 后缀
+            base_no_dup = archive._strip_cd2_dup_suffix(path)
+            siblings = [f for f in cd2_inst.files if archive._strip_cd2_dup_suffix(f["path"]) == base_no_dup]
+            if len(siblings) == 1 and siblings[0]["path"] != base_no_dup:
+                siblings[0]["path"] = base_no_dup
+                siblings[0]["name"] = posixpath.basename(base_no_dup)
+            return {"success": True}
+
+        cd2_b = _ScriptedCD2(_build_with_emby_scrapes(), on_delete_hook=_shrink_on_delete)
+        with patch.object(archive, "CloudDrive2Client", return_value=cd2_b):
+            prev_b = (await archive.clean_duplicates_preview(archive._ArchiveRequest(season_record_ids=[rec_b.id]), self.db)).previews[0]
+            _swap_all_six(cd2_b)
+            res_b = await archive.clean_duplicates(archive._ArchiveRequest(season_record_ids=[rec_b.id], plan_id=prev_b.plan_id), self.db)
+        self.assertTrue(res_b.ok, res_b.message)
+        self.assertEqual({d["id"] for d in cd2_b.delete_calls}, {f"B{ep}" for ep in DUP_EPS})
+        self.assertTrue(all("(1)" not in f["name"] for f in cd2_b.files))
+        self.assertEqual(rec_b.status, "archive_ready")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

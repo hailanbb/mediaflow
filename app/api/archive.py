@@ -4298,7 +4298,7 @@ async def _precheck_single_clean_record(
         return _blocked("protection_changed", f"{rec.show_name} S{rec.season_number:02d}：{block_reason}。本次未删除文件。")
 
     blocked_group = await find_blocking_group_for_record(
-        db, rec, cd2_client=cd2, operation="clean_check" if check_only else "clean_duplicates"
+        db, rec, cd2_client=cd2, operation="clean_duplicates"
     )
     if blocked_group is not None:
         if not check_only:
@@ -4309,7 +4309,19 @@ async def _precheck_single_clean_record(
         )
 
     try:
-        all_files = await cd2.list_files(season_path, force_refresh=True)
+        if check_only:
+            all_files = await asyncio.wait_for(
+                cd2.list_files(season_path, force_refresh=True),
+                timeout=25.0,
+            )
+        else:
+            all_files = await cd2.list_files(season_path, force_refresh=True)
+    except asyncio.TimeoutError:
+        return _blocked(
+            "protection_changed",
+            f"{rec.show_name} S{rec.season_number:02d} 核对实盘目录超时（25s），请稍后重试。本次未删除文件。",
+            has_io_error=True,
+        )
     except Exception as e:
         return _blocked(
             "protection_changed",
@@ -4343,7 +4355,13 @@ async def _precheck_single_clean_record(
     # 缺必要元数据或 ID 瞬态缺失时，最多做一次有限的只读复查；仍不全则直接返回具体缺项
     if not v_res["ok"] and v_res.get("retryable_metadata_gap"):
         try:
-            all_files_retry = await cd2.list_files(season_path, force_refresh=True)
+            if check_only:
+                all_files_retry = await asyncio.wait_for(
+                    cd2.list_files(season_path, force_refresh=True),
+                    timeout=25.0,
+                )
+            else:
+                all_files_retry = await cd2.list_files(season_path, force_refresh=True)
             v_retry = verify_confirmed_clean_plan(
                 confirmed,
                 all_files_retry,
@@ -5078,7 +5096,16 @@ async def _clean_duplicates_impl(
                     fresh_recognized = sorted(set(all_fresh_eps) - fresh_inc_eps)
 
                     # 清理后立即以统一内容等价引擎重算是否还存在真重复副本（防止加长版/普通版共存被判成重复循环 · G26）
-                    historical_names = deleted_history.get(rec.id, set()) | {posixpath.basename(p) for p in deleted_video_paths}
+                    surviving_base_names = {
+                        posixpath.basename(_strip_cd2_dup_suffix(str(f.get("name") or "")))
+                        for f in fresh_files
+                        if not f.get("isDirectory") and is_video_file(str(f.get("name") or ""))
+                    }
+                    raw_hist_names = deleted_history.get(rec.id, set()) | {posixpath.basename(p) for p in deleted_video_paths}
+                    historical_names = {
+                        n for n in raw_hist_names
+                        if posixpath.basename(_strip_cd2_dup_suffix(n)) not in surviving_base_names
+                    }
                     post_plan = generate_review_clean_plan(
                         verified_deleted_video_names=historical_names,
                         files=fresh_files,

@@ -31,7 +31,7 @@ from app.core.episode_parser import (
     parse_episode,
 )
 
-REVIEW_RULES_VERSION = "v2.6.43"
+REVIEW_RULES_VERSION = "v2.6.44"
 CLEAN_PLAN_SCHEMA_VERSION = 2
 
 CLEAN_REASON_PRIORITY: Tuple[str, ...] = (
@@ -1469,8 +1469,18 @@ def generate_review_clean_plan(
 
         clean_stem = re.sub(r"\.(?:zh|chs|cht|chi|eng|sc|tc|jpn|default|forced)$", "", stem, flags=re.IGNORECASE)
 
-        matched_deleted = [v for v in to_delete if MEDIA_REGEX.search(v.get("name", "")) and companion_matches_video(f_name, v.get("name", ""))]
-        matched_kept = [v for v in to_keep if companion_matches_video(f_name, v.get("name", ""))]
+        matched_deleted = [
+            v for v in to_delete
+            if MEDIA_REGEX.search(v.get("name", ""))
+            and companion_matches_video(f_name, v.get("name", ""))
+        ]
+        # 兼容 CD2 同名视频 (1) 后缀交换及删除后自动收缩：若保留视频为 Foo(1).mkv（删后收缩回 Foo.mkv），
+        # 目录中现有的标准单集刮削 Foo.nfo / Foo-thumb.jpg 仍归属该保留视频，严禁误判为待删视频附件而触发假暂缓或误删。
+        matched_kept = [
+            v for v in to_keep
+            if companion_matches_video(f_name, v.get("name", ""))
+            or companion_matches_video(f_name, _strip_cd2_dup_suffix(str(v.get("name") or "")))
+        ]
         historical_parent = next((v for v in historical_regular_names if companion_matches_video(f_name, v)), "")
 
         if is_scrape:
@@ -1813,33 +1823,27 @@ def format_clean_diagnostic_messages(
     no_delete_tail = "本次未删除文件。" if (deleted_videos == 0 and deleted_companions == 0) else ""
 
     if reason_code == "plan_expired":
-        msg = f"{show_name} {s_tag} 旧清单已失效或规则已更新，请重新预览本季。{no_delete_tail}".strip()
+        msg = f"{show_name} {s_tag} 预览清单已过期，请重新打开预览后再确认（{no_delete_tail.rstrip('。')}）。" if no_delete_tail else f"{show_name} {s_tag} 预览清单已过期，请重新打开预览后再确认。"
     elif reason_code == "protection_changed":
-        detail = fallback_detail or (f"{ep_brief} 存在写入、下载或保护条件变化" if ep_brief else "保护条件或目录范围已变化")
-        msg = f"{show_name} {s_tag} {detail}，{no_delete_tail or '已停止执行。'}".rstrip("，")
+        detail = fallback_detail or (f"{ep_brief} 正在写入或保护条件已变化，请稍后重新预览" if ep_brief else "目录正在写入或保护条件已变化，请重新预览")
+        msg = f"{show_name} {s_tag} {detail}{f'（{no_delete_tail.rstrip(chr(12290))}）' if no_delete_tail else ''}。"
     elif reason_code == "identity_unverified":
-        detail = f"{ep_brief} 有文件缺少稳定 ID 或身份冲突，无法确认对象" if ep_brief else "存在无法唯一确认身份的文件"
-        msg = f"{show_name} {s_tag} {detail}，{no_delete_tail}".rstrip("，")
+        detail = f"{ep_brief} 缺少网盘文件 ID，无法区分同名副本" if ep_brief else "存在无法唯一区分的文件，已暂停清理"
+        msg = f"{show_name} {s_tag} {detail}{f'（{no_delete_tail.rstrip(chr(12290))}）' if no_delete_tail else ''}。"
     elif reason_code == "metadata_incomplete":
-        detail = f"{ep_brief} 有文件缺少必要属性（修改时间/大小），需重新核实" if ep_brief else "文件属性不完整，需重新核实"
-        msg = f"{show_name} {s_tag} {detail}，{no_delete_tail}".rstrip("，")
+        detail = f"{ep_brief} 未返回完整的文件时间或大小，请重新预览后再试" if ep_brief else "网盘返回的文件信息不完整，请重新预览后再试"
+        msg = f"{show_name} {s_tag} {detail}{f'（{no_delete_tail.rstrip(chr(12290))}）' if no_delete_tail else ''}。"
     elif reason_code == "object_changed":
-        detail = f"{ep_brief} 的文件内容属性或候选集合已变化，请核对新版" if ep_brief else "目录文件对象已变化，请重新预览"
-        msg = f"{show_name} {s_tag} {detail}，{no_delete_tail}".rstrip("，")
+        detail = f"{ep_brief} 的文件在预览后发生了变化，请重新预览确认" if ep_brief else "目录文件在预览后发生了变化，请重新预览确认"
+        msg = f"{show_name} {s_tag} {detail}{f'（{no_delete_tail.rstrip(chr(12290))}）' if no_delete_tail else ''}。"
     elif reason_code == "attachment_changed":
-        detail = f"{ep_brief} 的单集伴生文件或归属已变化" if ep_brief else "伴生文件清单或归属已变化"
-        msg = f"{show_name} {s_tag} {detail}，{no_delete_tail}".rstrip("，")
+        detail = f"{ep_brief} 的单集刮削文件发生变化，请重新预览确认" if ep_brief else "单集刮削文件发生变化，请重新预览确认"
+        msg = f"{show_name} {s_tag} {detail}{f'（{no_delete_tail.rstrip(chr(12290))}）' if no_delete_tail else ''}。"
     elif reason_code == "selection_flipped":
-        flip_bases = {str(ch.get("flip_basis") or "") for ch in changes}
-        if flip_bases == {"duplicate_suffix_swap"}:
-            detail = f"{ep_brief} 的同名序号变化导致去留翻转" if ep_brief else "同名序号变化导致去留翻转"
-        elif flip_bases == {"tie_order_changed"}:
-            detail = f"{ep_brief} 的同分候选推荐顺序变化" if ep_brief else "同分候选推荐顺序变化"
-        else:
-            detail = f"{ep_brief} 的保留或删除对象不一致" if ep_brief else "保留或删除对象不一致"
-        msg = f"{show_name} {s_tag} {detail}，{no_delete_tail}".rstrip("，")
+        detail = f"{ep_brief} 的保留与待删版本发生变化，请重新预览确认" if ep_brief else "保留与待删版本发生变化，请重新预览确认"
+        msg = f"{show_name} {s_tag} {detail}{f'（{no_delete_tail.rstrip(chr(12290))}）' if no_delete_tail else ''}。"
     else:
-        msg = fallback_detail or f"{show_name} {s_tag} 清理前核对未通过，{no_delete_tail}".rstrip("，")
+        msg = fallback_detail or f"{show_name} {s_tag} 清理前核对未通过，请重新预览确认{f'（{no_delete_tail.rstrip(chr(12290))}）' if no_delete_tail else ''}。"
 
     warnings: List[str] = []
     seen_w: Set[str] = set()
@@ -2023,7 +2027,11 @@ def verify_confirmed_clean_plan(
             fallback_detail="确认清单与当前任务不匹配，请重新预览",
         )
     conf_total = confirmed.get("total_episodes")
-    if conf_total is not None and int(conf_total) != int(total_episodes or 0):
+    if (
+        confirmed.get("total_episodes_basis", "record") == "record"
+        and conf_total is not None
+        and int(conf_total) != int(total_episodes or 0)
+    ):
         reason_codes.add("protection_changed")
         changes.append({
             "episodes": [],

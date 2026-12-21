@@ -13,7 +13,7 @@ from typing import Any, Callable
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.6.43"
+VERSION = "2.6.44"
 
 _log = logging.getLogger("mediaflow.config")
 

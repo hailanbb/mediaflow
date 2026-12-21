@@ -1201,9 +1201,9 @@ async def find_blocking_group_for_record(
     if matched_group is None:
         return None
 
-    # 同一季内的内容等价副本清理不跨目录、不依赖归档目标选择。
+    # 同一季内的内容等价副本清理与只读差异核对均不跨目录、不依赖归档目标选择。
     # 身份冲突仍由清理执行器单独拦截；目录归并与清源继续使用组级门禁。
-    if operation == "clean_duplicates":
+    if operation in ("clean_duplicates", "clean_check"):
         return None
 
     # 若提供 cd2_client 且此前已确认，执行实时网盘快速复核：一旦目标消失或新目录出现，立即自动失效

@@ -107,8 +107,8 @@ class TestV2640SystemSettingsAndDecommission(unittest.IsolatedAsyncioTestCase):
         return httpx.AsyncClient(transport=transport, base_url="http://testserver")
 
     async def test_01_decommission_version_and_show_root_scope_guard(self) -> None:
-        """校验版本号 2.6.43、8 条内部实盘账本路由 404、孤儿组保留、外层收尾范围门禁与开放 v1 兼容。"""
-        self.assertEqual(VERSION, "2.6.43")
+        """校验版本号 2.6.44、8 条内部实盘账本路由 404、孤儿组保留、外层收尾范围门禁与开放 v1 兼容。"""
+        self.assertEqual(VERSION, "2.6.44")
 
         async with async_session() as db:
             db.add(Task(id="t_sr_1", name="收尾任务", source_path="/qa/src/tv", status="completed"))

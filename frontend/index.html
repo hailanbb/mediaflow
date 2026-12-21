@@ -2416,25 +2416,16 @@
         <span id="cleanPreviewStatusLive" role="status" aria-live="polite" class="text-[11px] text-slate-500 dark:text-slate-400"></span>
       </fieldset>
 
-      <div class="space-y-3 overflow-y-auto pr-1 flex-1 text-xs">
-        <div id="cleanPreviewDiffPanel" role="status" aria-live="polite" class="hidden space-y-2"></div>
-        <div class="space-y-3" id="cleanPreviewBody">
-          <!-- 动态生成预览内容 -->
-        </div>
+      <div class="space-y-3 overflow-y-auto pr-1 flex-1 text-xs" id="cleanPreviewBody">
+        <!-- 动态生成预览内容 -->
       </div>
 
-      <div class="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
-        <button type="button" id="cleanPreviewCheckBtn" onclick="checkCleanPlanDiffFromPreview()" disabled class="px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-700 bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-slate-700 disabled:opacity-40 text-indigo-700 dark:text-indigo-300 text-xs font-semibold flex items-center gap-1.5">
-          <i class="fa-solid fa-magnifying-glass-chart text-xs" aria-hidden="true"></i>
-          <span>仅核对差异</span>
+      <div class="flex justify-end gap-2 pt-3 border-t border-slate-100 dark:border-slate-800">
+        <button type="button" onclick="closeModal('cleanPreviewModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">关闭</button>
+        <button type="button" id="cleanPreviewConfirmBtn" onclick="confirmCleanFromPreview()" class="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm">
+          <i class="fa-solid fa-broom text-xs" aria-hidden="true"></i>
+          <span>按此计划执行清理</span>
         </button>
-        <div class="flex justify-end gap-2">
-          <button type="button" onclick="closeModal('cleanPreviewModal')" class="px-4 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium">关闭</button>
-          <button type="button" id="cleanPreviewConfirmBtn" onclick="confirmCleanFromPreview()" class="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-40 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm">
-            <i class="fa-solid fa-broom text-xs" aria-hidden="true"></i>
-            <span>按此计划执行清理</span>
-          </button>
-        </div>
       </div>
     </div>
   </div>
@@ -9386,7 +9377,7 @@
     let currentActionRecordId = null;
 
 
-    // ── 10.1 复核清理试跑预览（v2.6.25 一致优先/手工干预 + v2.6.43 竞态防护、只读差异核对与逐集诊断） ──
+    // ── 10.1 复核清理试跑预览（极简两步清理闭环：一致优先/手工干预 + 无感稳定ID对齐与快选竞态防护） ──
     let cleanPreviewSequence = 0;
     let confirmedCleanPlan = null;
     let cleanPreviewSubmitting = false;
@@ -9398,8 +9389,6 @@
       manualOverrides: {},
       debounceTimer: null,
       selectionVersion: 0,
-      lastPreviewsById: {},
-      lastDiffById: {},
     };
 
     function formatCleanBytes(bytes) {
@@ -9416,16 +9405,6 @@
       if (el) el.textContent = msg || '';
     }
 
-    function clearCleanPreviewDiffPanel() {
-      const panel = document.getElementById('cleanPreviewDiffPanel');
-      if (panel) {
-        panel.innerHTML = '';
-        if (panel.classList && typeof panel.classList.add === 'function') {
-          panel.classList.add('hidden');
-        }
-      }
-    }
-
     function invalidateCleanPreviewDraft(statusMsg = '') {
       // 勾选或切换策略当下立即废弃旧请求序号与旧确认计划，杜绝晚到旧响应重新激活提交按钮
       ++cleanPreviewSequence;
@@ -9438,10 +9417,7 @@
         }
       }
       const confirmBtn = document.getElementById('cleanPreviewConfirmBtn');
-      const checkBtn = document.getElementById('cleanPreviewCheckBtn');
       if (confirmBtn) confirmBtn.disabled = true;
-      if (checkBtn) checkBtn.disabled = true;
-      clearCleanPreviewDiffPanel();
       if (statusMsg) setCleanPreviewLiveStatus(statusMsg);
     }
 
@@ -9462,117 +9438,6 @@
       const parts = [renderEntry(src, '源端'), renderEntry(arc, '归档目标')].filter(Boolean);
       if (!parts.length) return '';
       return `<div class="flex flex-wrap items-center gap-2 text-[11px]">${parts.join('')}</div>`;
-    }
-
-    function renderCleanDiffReportHtml(res, itemMeta = null, opts = null) {
-      const escAttr = typeof escapeJsAttr === 'function' ? escapeJsAttr : (s => String(s ?? '').replace(/'/g, "\\'"));
-      const inModal = Boolean(opts && opts.inModal);
-      const recId = String((res && res.season_record_id) || (itemMeta && itemMeta.id) || '');
-      const showName = String((res && res.show_name) || (itemMeta && itemMeta.showName) || (itemMeta && itemMeta.name) || '当前剧季');
-      const sNum = Number((res && res.season_number) || (itemMeta && itemMeta.seasonNumber) || 0);
-      const sTag = sNum > 0 ? `S${String(sNum).padStart(2, '0')}` : '';
-      const delV = Number((res && res.deleted_videos) || 0);
-      const delC = Number((res && res.deleted_companions) || 0);
-      const srcPath = String((res && res.source_path) || (itemMeta && itemMeta.sourcePath) || '');
-      const arcPath = String((res && res.archive_target_path) || (itemMeta && itemMeta.archiveTargetPath) || '');
-      const pathLinks = renderCleanPathLinksHtml(srcPath, arcPath);
-
-      // 1. 只读核对通过（无差异）
-      if (res && res.ok && res.outcome === 'verified') {
-        const sc = res.summary_counts || {};
-        return `
-          <div class="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 space-y-1.5 text-xs">
-            <div class="font-bold text-emerald-800 dark:text-emerald-200 flex items-center justify-between flex-wrap gap-1">
-              <span>✓ ${escapeHtml(showName)} ${escapeHtml(sTag)} · 当前实盘稳定（本次未执行删除）</span>
-              <span class="text-[11px] font-normal">保留 ${Number(sc.confirmed_keep || 0)} 项 · 待删 ${Number(sc.confirmed_delete || 0)} 项</span>
-            </div>
-            <div class="text-emerald-700 dark:text-emerald-300">${escapeHtml(res.message || '实盘对象与已确认清单一致。正式确认时仍会再次核实。')}</div>
-            ${pathLinks}
-          </div>`;
-      }
-
-      // 2. 部分执行（严禁描述成“未删除”，必须展示真实已完成与剩余统计）
-      const isPartial = Boolean((res && res.outcome === 'partial') || (delV + delC > 0 && !(res && res.ok)));
-      if (isPartial) {
-        const missCnt = Number((res && res.target_missing_count) || 0);
-        const failCnt = Number((res && res.failed_count) || 0);
-        const remCnt = Number((res && res.remaining_count) || 0);
-        return `
-          <div class="p-3 rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 space-y-2 text-xs">
-            <div class="font-bold text-amber-900 dark:text-amber-200">
-              ${escapeHtml(showName)} ${escapeHtml(sTag)} · 部分执行，仍需核对剩余文件
-            </div>
-            <div class="flex flex-wrap gap-2 text-[11px] text-slate-700 dark:text-slate-200">
-              <span class="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 font-semibold">已确认删除：${delV} 视频 / ${delC} 伴生</span>
-              ${missCnt > 0 ? `<span class="px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200">目标已不在：${missCnt}</span>` : ''}
-              ${failCnt > 0 ? `<span class="px-2 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-200">未收到回执/失败：${failCnt}</span>` : ''}
-              ${remCnt > 0 ? `<span class="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-200">未开始：${remCnt}</span>` : ''}
-            </div>
-            <div class="text-slate-700 dark:text-slate-300">${escapeHtml((res && res.message) || '写入过程发现变化或失败，已停止剩余项，请先核对剩余文件后再生成新清单。')}</div>
-            <div class="flex flex-wrap items-center gap-2 pt-1">
-              ${recId ? `<button type="button" onclick="reopenCleanPreviewAfterDiff('${escAttr(recId)}', false)" class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold">核对剩余文件</button>` : ''}
-              ${pathLinks}
-            </div>
-          </div>`;
-      }
-
-      // 3. 删除前拦截（确认零写入时明确提示“本次未删除文件”，并默认仅展开有差异的集）
-      const changes = Array.isArray(res && res.changes) ? res.changes : [];
-      const epGroups = new Map();
-      for (const ch of changes) {
-        const key = String(ch.episode_label || '本季');
-        if (!epGroups.has(key)) epGroups.set(key, []);
-        epGroups.get(key).push(ch);
-      }
-      const roleBadge = (role) => {
-        if (role === 'keep') return '<span class="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 font-semibold">保留</span>';
-        if (role === 'delete') return '<span class="px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-900/50 text-red-700 dark:text-red-300 font-semibold">待删除</span>';
-        return '<span class="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300">不在清单</span>';
-      };
-      const diffGroupsHtml = Array.from(epGroups.entries()).map(([epLbl, rows]) => `
-        <details open class="rounded-lg border border-amber-200 dark:border-amber-800/70 bg-white/90 dark:bg-slate-900/70 p-2 space-y-1.5">
-          <summary class="cursor-pointer font-semibold text-slate-800 dark:text-slate-100">
-            ${escapeHtml(epLbl)} · ${rows.length} 项差异需要核对
-          </summary>
-          <div class="space-y-1.5 pt-1">
-            ${rows.map(ch => `
-              <div class="p-2 rounded border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50 space-y-1 text-[11px]">
-                <div class="flex flex-wrap items-center justify-between gap-1">
-                  <span class="font-semibold text-slate-800 dark:text-slate-100">${ch.kind === 'companion' ? '单集伴生' : '视频'} · ${escapeHtml(ch.object_label || '')}${ch.file_id_short && ch.file_id_short !== ch.object_label ? ` (${escapeHtml(ch.file_id_short)})` : ''}</span>
-                  <span class="text-amber-700 dark:text-amber-300 font-medium">${escapeHtml(ch.detail || '')}</span>
-                </div>
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 font-mono text-[10px]">
-                  <div class="p-1.5 rounded bg-white dark:bg-slate-900/70 border border-slate-200/80 dark:border-slate-700">
-                    <div class="flex items-center gap-1.5 mb-0.5 font-sans"><span class="text-slate-500">刚才确认：</span>${roleBadge(ch.confirmed_role)}</div>
-                    <div class="break-all text-slate-700 dark:text-slate-200">${escapeHtml(ch.confirmed_name || '—')}</div>
-                    <div class="text-slate-500 mt-0.5">${ch.confirmed_size != null ? escapeHtml(formatCleanBytes(ch.confirmed_size)) : '—'}${ch.confirmed_modified ? ` · ${escapeHtml(ch.confirmed_modified)}` : ''}${ch.confirmed_parent_name ? ` · 属主 ${escapeHtml(ch.confirmed_parent_name)}` : ''}</div>
-                  </div>
-                  <div class="p-1.5 rounded bg-white dark:bg-slate-900/70 border border-amber-200/80 dark:border-amber-800/60">
-                    <div class="flex items-center gap-1.5 mb-0.5 font-sans"><span class="text-slate-500">当前复核：</span>${roleBadge(ch.recomputed_role)}</div>
-                    <div class="break-all text-slate-700 dark:text-slate-200">${escapeHtml(ch.current_name || '—')}</div>
-                    <div class="text-slate-500 mt-0.5">${ch.current_size != null ? escapeHtml(formatCleanBytes(ch.current_size)) : '—'}${ch.current_modified ? ` · ${escapeHtml(ch.current_modified)}` : ''}${ch.current_parent_name ? ` · 属主 ${escapeHtml(ch.current_parent_name)}` : ''}</div>
-                  </div>
-                </div>
-              </div>
-            `).join('')}
-          </div>
-        </details>
-      `).join('');
-
-      const headlineTail = epGroups.size > 0 ? ` · ${sTag || '本季'} 有 ${epGroups.size} 组选择需要核对` : '';
-      return `
-        <div class="p-3 rounded-xl bg-rose-50/80 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800/80 space-y-2 text-xs">
-          <div class="font-bold text-rose-900 dark:text-rose-200">
-            本次未删除文件 · ${escapeHtml(showName)} ${escapeHtml(sTag)}${escapeHtml(headlineTail)}
-          </div>
-          <div class="text-slate-700 dark:text-slate-200">${escapeHtml((res && res.message) || '实盘清单已变化，本次未执行删除。')}</div>
-          ${diffGroupsHtml}
-          <div class="flex flex-wrap items-center gap-2 pt-1">
-            ${recId ? `<button type="button" onclick="reopenCleanPreviewAfterDiff('${escAttr(recId)}', true)" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold">重新预览</button>` : ''}
-            ${inModal ? `<button type="button" onclick="closeModal('cleanPreviewModal')" class="px-2.5 py-1 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] font-medium">暂不处理</button>` : ''}
-            ${pathLinks}
-          </div>
-        </div>`;
     }
 
     function onCleanStrategyChange(strategy) {
@@ -9667,12 +9532,10 @@
         </div>`;
 
       if (p.identity_unverified) {
-        const issues = Array.isArray(p.identity_issues) ? p.identity_issues : [];
         html += `
           <div class="p-3 rounded-xl bg-rose-50/85 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200 space-y-1">
-            <div class="font-bold flex items-center gap-1.5"><i class="fa-solid fa-shield-exclamation" aria-hidden="true"></i><span>对象身份未核实 · 已禁止自动删除（零删除保护）</span></div>
-            <div class="text-[11px]">${escapeHtml(p.reason || '检测到同名副本缺少稳定文件 ID 或存在重复标识，请先核实网盘元数据后再处理。')}</div>
-            ${issues.length ? `<ul class="list-disc pl-4 text-[11px] space-y-0.5">${issues.map(it => `<li>${escapeHtml(it.episode_label || '本季')}：${escapeHtml(it.reason || '')}${Array.isArray(it.missing_fields) && it.missing_fields.length ? `（缺字段：${escapeHtml(it.missing_fields.join(', '))}）` : ''}</li>`).join('')}</ul>` : ''}
+            <div class="font-bold flex items-center gap-1.5"><i class="fa-solid fa-shield-exclamation" aria-hidden="true"></i><span>存在无法区分的同名副本，已暂停自动清理</span></div>
+            <div class="text-[11px]">${escapeHtml(p.reason || '网盘未返回部分同名文件的唯一 ID，为防误删已全部保留，请先在源端核实。')}</div>
           </div>`;
       }
 
@@ -9702,7 +9565,6 @@
             const inputId = `${groupDomId}-c${cIdx}`;
             const tok = String(c.select_token || c.file_id || c.path || c.name || '');
             const compCnt = Array.isArray(c.companions) ? c.companions.length : 0;
-            const shortId = String(c.file_id_short || (c.file_id ? (String(c.file_id).length <= 14 ? c.file_id : `…${String(c.file_id).slice(-10)}`) : ''));
             return `
               <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-2 rounded-lg border ${isKeep ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800/70' : 'bg-red-50/40 dark:bg-red-950/15 border-red-200/80 dark:border-red-900/50'}">
                 <div class="flex items-start gap-2 min-w-0 flex-1">
@@ -9711,8 +9573,7 @@
                     <div class="font-mono text-[11px] break-all ${isKeep ? 'text-slate-900 dark:text-slate-100 font-semibold' : 'text-red-700 dark:text-red-300 line-through'}">${escapeHtml(c.name)}</div>
                     <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
                       <span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">${escapeHtml(fmtBytes(c.size))}</span>
-                      ${shortId ? `<span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 font-mono" title="稳定文件短标识">ID:${escapeHtml(shortId)}</span>` : '<span class="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300 font-semibold">缺 ID</span>'}
-                      ${c.modified ? `<span class="text-slate-500 font-mono">${escapeHtml(c.modified)}</span>` : ''}
+                      ${(grpUnverified && !c.file_id) ? '<span class="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300 font-semibold">缺文件ID</span>' : ''}
                       ${c.profile_summary ? `<span class="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300">${escapeHtml(c.profile_summary)}</span>` : ''}
                       ${c.matches_season_consensus ? `<span class="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 font-semibold">与其余 ${c.consensus_match_count || ''} 集一致</span>` : ''}
                       ${c.recommended_keep ? `<span class="px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-900/50 text-sky-700 dark:text-sky-300">系统推荐</span>` : ''}
@@ -9832,8 +9693,6 @@
           manualOverrides: initialOverrides,
           debounceTimer: null,
           selectionVersion: (cleanPreviewContext.selectionVersion || 0) + 1,
-          lastPreviewsById: {},
-          lastDiffById: {},
         };
         const rCons = document.getElementById('cleanStrategyConsistency');
         const rQual = document.getElementById('cleanStrategyQuality');
@@ -9849,12 +9708,9 @@
       confirmedCleanPlan = null;
       const body = document.getElementById('cleanPreviewBody');
       const confirmButton = document.getElementById('cleanPreviewConfirmBtn');
-      const checkButton = document.getElementById('cleanPreviewCheckBtn');
       const liveEl = document.getElementById('cleanPreviewStatusLive');
       const titleEl = document.getElementById('cleanPreviewTitle');
       if (confirmButton) confirmButton.disabled = true;
-      if (checkButton) checkButton.disabled = true;
-      if (typeof clearCleanPreviewDiffPanel === 'function') clearCleanPreviewDiffPanel();
       if (!isRefresh) {
         if (liveEl) liveEl.textContent = '';
         if (titleEl) titleEl.textContent = title || (ids.length === 1 ? '复核清理计划预览' : `核对所选 ${ids.length} 个剧季副本清理清单`);
@@ -9889,9 +9745,6 @@
         const items = [];
         const resolvedIds = [];
         const videoExtRe = /\.(?:mp4|mkv|avi|mov|m4v|ts|m2ts|wmv|flv|webm|mpg|mpeg|strm|rmvb|vob|iso)$/i;
-        if (hasCtx) {
-          cleanPreviewContext.lastPreviewsById = Object.fromEntries(byId.entries());
-        }
         if (ids.length === 1 && titleEl) {
           const singleRow = byId.get(ids[0]);
           if (singleRow) {
@@ -9948,9 +9801,6 @@
           forceClean: Boolean(forceClean),
           strategy: activeStrategy,
         };
-        if (checkButton) {
-          checkButton.disabled = items.length === 0;
-        }
         if (confirmButton) {
           if (items.length && resolvedIds.length) {
             confirmButton.textContent = items.length === 1
@@ -9982,110 +9832,6 @@
           if (liveEl) liveEl.textContent = `清单更新失败：${error.message}`;
         }
       }
-    }
-
-    async function checkCleanPlanDiffFromPreview() {
-      const plan = confirmedCleanPlan;
-      if (!plan || plan.taskId !== currentTaskId || !Array.isArray(plan.items) || !plan.items.length) return;
-      const checkBtn = document.getElementById('cleanPreviewCheckBtn');
-      const confirmBtn = document.getElementById('cleanPreviewConfirmBtn');
-      const panel = document.getElementById('cleanPreviewDiffPanel');
-      const checkSeq = cleanPreviewSequence;
-      if (checkBtn) checkBtn.disabled = true;
-      setCleanPreviewLiveStatus('正在只读核对实盘清单差异（绝不删除文件）…');
-      try {
-        const blocks = [];
-        let anyBlocked = false;
-        for (const it of plan.items) {
-          const res = await api('/api/archive/clean-check', {
-            method: 'POST',
-            body: JSON.stringify({
-              task_id: plan.taskId,
-              season_record_id: it.id,
-              season_record_ids: [it.id],
-              plan_id: it.planId,
-              force_clean: plan.forceClean,
-            }),
-          });
-          if (checkSeq !== cleanPreviewSequence || plan.taskId !== currentTaskId) return;
-          if (typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext) {
-            cleanPreviewContext.lastDiffById = cleanPreviewContext.lastDiffById || {};
-            cleanPreviewContext.lastDiffById[it.id] = res;
-          }
-          if (!res.ok) anyBlocked = true;
-          blocks.push(renderCleanDiffReportHtml(res, it, { inModal: true }));
-        }
-        if (panel) {
-          panel.innerHTML = blocks.join('');
-          if (panel.classList && typeof panel.classList.remove === 'function') {
-            panel.classList.remove('hidden');
-          }
-        }
-        if (anyBlocked) {
-          confirmedCleanPlan = null;
-          if (confirmBtn) confirmBtn.disabled = true;
-          setCleanPreviewLiveStatus('检测到实盘差异，本次未删除文件，请查看差异或重新预览。');
-        } else {
-          setCleanPreviewLiveStatus('只读核对通过：当前实盘与已确认清单一致。');
-        }
-      } catch (err) {
-        if (checkSeq === cleanPreviewSequence) {
-          setCleanPreviewLiveStatus(`差异核对失败：${err.message}`);
-        }
-      } finally {
-        if (checkBtn && checkSeq === cleanPreviewSequence && confirmedCleanPlan && confirmedCleanPlan.items.length) {
-          checkBtn.disabled = false;
-        }
-      }
-    }
-
-    async function reopenCleanPreviewAfterDiff(recordId, preserveUnchangedOverrides = false) {
-      const recId = String(recordId || '').trim();
-      if (!recId) return;
-      const progModal = document.getElementById('downloadProgressModal');
-      if (progModal && progModal.classList && !progModal.classList.contains('hidden')) {
-        closeModal('downloadProgressModal');
-      }
-      const nextOverrides = {};
-      if (preserveUnchangedOverrides && typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext) {
-        const oldRecMap = (cleanPreviewContext.manualOverrides || {})[recId];
-        const prevRow = (cleanPreviewContext.lastPreviewsById || {})[recId];
-        const lastDiff = (cleanPreviewContext.lastDiffById || {})[recId];
-        if (oldRecMap && prevRow && Array.isArray(prevRow.decision_groups)) {
-          const changedEps = new Set();
-          for (const ch of ((lastDiff && Array.isArray(lastDiff.changes)) ? lastDiff.changes : [])) {
-            for (const ep of (Array.isArray(ch.episodes) ? ch.episodes : [])) {
-              changedEps.add(Number(ep));
-            }
-          }
-          const keptMap = {};
-          for (const dg of prevRow.decision_groups) {
-            const gid = String(dg.group_id || '');
-            if (!gid || !oldRecMap[gid] || dg.identity_unverified) continue;
-            const grpEps = Array.isArray(dg.episodes) ? dg.episodes : [];
-            const isChangedGroup = grpEps.some(e => changedEps.has(Number(e)));
-            if (isChangedGroup) continue;
-            // 仅对仍具稳定 ID 且未发生差异的组回填原人工选择
-            const validStableIds = new Set(
-              (Array.isArray(dg.candidates) ? dg.candidates : [])
-                .map(c => String(c.file_id || ''))
-                .filter(Boolean)
-            );
-            const preserved = oldRecMap[gid].filter(tok => validStableIds.has(String(tok || '')));
-            if (preserved.length > 0) keptMap[gid] = preserved;
-          }
-          if (Object.keys(keptMap).length > 0) {
-            nextOverrides[recId] = keptMap;
-          }
-        }
-      }
-      const strategy = (typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext && cleanPreviewContext.strategy) || 'consistency_first';
-      const forceClean = Boolean(typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext && cleanPreviewContext.forceClean);
-      await openCleanPreview([recId], '', forceClean, {
-        isRefresh: false,
-        strategy,
-        initialOverrides: nextOverrides,
-      });
     }
 
     // ── 10.2 清理源端冗余残留 ────────────────────────────────
@@ -10756,7 +10502,6 @@
           clearTimeout(cleanPreviewContext.debounceTimer);
           cleanPreviewContext.debounceTimer = null;
         }
-        if (typeof clearCleanPreviewDiffPanel === 'function') clearCleanPreviewDiffPanel();
       }
       if (id === 'batchDiscardModal') {
         batchDiscardSequence += 1;
@@ -15360,13 +15105,9 @@
                 const partial = res.outcome === 'partial';
                 const skipped = res.outcome === 'skipped';
                 const label = partial ? '部分执行' : skipped ? '暂缓清理' : '清理失败';
-                if (typeof cleanPreviewContext !== 'undefined' && cleanPreviewContext) {
-                  cleanPreviewContext.lastDiffById = cleanPreviewContext.lastDiffById || {};
-                  cleanPreviewContext.lastDiffById[item.id] = res;
-                }
-                appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ${label}：【${escapeHtml(item.name)}】${escapeHtml(res.message || '请更新清单')}</span>`);
-                if (typeof renderCleanDiffReportHtml === 'function' && (partial || (Array.isArray(res.changes) && res.changes.length > 0))) {
-                  appendLog(renderCleanDiffReportHtml(res, item, { inModal: false }));
+                appendLog(`<span class="text-amber-400 font-bold">[${getNowTimestamp()}] ${label}：【${escapeHtml(item.name)}】${escapeHtml(res.message || '请重新打开预览确认')}</span>`);
+                if (!partial && Array.isArray(res.warnings) && res.warnings.length === 1 && res.warnings[0] && !(res.message || '').includes(res.warnings[0])) {
+                  appendLog(`<span class="text-slate-300">[${getNowTimestamp()}] 说明：${escapeHtml(res.warnings[0])}</span>`);
                 }
                 if (Array.isArray(res.warnings) && res.warnings.length > 2) {
                   const rows = res.warnings.map(w => `<li>${escapeHtml(w)}</li>`).join('');
