@@ -6,11 +6,11 @@ Windows 和 Docker 共用主仓源码。选一种方式即可。已有服务时�
 
 ## 取得程序
 
-准备 Git。运行以下命令可固定到 v2.6.44。也可以从 [v2.6.44 源码页](https://github.com/hailanbb/mediaflow/tree/v2.6.44) 下载 ZIP，解压后进入包含 `app/` 和 `docker-compose.yml` 的目录。固定标签中的说明沿用发布当时的布局，本文档在主仓默认分支更新。
+准备 Git。运行以下命令可固定到 v2.6.45。也可以从 [v2.6.45 源码页](https://github.com/hailanbb/mediaflow/tree/v2.6.45) 下载 ZIP，解压后进入包含 `app/` 和 `docker-compose.yml` 的目录。固定标签中的说明沿用发布当时的布局，本文档在主仓默认分支更新。
 
 ```sh
-git clone --branch v2.6.44 --single-branch https://github.com/hailanbb/mediaflow.git MediaFlow-2.6.44
-cd MediaFlow-2.6.44
+git clone --branch v2.6.45 --single-branch https://github.com/hailanbb/mediaflow.git MediaFlow-2.6.45
+cd MediaFlow-2.6.45
 ```
 
 ## Windows
@@ -65,7 +65,7 @@ chmod +x /root/docker/mediaflow/mf.sh
 
 | 想完成的事 | 在 `.env` 中核对 | 怎样判断填对了 |
 | --- | --- | --- |
-| 读取和整理网盘 | `MF_CD2_URL`、`MF_CD2_TOKEN` | 工作台能浏览 CD2 目录。容器里的 localhost 指向容器自身。 |
+| 读取和整理网盘 | `MF_CD2_URL`、`MF_CD2_TOKEN`（外网直达跳转可选配 `MF_CD2_WEB_URL`） | 工作台能浏览 CD2 目录。容器里的 localhost 指向容器自身；若内网连接口、外网打开 CD2 目录链接，可在 `.env` 或「系统配置 → CloudDrive2」填写 `CD2 网页直达地址 (cd2_web_url)`。 |
 | 指定来源和去向 | `MF_SOURCE_ROOT`、`MF_ARCHIVE_ROOT` | 使用 CD2 里可见的路径，例如 `/Media/Incoming` 和 `/Media/Archive`。把源端和归档放在互不包含的目录。 |
 | 对照媒体库 | `MF_LIBRARY_ROOT` | 对应播放器扫描的 CD2 根路径。直接扫描归档时可与归档根一致。 |
 | 补缺、订阅、整理修复 | `MF_MP_URL`、`MF_MP_TOKEN` | 查询能返回 MP 的结果。提交资源前还需在 MP 配置站点和下载器。 |

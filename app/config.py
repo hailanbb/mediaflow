@@ -13,13 +13,14 @@ from typing import Any, Callable
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.6.44"
+VERSION = "2.6.45"
 
 _log = logging.getLogger("mediaflow.config")
 
 # service_overrides.json 允许覆盖的外部服务字段白名单（豆瓣继续独占 douban_gateway.json）
 SERVICE_OVERRIDE_WHITELIST: frozenset[str] = frozenset({
     "cd2_url",
+    "cd2_web_url",
     "cd2_token",
     "mp_url",
     "mp_token",
@@ -55,6 +56,8 @@ class Settings(BaseSettings):
     # ── CloudDrive2 连接 ──────────────────────────────────
     # 使用 gRPC-Web + Token 认证（与现有 tv-workflow 一致）
     cd2_url: str = ""
+    # 可选：浏览器点击卡片「源端/归档目标/直达源目录」时跳转的 CD2 网页端根地址（外网访问推荐配置，留空回退 cd2_url）
+    cd2_web_url: str = ""
     cd2_token: str = ""
 
     # ── MoviePilot 连接 ───────────────────────────────────

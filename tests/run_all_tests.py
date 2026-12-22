@@ -21,6 +21,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "CD2 外网/浏览器网页直达地址 (cd2_web_url)、自动推断、热保存同步与系统图标对外抓取专项验收", "cmd": [sys.executable, "tests/test_v2645_cd2_web_url_and_brand_icon.py"], "type": "python"},
     {"name": "v2.6.44 待复核清理确定性排序、稳定ID对象对齐、带Emby刮削交换一步直清与写前核验后端验收", "cmd": [sys.executable, "tests/test_v2643_review_clean_stability.py"], "type": "python"},
     {"name": "v2.6.44 待复核清理极简两步闭环、快选竞态防护与简明白话回执前端验收", "cmd": ["node", "tests/test_v2643_review_clean_ui.js"], "type": "node"},
     {"name": "v2.6.40 系统配置中心、网盘实盘治理下线、防自锁与接口状态全链路后端验收", "cmd": [sys.executable, "tests/test_v2640_system_settings_and_decommission.py"], "type": "python"},

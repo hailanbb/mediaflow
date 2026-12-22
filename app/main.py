@@ -8,7 +8,7 @@ from collections.abc import AsyncGenerator
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from pathlib import Path
@@ -209,9 +209,26 @@ async def auth_middleware(request: Request, call_next):
 
     cur_settings = get_settings()
     is_public = (
-        raw_path in ("/", "/index.html", "/favicon.ico", "/api/system/version", "/api/system/ready")
+        raw_path in (
+            "/",
+            "/index.html",
+            "/favicon.ico",
+            "/favicon.svg",
+            "/favicon.png",
+            "/apple-touch-icon.png",
+            "/apple-touch-icon-precomposed.png",
+            "/logo.png",
+            "/icon.png",
+            "/site.webmanifest",
+            "/manifest.json",
+            "/api/system/version",
+            "/api/system/ready",
+        )
         or raw_path.startswith(("/static/", "/docs", "/openapi.json", "/api/system/health"))
-        or (not raw_path.startswith("/api/") and raw_path.endswith((".html", ".css", ".js", ".ico", ".png", ".svg", ".woff", ".woff2")))
+        or (
+            not raw_path.startswith("/api/")
+            and raw_path.endswith((".html", ".css", ".js", ".ico", ".png", ".svg", ".woff", ".woff2", ".webmanifest"))
+        )
     )
     if not is_public and cur_settings.auth_token:
         auth_header = request.headers.get("Authorization", "")
@@ -229,6 +246,52 @@ app.include_router(api_router)
 import pathlib
 
 _frontend_dir = pathlib.Path(__file__).resolve().parent.parent / "frontend"
+_assets_dir = _frontend_dir / "assets"
+
+
+def _serve_brand_asset(filename: str, media_type: str):
+    target = _assets_dir / filename
+    if not target.exists():
+        return JSONResponse(status_code=404, content={"detail": f"Asset not found: {filename}"})
+    return FileResponse(
+        path=target,
+        media_type=media_type,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon_ico():
+    """标准站点图标（供浏览器及各类第三方导航面板直接抓取）。"""
+    return _serve_brand_asset("favicon.ico", "image/x-icon")
+
+
+@app.get("/favicon.svg", include_in_schema=False)
+async def favicon_svg():
+    """矢量站点图标（SVG）。"""
+    return _serve_brand_asset("icon.svg", "image/svg+xml")
+
+
+@app.get("/favicon.png", include_in_schema=False)
+@app.get("/icon.png", include_in_schema=False)
+@app.get("/logo.png", include_in_schema=False)
+async def favicon_png():
+    """高清 PNG 系统图标（供第三方面板、书签与图标抓取器直接读取）。"""
+    return _serve_brand_asset("icon-192.png", "image/png")
+
+
+@app.get("/apple-touch-icon.png", include_in_schema=False)
+@app.get("/apple-touch-icon-precomposed.png", include_in_schema=False)
+async def apple_touch_icon():
+    """Apple / 移动端主屏幕与第三方抓取标准 180×180 图标。"""
+    return _serve_brand_asset("apple-touch-icon.png", "image/png")
+
+
+@app.get("/site.webmanifest", include_in_schema=False)
+@app.get("/manifest.json", include_in_schema=False)
+async def web_manifest():
+    """Web App Manifest（声明系统名称、主题色与多尺寸图标清单）。"""
+    return _serve_brand_asset("site.webmanifest", "application/manifest+json")
 
 
 @app.get("/")

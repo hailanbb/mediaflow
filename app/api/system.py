@@ -96,10 +96,14 @@ async def readiness():
 
 @router.get("/version")
 async def app_version():
-    """不依赖外部健康探测的运行版本；首页与本接口共用唯一版本源（附带脱敏 CD2 Web 根地址供目录直达）。"""
+    """不依赖外部健康探测的运行版本；首页与本接口共用唯一版本源（附带脱敏 CD2 接口与网页直达根地址）。"""
     settings = get_settings()
     return JSONResponse(
-        {"version": VERSION, "cd2_url": (getattr(settings, "cd2_url", "") or "").strip().rstrip("/")},
+        {
+            "version": VERSION,
+            "cd2_url": (getattr(settings, "cd2_url", "") or "").strip().rstrip("/"),
+            "cd2_web_url": (getattr(settings, "cd2_web_url", "") or "").strip().rstrip("/"),
+        },
         headers={"Cache-Control": "no-store"},
     )
 
@@ -924,13 +928,14 @@ async def test_douban_gateway_channels(payload: dict = Body(default={})) -> dict
 
 @router.get("/config/roots")
 async def get_roots() -> dict:
-    """返回已配置的源路径、归档路径、CD2 Web 地址（不含任何凭据）与补缺参数。"""
+    """返回已配置的源路径、归档路径、CD2 接口/网页直达地址（不含任何凭据）与补缺参数。"""
     settings = get_settings()
     return {
         "source_root": settings.source_root,
         "archive_root": settings.archive_root,
         "library_root": settings.library_root,
         "cd2_url": (settings.cd2_url or "").strip().rstrip("/"),
+        "cd2_web_url": (getattr(settings, "cd2_web_url", "") or "").strip().rstrip("/"),
         "gap_fill_min_seeders": settings.gap_fill_min_seeders,
         "gap_fill_extra_sites": settings.gap_fill_extra_sites,
         "version": _VERSION,

@@ -48,7 +48,7 @@ log = logging.getLogger("mediaflow.service_config")
 SERVICE_IDS: tuple[str, ...] = ("cd2", "moviepilot", "tmdb", "douban", "neodb")
 
 SERVICE_FIELD_MAP: dict[str, tuple[str, ...]] = {
-    "cd2": ("cd2_url", "cd2_token"),
+    "cd2": ("cd2_url", "cd2_web_url", "cd2_token"),
     "moviepilot": ("mp_url", "mp_token"),
     "tmdb": ("tmdb_api_key",),
     "douban": (
@@ -70,6 +70,7 @@ SECRET_FIELDS: frozenset[str] = frozenset({
 
 URL_FIELDS: frozenset[str] = frozenset({
     "cd2_url",
+    "cd2_web_url",
     "mp_url",
     "douban_proxy_base",
     "neodb_base_url",
@@ -446,6 +447,7 @@ async def get_services_settings_payload(db: AsyncSession | None = None) -> dict[
     ]
 
     cd2_url_val = str(settings.cd2_url or "").strip().rstrip("/")
+    cd2_web_url_val = str(settings.cd2_web_url or "").strip().rstrip("/")
     cd2_has_tok = bool(str(settings.cd2_token or "").strip())
     mp_url_val = str(settings.mp_url or "").strip().rstrip("/")
     mp_has_tok = bool(str(settings.mp_token or "").strip())
@@ -458,6 +460,7 @@ async def get_services_settings_payload(db: AsyncSession | None = None) -> dict[
             "display_name": "CloudDrive2",
             "config": {
                 "cd2_url": cd2_url_val,
+                "cd2_web_url": cd2_web_url_val,
                 "has_cd2_token": cd2_has_tok,
                 "paired_ready": bool(cd2_url_val and cd2_has_tok),
                 "roots": cd2_roots,
@@ -819,7 +822,17 @@ async def test_service_draft(service_id: str, payload: dict[str, Any] | None = N
             roots=roots,
             timeout=10.0,
         )
-        return {"service": "cd2", **res}
+        cand_web = str(candidate.get("cd2_web_url") or "").strip().rstrip("/")
+        return {
+            "service": "cd2",
+            "cd2_web_url": cand_web,
+            "cd2_web_url_note": (
+                f"网页直达地址格式有效（{cand_web}），请通过浏览器点击「试开网页端」确认外网可达性"
+                if cand_web
+                else "未单独指定网页直达地址（内网沿用服务地址，外网访问时自动按当前域名推断）"
+            ),
+            **res,
+        }
 
     if svc == "moviepilot":
         from app.clients.moviepilot import MoviePilotClient

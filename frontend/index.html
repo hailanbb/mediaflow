@@ -5,7 +5,18 @@
   <meta name="mediaflow-version" content="__MEDIAFLOW_VERSION__">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>MediaFlow - 智能媒体库整理与归档工作台</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🎬</text></svg>">
+  <meta name="application-name" content="MediaFlow">
+  <meta name="apple-mobile-web-app-title" content="MediaFlow">
+  <meta name="theme-color" content="#4f46e5">
+  <meta property="og:title" content="MediaFlow - 智能媒体库整理与归档工作台">
+  <meta property="og:image" content="/static/assets/icon-512.png">
+  <link rel="icon" href="/favicon.ico" sizes="any">
+  <link rel="icon" type="image/svg+xml" href="/static/assets/icon.svg?v=__MEDIAFLOW_VERSION__">
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/assets/favicon-32x32.png?v=__MEDIAFLOW_VERSION__">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/assets/icon-192.png?v=__MEDIAFLOW_VERSION__">
+  <link rel="shortcut icon" href="/favicon.ico">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="manifest" href="/site.webmanifest">
   <link rel="stylesheet" href="/static/assets/mediaflow.css?v=__MEDIAFLOW_VERSION__">
   <link rel="stylesheet" href="/static/assets/icons.css?v=__MEDIAFLOW_VERSION__">
   <style>
@@ -1437,9 +1448,7 @@
       <!-- 系统Logo与优化后的系统名称 -->
       <div class="flex items-center gap-4 min-w-0 flex-1">
         <div class="flex items-center space-x-3 cursor-pointer shrink-0" onclick="showTaskDetailView()">
-          <div class="w-9 h-9 rounded-xl bg-gradient-to-tr from-indigo-600 to-indigo-400 flex items-center justify-center shadow-md shadow-indigo-500/20 text-white">
-            <i class="fa-solid fa-layer-group text-base"></i>
-          </div>
+          <img src="/static/assets/icon.svg?v=__MEDIAFLOW_VERSION__" alt="MediaFlow" width="36" height="36" class="w-9 h-9 rounded-xl shadow-md shadow-indigo-500/20 shrink-0">
           <div>
             <div class="flex items-center gap-2">
               <span class="text-base font-bold tracking-tight text-slate-900 dark:text-white">MediaFlow</span>
@@ -1614,6 +1623,18 @@
 
     <!-- ================= 右侧主工作区 (任务初检结果看板 / MoviePilot 运维视图) ================= -->
     <main class="flex-1 min-w-0 space-y-6">
+
+      <!-- 外网访问且尚未单独配置 CD2 网页直达地址时的轻量可关闭引导条（内网或已配置时自动隐藏） -->
+      <div id="cd2WanFallbackNotice" class="hidden rounded-xl px-3.5 py-2.5 bg-amber-50/90 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-800/80 text-xs text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0 flex-1">
+          <i class="fa-solid fa-globe text-amber-500 shrink-0" aria-hidden="true"></i>
+          <span id="cd2WanFallbackNoticeText" class="leading-relaxed">当前正在外网访问，已自动按当前访问域名推断 CD2 网页直达地址；若 CD2 使用独立外网域名或不同端口，请在系统配置中填写「CD2 网页直达地址」。</span>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button type="button" onclick="openSystemSettingsView('services', 'cd2')" class="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold cursor-pointer">配置 CD2 网页直达地址</button>
+          <button type="button" onclick="dismissCd2WanFallbackNotice()" class="px-2 py-1 rounded-lg border border-amber-300 dark:border-amber-700 hover:bg-amber-100/80 dark:hover:bg-amber-900/40 text-amber-700 dark:text-amber-300 text-[11px] cursor-pointer">暂不提醒</button>
+        </div>
+      </div>
 
       <!-- ================= 视图 A：初检任务结果看板 (默认主视图) ================= -->
       <div id="taskDetailView" class="space-y-6">
@@ -5688,7 +5709,7 @@
     let currentCategory = 'archive';
     let currentGapView = 'todo';
     let _lastGapTaskId = null;
-    let configRoots = { source_root: '/115/Library_incs/nas', archive_root: '/115/Library_incs/nas.finish', cd2_url: '' };
+    let configRoots = { source_root: '/115/Library_incs/nas', archive_root: '/115/Library_incs/nas.finish', cd2_url: '', cd2_web_url: '' };
 
     function normalizeCd2DirPath(dirPath) {
       const raw = String(dirPath || '').trim();
@@ -5709,12 +5730,161 @@
     }
 
     function buildCd2WebUrl(dirPath) {
-      const rawBase = String((configRoots && configRoots.cd2_url) || '').trim();
+      const opts = (arguments.length > 1 && arguments[1] && typeof arguments[1] === 'object') ? arguments[1] : null;
+      const roots = (opts && opts.roots) || ((typeof configRoots !== 'undefined' && configRoots) ? configRoots : {});
+      const stripBase = (raw) => String(raw || '').trim().replace(/[?#].*$/, '').replace(/\/+$/, '');
+      const explicitWeb = stripBase(roots.cd2_web_url || '');
+      const apiBase = stripBase(roots.cd2_url || '');
+
+      const formatHost = (host) => {
+        const h = String(host || '').trim().replace(/^\[|\]$/g, '');
+        return h.includes(':') ? `[${h}]` : h;
+      };
+      const classifyHost = (rawHost) => {
+        const h = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+        if (!h) return 'empty';
+        if (
+          h === 'localhost' ||
+          h === '::1' ||
+          h === '0.0.0.0' ||
+          h === '::' ||
+          h === 'host.docker.internal' ||
+          h === 'gateway.docker.internal' ||
+          /^127(?:\.\d{1,3}){3}$/.test(h) ||
+          h.endsWith('.localhost')
+        ) {
+          return 'loopback';
+        }
+        const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+        if (ipv4) {
+          const a = Number(ipv4[1]);
+          const b = Number(ipv4[2]);
+          const c = Number(ipv4[3]);
+          const d = Number(ipv4[4]);
+          if (a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+            if (a === 172 && b === 17 && c === 0 && d === 1) return 'docker_internal';
+            if (a === 10) return 'private';
+            if (a === 172 && b >= 16 && b <= 31) return 'private';
+            if (a === 192 && b === 168) return 'private';
+            if (a === 169 && b === 254) return 'private';
+            if (a === 100 && b >= 64 && b <= 127) return 'cgnat';
+            return 'public';
+          }
+        }
+        if (h.includes(':')) {
+          if (h === '::1' || h === '::') return 'loopback';
+          if (/^f[cd][0-9a-f]{0,2}:/i.test(h) || /^fe[89ab][0-9a-f]?:/i.test(h)) return 'private';
+          return 'public';
+        }
+        if (!h.includes('.')) return 'docker_internal';
+        if (h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home.arpa') || h.endsWith('.internal')) {
+          return 'private';
+        }
+        return 'public';
+      };
+
+      let resolvedBase = '';
+      let mode = 'none';
+      let pageHost = '';
+      let pageProtocol = '';
+      let pagePort = '';
+
+      const loc = (opts && opts.location) || (typeof window !== 'undefined' && window && window.location ? window.location : null);
+      if (loc && loc.hostname) {
+        pageHost = String(loc.hostname || '').trim();
+        pageProtocol = String(loc.protocol || '').trim().toLowerCase();
+        pagePort = String(loc.port || '').trim();
+      }
+
+      if (explicitWeb) {
+        resolvedBase = explicitWeb;
+        mode = 'explicit';
+      } else if (apiBase) {
+        resolvedBase = apiBase;
+        mode = 'direct';
+        if (pageHost && (pageProtocol === 'http:' || pageProtocol === 'https:')) {
+          const parsed = apiBase.match(/^(https?:)\/\/(\[[^\]]+\]|[^/:?#]+)(?::(\d+))?([^?#]*)$/i);
+          if (parsed) {
+            const cd2Proto = parsed[1].toLowerCase();
+            const cd2Host = parsed[2];
+            const cd2Port = parsed[3] || '';
+            const cd2Path = (parsed[4] || '').replace(/\/+$/, '');
+            const cd2Class = classifyHost(cd2Host);
+            const pageClass = classifyHost(pageHost);
+            const normCd2 = cd2Host.toLowerCase().replace(/^\[|\]$/g, '');
+            const normPage = pageHost.toLowerCase().replace(/^\[|\]$/g, '');
+
+            const rewriteInternal = (
+              (cd2Class === 'loopback' || cd2Class === 'docker_internal') &&
+              pageClass !== 'empty' &&
+              normPage !== normCd2 &&
+              !(cd2Class === 'loopback' && pageClass === 'loopback')
+            );
+            const rewriteLanOnWan = (
+              cd2Class === 'private' &&
+              (pageClass === 'public' || pageClass === 'cgnat')
+            );
+            if (rewriteInternal || rewriteLanOnWan) {
+              const targetProto = (pageProtocol === 'https:' || cd2Proto === 'https:') ? 'https:' : 'http:';
+              const targetPort = cd2Port ? `:${cd2Port}` : '';
+              resolvedBase = `${targetProto}//${formatHost(pageHost)}${targetPort}${cd2Path}`;
+              mode = rewriteLanOnWan ? 'inferred_wan' : 'inferred_host';
+            }
+          }
+        }
+      }
+
+      if (opts && opts.metaOnly) {
+        return {
+          base: resolvedBase,
+          mode,
+          inferred: mode === 'inferred_wan' || mode === 'inferred_host',
+          explicitUrl: explicitWeb,
+          apiUrl: apiBase,
+          pageHost,
+          pageProtocol,
+          pagePort,
+        };
+      }
+
       const cleanPath = normalizeCd2DirPath(dirPath);
-      if (!rawBase || !cleanPath) return '';
-      const base = rawBase.replace(/[?#].*$/, '').replace(/\/+$/, '');
+      if (!resolvedBase || !cleanPath) return '';
+      const base = resolvedBase.replace(/[?#].*$/, '').replace(/\/+$/, '');
       if (!base) return '';
       return `${base}/?page=files&path=${encodeURIComponent(cleanPath)}`;
+    }
+
+    function getCd2WebBaseMeta(rootsOverride = null, locOverride = null) {
+      if (typeof buildCd2WebUrl !== 'function') {
+        return { base: '', mode: 'none', inferred: false, explicitUrl: '', apiUrl: '', pageHost: '', pageProtocol: '', pagePort: '' };
+      }
+      return buildCd2WebUrl('/', { metaOnly: true, roots: rootsOverride || undefined, location: locOverride || undefined });
+    }
+
+    function refreshCd2WebUrlNotice() {
+      if (typeof document === 'undefined' || typeof document.getElementById !== 'function') return;
+      const bar = document.getElementById('cd2WanFallbackNotice');
+      const txt = document.getElementById('cd2WanFallbackNoticeText');
+      if (!bar) return;
+      let dismissed = false;
+      try { dismissed = sessionStorage.getItem('mf_cd2_wan_notice_dismissed') === '1'; } catch (_) {}
+      const meta = getCd2WebBaseMeta();
+      if (meta.inferred && !dismissed) {
+        if (txt) {
+          const reason = meta.mode === 'inferred_wan'
+            ? `当前正在外网访问，已自动将 CD2 内网地址 (${meta.apiUrl}) 替换为 ${meta.base}。若 CD2 使用独立外网域名或不同端口，请配置「CD2 网页直达地址」。`
+            : `当前 CD2 接口地址 (${meta.apiUrl}) 仅限本机/容器内部访问，已自动替换为 ${meta.base}；如需固定其他访问地址，可配置「CD2 网页直达地址」。`;
+          txt.textContent = reason;
+        }
+        bar.classList.remove('hidden');
+      } else {
+        bar.classList.add('hidden');
+      }
+    }
+
+    function dismissCd2WanFallbackNotice() {
+      try { sessionStorage.setItem('mf_cd2_wan_notice_dismissed', '1'); } catch (_) {}
+      document.getElementById('cd2WanFallbackNotice')?.classList.add('hidden');
     }
 
     function isCd2SubpathOrEqual(childPath, rootPath) {
@@ -5824,7 +5994,11 @@
       const jump = resolveCd2SeasonJumpTargets(item, safeEv);
       const cov = (typeof getSeasonCoverageBreakdown === 'function') ? getSeasonCoverageBreakdown(item) : { source_episodes: [], archived_episodes: [] };
       const unit = (typeof getSeasonUnitWord === 'function') ? getSeasonUnitWord(item) : '集';
-      const cd2Configured = Boolean(String((configRoots && configRoots.cd2_url) || '').trim());
+      const cd2Configured = Boolean(String((configRoots && (configRoots.cd2_web_url || configRoots.cd2_url)) || '').trim());
+      const cd2BaseMeta = (typeof buildCd2WebUrl === 'function') ? buildCd2WebUrl('/', { metaOnly: true }) : null;
+      const cd2InferSuffix = (cd2BaseMeta && cd2BaseMeta.inferred)
+        ? '（未单独设置 CD2 网页直达地址，已自动替换为当前访问域名；若 CD2 为独立外网域名/端口请前往系统配置修改）'
+        : '';
       const locations = [];
       const seenPaths = new Set();
 
@@ -5846,7 +6020,7 @@
           verified: jump.srcStatus === 'verified',
           status: jump.srcStatus,
           fallbackReason: jump.srcFallbackReason,
-          hint: jump.srcHint,
+          hint: `${jump.srcHint || ''}${cd2InferSuffix}`,
           url,
           canOpen: Boolean(url),
           canCopy: Boolean(jump.srcOrigPath || openP),
@@ -5910,7 +6084,7 @@
           status: jump.arcStatus,
           differsFromPlanned: jump.arcDiffersFromPlanned,
           fallbackReason: jump.arcFallbackReason,
-          hint: jump.arcHint,
+          hint: `${jump.arcHint || ''}${cd2InferSuffix}`,
           url,
           canOpen: Boolean(url),
           canCopy: Boolean(jump.arcVerifiedPath || jump.arcPlannedPath || openP),
@@ -6024,7 +6198,11 @@
     function renderCd2DirJumpBtn(dirPath, label = '直达 CD2', titleHint = '') {
       const url = buildCd2WebUrl(dirPath);
       if (!url) return '';
-      const tip = titleHint || `在 CloudDrive2 网页端直接打开目录：${dirPath}`;
+      const baseMeta = buildCd2WebUrl('/', { metaOnly: true });
+      const inferSuffix = (baseMeta && baseMeta.inferred)
+        ? '（已自动替换为当前访问域名；若 CD2 使用独立外网域名或端口，请在系统配置 → CloudDrive2 填写网页直达地址）'
+        : '';
+      const tip = `${titleHint || `在 CloudDrive2 网页端直接打开目录：${dirPath}`}${inferSuffix}`;
       return `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(tip)}" class="inline-flex items-center gap-1 ml-1.5 px-2 py-0.5 rounded-md border border-sky-300 dark:border-sky-700/80 bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 hover:border-sky-400 text-[11px] font-medium align-baseline transition-colors no-underline"><i class="fa-solid fa-folder-open text-[10px]"></i><span>${escapeHtml(label)}</span><i class="fa-solid fa-arrow-up-right-from-square text-[9px] opacity-80"></i></a>`;
     }
 
@@ -6034,8 +6212,10 @@
       const pageVersion = document.querySelector('meta[name="mediaflow-version"]')?.content || '';
       try {
         const data = await api('/api/system/version', {cache: 'no-store'});
-        if (data && data.cd2_url && configRoots) {
-          configRoots.cd2_url = data.cd2_url;
+        if (data && configRoots) {
+          if (data.cd2_url !== undefined) configRoots.cd2_url = data.cd2_url || '';
+          if (data.cd2_web_url !== undefined) configRoots.cd2_web_url = data.cd2_web_url || '';
+          if (typeof refreshCd2WebUrlNotice === 'function') refreshCd2WebUrlNotice();
         }
         if (badge && data.version) {
           const mismatch = pageVersion && !pageVersion.startsWith('__') && pageVersion !== data.version;
@@ -16222,8 +16402,10 @@
       const renderPathItem = (raw) => {
         const info = _classifyCd2Path(raw);
         const url = (typeof buildCd2WebUrl === 'function') ? buildCd2WebUrl(raw) : '';
+        const meta = (typeof buildCd2WebUrl === 'function') ? buildCd2WebUrl('/', { metaOnly: true }) : null;
+        const openTip = `在 CloudDrive2 打开目录：${raw}${(meta && meta.inferred) ? '（已按当前访问域名自动推断，可在系统配置中指定固定网页直达地址）' : ''}`;
         const openLink = url
-          ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" title="在 CloudDrive2 打开目录：${escapeHtml(raw)}" class="px-1.5 py-0.5 rounded border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 text-[10px] font-semibold no-underline">打开 ↗</a>`
+          ? `<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(openTip)}" class="px-1.5 py-0.5 rounded border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 text-[10px] font-semibold no-underline">打开 ↗</a>`
           : '';
         return `<span class="inline-flex items-center gap-1 max-w-full"><button type="button" class="sub-cd2-path-btn sub-cd2-path-${info.kind}" data-copy-path="${escapeHtml(raw)}" title="点击复制完整 CD2 路径：${escapeHtml(raw)}" onclick="copySubCd2Path(this)"><i class="fa-regular fa-folder-open flex-shrink-0"></i><span class="sub-cd2-path-tag">${info.label}</span><span class="sub-cd2-path-text">${escapeHtml(info.relPath)}</span><i class="fa-regular fa-copy sub-cd2-path-copy"></i></button>${openLink}</span>`;
       };
@@ -20522,13 +20704,22 @@
     }
     // ── 13. 页面初始化 ───────────────────────────────────────
     (async function init() {
-      // 并发加速首屏初始握手：优先并发加载任务列表、健康检查与配置，消灭首屏等待闪烁
+      // 先同步拉取纯内存根路径与 CD2 网页直达地址（<2ms），避免首批卡片渲染与配置竞态产生空链接
+      try {
+        const r = await api('/api/system/config/roots');
+        if (r && typeof r === 'object') {
+          configRoots = { ...configRoots, ...r };
+          if (typeof refreshCd2WebUrlNotice === 'function') refreshCd2WebUrlNotice();
+        }
+      } catch (e) {
+        console.warn('加载配置根路径失败:', e);
+      }
+      // 并发加速首屏初始握手：优先并发加载任务列表、健康检查与补缺站点配置
       try {
         await Promise.allSettled([
           loadTasks(),
           checkAppVersion(),
           checkHealth(),
-          api('/api/system/config/roots').then(r => { configRoots = r; }).catch(e => console.warn('加载配置根路径失败:', e)),
           loadGapFillSitesRules(false)
         ]);
       } catch (e) {
@@ -21139,8 +21330,8 @@
         if (svcId === 'cd2') {
           _sysCfgState.serviceDrafts[svcId] = {
             dirty: false,
-            fields: { cd2_url: cfg.cd2_url || '', cd2_token: '' },
-            actions: { cd2_url: 'keep', cd2_token: 'keep' },
+            fields: { cd2_url: cfg.cd2_url || '', cd2_web_url: cfg.cd2_web_url || '', cd2_token: '' },
+            actions: { cd2_url: 'keep', cd2_web_url: 'keep', cd2_token: 'keep' },
           };
         } else if (svcId === 'moviepilot') {
           _sysCfgState.serviceDrafts[svcId] = {
@@ -21244,7 +21435,7 @@
         const lat = s.health?.latency_ms != null && s.health.latency_ms > 0 ? `${s.health.latency_ms}ms` : '—';
         const checkedAt = _formatSysCfgTime(s.health?.checked_at);
         let summary = '';
-        if (sid === 'cd2') summary = s.config.cd2_url ? `${s.config.cd2_url}${s.config.has_cd2_token ? ' · 已配令牌' : ' · 缺令牌'}` : '未配置地址';
+        if (sid === 'cd2') summary = s.config.cd2_url ? `${s.config.cd2_url}${s.config.cd2_web_url ? ` · 网页直达 ${s.config.cd2_web_url}` : ''}${s.config.has_cd2_token ? ' · 已配令牌' : ' · 缺令牌'}` : '未配置地址';
         else if (sid === 'moviepilot') summary = s.config.mp_url ? `${s.config.mp_url}${s.config.has_mp_token ? ' · 已配令牌' : ' · 缺令牌'}` : '未配置地址';
         else if (sid === 'tmdb') summary = s.config.has_tmdb_api_key ? '直连 API Key（已配置）' : (s.config.mode === 'mp_proxy' ? '无直连 Key（经 MP 代查）' : '未配置');
         else if (sid === 'douban') summary = `MP 主通道${s.config.douban_proxy_base ? ' + 反代' : ''}${s.config.cookie_summary?.configured ? ' + Cookie' : ''}`;
@@ -21357,6 +21548,28 @@
       }
       renderSysCfgServicesTable();
       document.getElementById('sysCfgServiceDiscardBtn')?.classList.remove('hidden');
+      if (svcId === 'cd2' && (fieldName === 'cd2_web_url' || fieldName === 'cd2_url')) {
+        const previewEl = document.getElementById('sysCfgCd2WebPreviewLink');
+        if (previewEl) {
+          const svcCfg = _sysCfgState.servicesData?.services?.cd2?.config || {};
+          const previewRoots = {
+            cd2_url: draft.actions.cd2_url === 'replace' ? (draft.fields.cd2_url || '') : (svcCfg.cd2_url || ''),
+            cd2_web_url: draft.actions.cd2_web_url === 'replace'
+              ? (draft.fields.cd2_web_url || '')
+              : (draft.actions.cd2_web_url === 'clear' ? '' : (svcCfg.cd2_web_url || '')),
+          };
+          const meta = (typeof buildCd2WebUrl === 'function')
+            ? buildCd2WebUrl('/', { metaOnly: true, roots: previewRoots })
+            : { base: previewRoots.cd2_web_url || previewRoots.cd2_url || '' };
+          if (meta.base && /^https?:\/\//i.test(meta.base)) {
+            previewEl.href = `${meta.base}/?page=files`;
+            previewEl.classList.remove('hidden');
+          } else {
+            previewEl.removeAttribute('href');
+            previewEl.classList.add('hidden');
+          }
+        }
+      }
     }
 
     function onSysCfgServiceSecretAction(svcId, fieldName, action) {
@@ -21397,6 +21610,8 @@
       if (svcId === 'cd2') {
         payload.actions.cd2_url = draft.actions.cd2_url || 'keep';
         if (payload.actions.cd2_url === 'replace') payload.fields.cd2_url = draft.fields.cd2_url || '';
+        payload.actions.cd2_web_url = draft.actions.cd2_web_url || 'keep';
+        if (payload.actions.cd2_web_url === 'replace') payload.fields.cd2_web_url = draft.fields.cd2_web_url || '';
         payload.actions.cd2_token = draft.actions.cd2_token || 'keep';
         if (payload.actions.cd2_token === 'replace') payload.fields.cd2_token = draft.fields.cd2_token || '';
       } else if (svcId === 'moviepilot') {
@@ -21448,6 +21663,22 @@
       renderSysCfgServiceEditor();
     }
 
+    function _syncCd2RootsFromServiceState(serviceState) {
+      const cfg = serviceState?.config;
+      if (!cfg) return;
+      if (typeof configRoots !== 'undefined' && configRoots) {
+        if (cfg.cd2_url !== undefined) configRoots.cd2_url = cfg.cd2_url || '';
+        if (cfg.cd2_web_url !== undefined) configRoots.cd2_web_url = cfg.cd2_web_url || '';
+      }
+      if (typeof refreshCd2WebUrlNotice === 'function') refreshCd2WebUrlNotice();
+      if (typeof currentTaskId !== 'undefined' && currentTaskId && typeof renderEpisodesList === 'function') {
+        try { renderEpisodesList(); } catch (_) {}
+      }
+      if (typeof renderSubscriptionList === 'function' && typeof currentSubscriptions !== 'undefined' && Array.isArray(currentSubscriptions) && currentSubscriptions.length > 0) {
+        try { renderSubscriptionList(); } catch (_) {}
+      }
+    }
+
     async function saveSysCfgService(svcId) {
       const draft = _ensureServiceDraft(svcId);
       const clearingSecret = (
@@ -21481,6 +21712,9 @@
         };
         renderSysCfgServiceEditor();
 
+        if (svcId === 'cd2') {
+          _syncCd2RootsFromServiceState(res.service_state);
+        }
         if (svcId === 'moviepilot' && res.url_changed) {
           gapFillSitesCatalogCache = null;
           if (typeof loadGapFillSitesRules === 'function') {
@@ -21537,6 +21771,9 @@
           body: JSON.stringify({ action: 'rollback', expected_version: svc.saved_version }),
         });
         delete _sysCfgState.serviceDrafts[svcId];
+        if (svcId === 'cd2') {
+          _syncCd2RootsFromServiceState(res.service_state);
+        }
         _sysCfgState.serviceSaveState[svcId] = {
           status: 'ok',
           message: `已恢复上一版并热生效（当前版本 v${res.version}），正在同步状态...`,
@@ -21583,13 +21820,16 @@
           not_tested: ['未测试', 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'],
           error: ['读取失败', 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'],
         };
+        const webUrlNoteHtml = r.cd2_web_url_note
+          ? `<div class="mt-2 px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300">${escapeHtml(r.cd2_web_url_note)}</div>`
+          : '';
         extraHtml = `<div class="mt-2 space-y-1">${r.roots.map(rt => {
           const [lbl, bcls] = rootStLabel[rt.status] || [rt.status, rootStLabel.error[1]];
           return `<div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-slate-900/70 border border-slate-200/70 dark:border-slate-800">
             <span class="font-medium">${escapeHtml(rt.label)}: <code class="font-mono text-[11px]">${escapeHtml(rt.path || '未设置')}</code></span>
             <span class="inline-flex items-center gap-1.5"><span class="px-2 py-0.5 rounded-full text-[10px] font-semibold ${bcls}">${escapeHtml(lbl)}</span><span class="text-[11px] text-slate-500">${escapeHtml(rt.message || rt.reason || '')}</span></span>
           </div>`;
-        }).join('')}</div>`;
+        }).join('')}</div>${webUrlNoteHtml}`;
       } else if (svcId === 'moviepilot' && r.site_catalog) {
         extraHtml = `<div class="mt-1.5 text-[11px]">站点目录校验：<b>${r.site_catalog.ok ? `可读（${r.site_catalog.site_count} 个站点）` : escapeHtml(r.site_catalog.reason || '不可读')}</b>${r.url_changed_notice ? ` · ${escapeHtml(r.url_changed_notice)}` : ''}</div>`;
       } else if (svcId === 'douban' && r.channels) {
@@ -21678,17 +21918,39 @@
           <span class="text-slate-600 dark:text-slate-300 font-medium">${escapeHtml(rt.label)}</span>
           <code class="font-mono text-[11px] text-slate-800 dark:text-slate-200 break-all">${escapeHtml(rt.path || '未设置')}</code>
         </div>`).join('');
+        const previewRoots = {
+          cd2_url: draft.actions.cd2_url === 'replace' ? (draft.fields.cd2_url || '') : (cfg.cd2_url || ''),
+          cd2_web_url: draft.actions.cd2_web_url === 'replace'
+            ? (draft.fields.cd2_web_url || '')
+            : (draft.actions.cd2_web_url === 'clear' ? '' : (cfg.cd2_web_url || '')),
+        };
+        const effectiveWebMeta = (typeof buildCd2WebUrl === 'function')
+          ? buildCd2WebUrl('/', { metaOnly: true, roots: previewRoots })
+          : { base: previewRoots.cd2_web_url || previewRoots.cd2_url || '', inferred: false };
+        const previewHref = (effectiveWebMeta.base && /^https?:\/\//i.test(effectiveWebMeta.base)) ? `${effectiveWebMeta.base}/?page=files` : '';
         fieldsHtml = `
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div class="space-y-1.5">
               <div class="flex items-center justify-between gap-2">
-                <label for="sysCfgCd2Url" class="font-semibold text-slate-700 dark:text-slate-200">CD2 服务地址 (cd2_url)</label>
+                <label for="sysCfgCd2Url" class="font-semibold text-slate-700 dark:text-slate-200">CD2 服务地址 (cd2_url · 后端接口)</label>
                 <button type="button" onclick="onSysCfgServiceFieldChange('cd2','cd2_url','','inherit');renderSysCfgServiceEditor()" class="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">恢复继承</button>
               </div>
-              <input id="sysCfgCd2Url" type="url" spellcheck="false" autocomplete="off" value="${escapeHtml(draft.fields.cd2_url || '')}" oninput="onSysCfgServiceFieldChange('cd2','cd2_url',this.value,'replace')" placeholder="http://127.0.0.1:19798" class="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs">
-              <p class="text-[11px] text-slate-500">地址与令牌需成对配置；变更地址时须同时重新输入或清除令牌，且不能在任务运行中修改地址。</p>
+              <input id="sysCfgCd2Url" type="url" spellcheck="false" autocomplete="off" value="${escapeHtml(draft.fields.cd2_url || '')}" oninput="onSysCfgServiceFieldChange('cd2','cd2_url',this.value,'replace')" placeholder="http://192.168.1.10:19798" class="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs">
+              <p class="text-[11px] text-slate-500">供 MediaFlow 服务端连接 CD2 gRPC 接口（推荐填写局域网/容器内网地址）；地址与令牌需成对配置，且不能在任务运行中修改此地址。</p>
             </div>
             ${_renderSecretControl('cd2', 'cd2_token', 'CD2 访问令牌 (cd2_token)', cfg.has_cd2_token, draft, true, '绝不回显明文；仅替换时需输入新令牌。')}
+          </div>
+          <div class="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label for="sysCfgCd2WebUrl" class="font-semibold text-slate-700 dark:text-slate-200">CD2 网页直达地址 (cd2_web_url · 外网/浏览器跳转，选填)</label>
+              <div class="flex items-center gap-2.5">
+                <a id="sysCfgCd2WebPreviewLink" ${previewHref ? `href="${escapeHtml(previewHref)}"` : ''} target="_blank" rel="noopener noreferrer" class="text-[11px] font-semibold text-sky-600 dark:text-sky-400 hover:underline${previewHref ? '' : ' hidden'}">试开网页端 ↗</a>
+                <button type="button" onclick="onSysCfgServiceFieldChange('cd2','cd2_web_url','','clear');renderSysCfgServiceEditor()" class="text-[11px] text-slate-500 dark:text-slate-400 hover:underline cursor-pointer">清空</button>
+                <button type="button" onclick="onSysCfgServiceFieldChange('cd2','cd2_web_url','','inherit');renderSysCfgServiceEditor()" class="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">恢复继承</button>
+              </div>
+            </div>
+            <input id="sysCfgCd2WebUrl" type="url" spellcheck="false" autocomplete="off" value="${escapeHtml(draft.fields.cd2_web_url || '')}" oninput="onSysCfgServiceFieldChange('cd2','cd2_web_url',this.value,'replace')" placeholder="https://cd2.example.com 或 https://你的域名:19798（留空时内网沿用服务地址，外网自动按当前域名推断）" class="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs">
+            <p class="text-[11px] text-slate-500">用于剧集卡片「源端」「归档目标 · 打开分类」及所有弹窗的「直达源目录」「打开归档分类目录」链接。修改此项不会影响后端接口、不要求重填令牌，任务运行中也可随时保存生效。${effectiveWebMeta.base ? ` 当前预览生效地址：<code class="font-mono text-slate-700 dark:text-slate-200">${escapeHtml(effectiveWebMeta.base)}</code>${effectiveWebMeta.inferred ? '（外网自动推断）' : ''}` : ''}</p>
           </div>
           <div class="space-y-1.5 pt-2 border-t border-slate-200 dark:border-slate-800">
             <div class="font-semibold text-slate-700 dark:text-slate-200">业务网盘根路径（只读展示，禁止页面改写；点击「测试连接」将逐一校验只读可读性）</div>
@@ -22434,6 +22696,15 @@
       const h = (typeof window !== 'undefined' && window._lastHealthData) ? window._lastHealthData : {};
       const rawSt = h.services?.[svcId] || 'unknown';
       const meta = h.service_meta?.[svcId] || {};
+      const cd2WebMetaHtml = (svcId === 'cd2' && typeof buildCd2WebUrl === 'function')
+        ? (() => {
+            const m = buildCd2WebUrl('/', { metaOnly: true });
+            const modeText = m.mode === 'explicit'
+              ? '已指定固定网页直达地址'
+              : (m.inferred ? '外网访问自动推断（可前往配置固定外网域名/端口）' : (m.base ? '沿用后端服务地址' : '未配置'));
+            return `<div class="sm:col-span-2 p-2.5 rounded-lg border border-slate-200 dark:border-slate-800"><dt class="text-[11px] text-slate-500">当前卡片网页直达地址</dt><dd class="font-mono mt-0.5 text-slate-700 dark:text-slate-200 break-all">${escapeHtml(m.base || '未配置')} <span class="font-sans text-[11px] text-slate-500">· ${escapeHtml(modeText)}</span></dd></div>`;
+          })()
+        : '';
       body.innerHTML = `
         <div class="flex items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
           <span class="font-semibold text-slate-700 dark:text-slate-200">当前状态</span>
@@ -22442,6 +22713,7 @@
         <dl class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
           <div class="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800"><dt class="text-[11px] text-slate-500">原始状态</dt><dd class="font-mono mt-0.5 break-all">${escapeHtml(rawSt)}</dd></div>
           <div class="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800"><dt class="text-[11px] text-slate-500">最近探测与延迟</dt><dd class="font-mono mt-0.5">${escapeHtml(_formatSysCfgTime(meta.checked_at))}${meta.latency_ms ? ` · ${meta.latency_ms}ms` : ''}</dd></div>
+          ${cd2WebMetaHtml}
           <div class="sm:col-span-2 p-2.5 rounded-lg border border-slate-200 dark:border-slate-800"><dt class="text-[11px] text-slate-500">说明与原因</dt><dd class="mt-0.5 text-slate-700 dark:text-slate-200 break-all">${escapeHtml(meta.reason || '点击「立即重探」获取最新结果，或点击下方按钮前往系统配置修改参数。')}</dd></div>
         </dl>
       `;

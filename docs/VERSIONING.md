@@ -1,5 +1,11 @@
 # MediaFlow 版本管理
 
+## v2.6.45 CD2 外网网页直达地址解耦、全站外网自适应跳转与品牌系统图标对外抓取（2026-12-22）
+
+- **解耦 CD2 后端 gRPC 接口地址 (`cd2_url`) 与浏览器跳转网页地址 (`cd2_web_url`)（`app/config.py`、`app/services/service_config_service.py`、`app/api/system.py`、`frontend/index.html`）**　修复内网部署、外网使用 MediaFlow 时全站 7 处 CD2 目录链接（剧集卡片「源端」「归档目标 · 打开分类」、详情/手动复核弹窗「直达源目录」「打开归档分类目录」、复核清理预览、归档预检、订阅卡片与媒体整理修复详情）均指向局域网 IP 打不开的问题。新增可选热配置项 `cd2_web_url`（环境变量 `MF_CD2_WEB_URL`），支持在「系统配置 → 外部服务 → CloudDrive2」随时热修改、清空、恢复继承或一键回滚，并附「试开网页端 ↗」浏览器直测按钮；仅改 `cd2_web_url` 不触及后端 gRPC 连接、无需重填 `cd2_token` 且不因任务运行被 `409` 拦截；保存/回滚后即时同步 `configRoots` 并重绘已加载卡片。
+- **未单独配置 `cd2_web_url` 时的外网与容器内网自适应推断及首屏竞态修复（`frontend/index.html`）**　当外网（公网域名、公网 IPv4/IPv6、Tailscale `100.64.0.0/10`）访问且 `cd2_url` 为局域网地址，或 `cd2_url` 为 `127.0.0.1` / `172.17.0.1` / 无点容器名（如 `clouddrive2`）时，自动将不可达主机替换为当前访问主机名（保留端口/子路径，HTTPS 页面自动对齐 `https:`），并在顶部展示可关闭引导条一键直达配置（局域网多机互访保持原样不改动）；同步修复 `init()` 并发拉取 `/api/system/config/roots` 与任务列表导致的偶发空链接竞态。
+- **全新 MediaFlow 品牌系统图标与第三方工具全兼容抓取端点（`frontend/assets/*`、`app/main.py`、`frontend/index.html`）**　设计矢量主图标 `icon.svg` 并渲染生成复合 `favicon.ico`（16/32/48）、`favicon-32x32.png`、`apple-touch-icon.png`（180×180）、`icon-192.png`、`icon-512.png` 与 `site.webmanifest`，同步替换首页 `<head>` 图标声明（含 `og:image`、`manifest`、`theme-color`）与左上角导航栏 Logo；在 `app/main.py` 暴露 `/favicon.ico`、`/favicon.svg`、`/favicon.png`、`/icon.png`、`/logo.png`、`/apple-touch-icon.png`、`/apple-touch-icon-precomposed.png`、`/site.webmanifest`、`/manifest.json` 并全部纳入免鉴权白名单（即使开启 `MF_AUTH_TOKEN`，Sun-Panel / Homepage / Homarr / 1Panel / 浏览器等第三方工具也可通过网页链接直接获取图标）。新增 `tests/test_v2645_cd2_web_url_and_brand_icon.py`，全量 100 套离线回归 100% 通过。
+
 ## v2.6.44 待复核清理极简两步闭环与带刮削附件同名交换误拦根治（2026-12-21）
 
 - **根治含 Emby 单集刮削文件（`.nfo` / `-thumb.jpg`）时 CD2 同名 `(1)` 交换触发假暂缓（`app/core/review_engine.py`、`app/api/archive.py`、`app/core/directory_governance.py`）**　针对实盘目录已存在标准名 `.nfo` / `-thumb.jpg` 时，若预览与确认之间 CloudDrive2 动态交换同名视频 `(1)` 后缀（保留视频暂居 `Foo(1).mkv`、待删视频暂居 `Foo.mkv`），原伴生归属重算会将 `Foo.nfo` 误判为新归属待删视频并触发 `attachment_changed` 假暂缓的痛点：现统一识别保留视频剥离 `(N)` 收缩后的标准基础名予以保护，并在删后复验中排除已留存同基础名正片的历史文件名干扰，确保一步点击「确认清理」直接完成且完整保留单集刮削元数据；同时对齐只读预检目录组门禁与 25s 读盘超时保护。
