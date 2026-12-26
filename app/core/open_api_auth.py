@@ -4,7 +4,7 @@
 1. Fail-Closed 路由级认证：支持 X-API-Key 与 Authorization: Bearer，仅比对 SHA-256 哈希（常量时间）。
 2. 细粒度 Scope 校验（read:all / pt:search / issue:submit）与可选 CIDR 来源白名单。
 3. 按 Key 分桶限流（常规读 QPS 与 PT 实时回源每分钟配额）。
-4. 内部 /api/* 严格隔离辅助校验（防止未设置 MF_AUTH_TOKEN 时绕过开放网关直连内部接口）。
+4. 内部管理面状态摘要（沿用 v2.6.42 行为，不按管理端 IP 限制）。
 5. URL 与错误提示敏感参数擦洗（passkey / downhash / apikey / token / sign / rsskey 等）。
 """
 
@@ -45,15 +45,19 @@ _SENSITIVE_QUERY_KEYS = frozenset({
     "rsskey",
     "secret",
     "cookie",
-    "uid_key",
+    "uid_key", "mp_token", "cd2_token", "tmdb_api_key", "webhook_secret", "authorization",
+    "rss", "accesskey", "api-key", "x-api-key", "authkey", "password", "download_url", "magnet",
 })
 
 _SENSITIVE_PARAM_RE = re.compile(
-    r"(?i)\b(passkey|downhash|apikey|api_key|access_token|auth_token|token|auth|sign|signature|rsskey|secret|cookie)=([^&\s\"'<>]+)"
+    r"(?i)\b(" + "|".join(map(re.escape, sorted(_SENSITIVE_QUERY_KEYS))) + r")\s*=\s*([^&\s\"'<>]+)"
 )
 _BEARER_INLINE_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._\-~+/]+=*")
 
-_FORBIDDEN_DICT_KEYS = frozenset({
+_PRIVATE_URI_RE = re.compile(r"(?i)\bmagnet:\?[^\s\"'<>]+")
+_HTTP_USERINFO_RE = re.compile(r"(?i)\b(https?://)[^/?#\s@]+@")
+_FORBIDDEN_DICT_KEYS = _SENSITIVE_QUERY_KEYS | frozenset({
+    "key_sha256", "webhook_url", "open_api_keys", "downloadurl", "authkey", "pass_key",
     "cd2_token",
     "mp_token",
     "auth_token",
@@ -120,8 +124,10 @@ def scrub_sensitive_text(text: str | None) -> str:
     """擦洗错误消息或任意文本中可能携带的 URL 敏感查询参数与 Bearer Token。"""
     if not text:
         return ""
-    cleaned = _SENSITIVE_PARAM_RE.sub(r"\1=***", str(text))
+    cleaned = _PRIVATE_URI_RE.sub("[已隐藏链接]", str(text))
+    cleaned = _HTTP_USERINFO_RE.sub(r"\1", cleaned)
     cleaned = _BEARER_INLINE_RE.sub(r"\1***", cleaned)
+    cleaned = _SENSITIVE_PARAM_RE.sub(r"\1=***", cleaned)
     return cleaned
 
 
@@ -166,7 +172,7 @@ def scrub_nested_mapping(obj: Any, _depth: int = 0) -> Any:
             ks = str(k)
             if ks.strip().lower() in _FORBIDDEN_DICT_KEYS:
                 continue
-            out[ks] = scrub_nested_mapping(v, _depth + 1)
+            out[scrub_sensitive_text(ks)] = scrub_nested_mapping(v, _depth + 1)
         return out
     if isinstance(obj, (list, tuple)):
         return [scrub_nested_mapping(item, _depth + 1) for item in obj]
@@ -204,17 +210,25 @@ def _parse_key_entry(
     if not sha and raw_key:
         # 仅允许内存即时哈希转换，绝不落盘明文
         sha = hashlib.sha256(raw_key.encode("utf-8")).hexdigest().lower()
-    if not sha or len(sha) != 64:
+    if not key_id or len(key_id) > 64 or not re.fullmatch(r"[0-9a-f]{64}", sha):
         return None
     raw_scopes = entry.get("scopes") or []
     if isinstance(raw_scopes, str):
         raw_scopes = [s.strip() for s in raw_scopes.split(",") if s.strip()]
+    if not isinstance(raw_scopes, list):
+        return None
     scopes = frozenset(str(s).strip() for s in raw_scopes if str(s).strip() in VALID_OPEN_SCOPES)
-    enabled = bool(entry.get("enabled", True))
+    enabled = entry.get("enabled", True) is True and bool(scopes)
     expires_at = _parse_iso_datetime(entry.get("expires_at"))
-    raw_cidrs = entry.get("allowed_cidrs") or []
+    if entry.get("expires_at") not in (None, "") and expires_at is None:
+        enabled = False
+    raw_cidrs = entry.get("allowed_cidrs", [])
+    if raw_cidrs is None:
+        raw_cidrs = []
     if isinstance(raw_cidrs, str):
         raw_cidrs = [c.strip() for c in raw_cidrs.split(",") if c.strip()]
+    if not isinstance(raw_cidrs, list):
+        return None
     allowed_cidrs = tuple(str(c).strip() for c in raw_cidrs if str(c).strip())
     rl = entry.get("rate_limit") if isinstance(entry.get("rate_limit"), dict) else {}
     try:
@@ -582,7 +596,9 @@ def require_open_scopes(*any_of_scopes: str):
         x_api_key: str | None = Depends(api_key_header_scheme),
         bearer: HTTPAuthorizationCredentials | None = Depends(bearer_auth_scheme),
     ) -> OpenApiKeyPrincipal:
-        principal = authenticate_open_request(request, x_api_key, bearer)
+        principal = getattr(request.state, "open_api_principal", None)
+        if principal is None:
+            principal = authenticate_open_request(request, x_api_key, bearer)
         if required_set and not (principal.scopes & required_set):
             needed = " | ".join(sorted(required_set))
             raise OpenApiError(

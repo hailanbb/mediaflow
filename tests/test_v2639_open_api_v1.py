@@ -531,12 +531,12 @@ class TestOpenApiV1Suite(unittest.IsolatedAsyncioTestCase):
                 slow_inst.search_resources = AsyncMock(side_effect=_slow_search)
                 slow_inst.close = AsyncMock()
 
-                # 请求 A 等待 1s 后超时平滑转 202；请求 B 并发加入同一 Singleflight，随后 gate 放行，两者均成功且仅回源 1 次
+                # 请求 A 等待 5s 后超时平滑转 202；请求 B 并发加入同一 Singleflight，随后 gate 放行，两者均成功且仅回源 1 次
                 req_a = asyncio.create_task(
                     http.post(
                         "/api/open/v1/pt/search",
                         headers=hdr,
-                        json={"media_type": "tv", "tmdb_id": 94664, "season": 1, "timeout_seconds": 1, "fallback_to_async": True},
+                        json={"media_type": "tv", "tmdb_id": 94664, "season": 1, "timeout_seconds": 5, "fallback_to_async": True},
                     )
                 )
                 await asyncio.sleep(0.1)
@@ -544,7 +544,7 @@ class TestOpenApiV1Suite(unittest.IsolatedAsyncioTestCase):
                     http.post(
                         "/api/open/v1/pt/search",
                         headers=hdr,
-                        json={"media_type": "tv", "tmdb_id": 94664, "season": 1, "timeout_seconds": 5},
+                        json={"media_type": "tv", "tmdb_id": 94664, "season": 1, "timeout_seconds": 10},
                     )
                 )
                 resp_a = await req_a
@@ -627,7 +627,14 @@ class TestOpenApiV1Suite(unittest.IsolatedAsyncioTestCase):
                 patch("app.services.open_pt_search_service._send_webhook_http_post", new=AsyncMock(side_effect=_fake_webhook_post)),
             ):
                 mp_inst = MockMP.return_value
-                mp_inst.scrape_media_path = AsyncMock(return_value={"success": True})
+                async def _write_scrape_files(path):
+                    for name in ("season.nfo", "season01-poster.jpg"):
+                        fake_cd2_scrape.tree[path].append({
+                            "name": name, "path": f"{path}/{name}", "size": 512, "isDirectory": False,
+                        })
+                    return {"success": True}
+
+                mp_inst.scrape_media_path = AsyncMock(side_effect=_write_scrape_files)
                 mp_inst.close = AsyncMock()
 
                 r_scraped = await http.post(

@@ -9,8 +9,6 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import json
-import math
 import time
 from typing import Any
 
@@ -19,28 +17,20 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import HTMLResponse, JSONResponse
-from sqlalchemy import func, literal_column, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.config import VERSION, get_settings
-from app.core.directory_governance import normalize_dir_path
 from app.core.open_api_auth import (
     OpenApiError,
     OpenApiKeyPrincipal,
+    authenticate_open_request,
+    bearer_auth_scheme,
     require_open_scopes,
     scrub_nested_mapping,
     scrub_sensitive_text,
 )
 from app.database import get_db
-from app.models.directory_audit import DirectoryCleanupAudit, SourceDirectoryLedger
-from app.models.directory_group import DirectoryGroup
-from app.models.gap_fill_site_rule import GapFillSiteRule
-from app.models.manual_confirmation import ManualSeasonConfirmation
-from app.models.season import SeasonRecord
-from app.models.season_mapping import SeasonMapping
-from app.models.task import Task
-from app.models.transfer_repair import TransferRepairRule
 from app.schemas.open_v1 import (
     DataEnvelope,
     ErrorEnvelope,
@@ -48,20 +38,10 @@ from app.schemas.open_v1 import (
     IssueBatchCreateRequest,
     IssueCreateRequest,
     IssueRecordOut,
-    ManagedRootsOut,
-    OpenAnomalyItemOut,
+    IssueStatusLiteral,
     OpenApiErrorBody,
     OpenApiErrorDetail,
     OpenApiPaginationMeta,
-    OpenCleanupAuditItemOut,
-    OpenDirectoryGroupItemOut,
-    OpenDirectoryLedgerItemOut,
-    OpenDirectoryLedgerOut,
-    OpenGovernanceRulesOut,
-    OpenSeasonDetailOut,
-    OpenSeasonItemOut,
-    OpenTaskItemOut,
-    OpenWorkAggregateOut,
     PtSearchDataOut,
     PtSearchJobCreateRequest,
     PtSearchJobOut,
@@ -69,7 +49,6 @@ from app.schemas.open_v1 import (
     PtSiteCatalogOut,
     PtTorrentAnalyzeOut,
     PtTorrentAnalyzeRequest,
-    SystemOverviewOut,
     build_open_meta,
 )
 from app.services.open_issue_service import (
@@ -101,6 +80,7 @@ _COMMON_ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
             }
         },
     },
+    500: {"model": ErrorEnvelope, "description": "内部处理异常"},
     503: {"model": ErrorEnvelope, "description": "开放 API 未启用或上游服务未配置"},
 }
 
@@ -132,17 +112,13 @@ def _parse_updated_after(raw: str | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _safe_json_load(raw: str | None, default: Any) -> Any:
-    if not raw:
-        return default
-    try:
-        return json.loads(raw)
-    except Exception:
-        return default
-
-
 def _request_id_from(request: Request) -> str | None:
-    return (request.headers.get("X-Request-Id") or "").strip() or None
+    rid = (request.headers.get("X-Request-Id") or "").strip()
+    # 仅回传可直接安全用作 HTTP 响应头的短 ID，非法值交由 build_open_meta 生成。
+    if not rid or len(rid) > 128 or not rid.isascii() or not rid.isprintable():
+        return None
+    safe = scrub_sensitive_text(rid)
+    return safe if safe.isascii() else None
 
 
 def _dump_jsonable(val: Any) -> Any:
@@ -166,71 +142,13 @@ def _json_envelope(
 ) -> JSONResponse:
     meta = build_open_meta(_request_id_from(request), pagination=pagination, query=query)
     payload = {
-        "data": _dump_jsonable(data),
+        "data": scrub_nested_mapping(_dump_jsonable(data)),
         "meta": meta.model_dump(mode="json", exclude_none=True),
     }
     resp_headers = {"X-Request-Id": meta.request_id}
     if headers:
         resp_headers.update(headers)
     return JSONResponse(status_code=status_code, content=payload, headers=resp_headers)
-
-
-def _season_to_item(r: SeasonRecord) -> OpenSeasonItemOut:
-    rec_eps = [int(x) for x in _safe_json_load(r.recognized_episodes_json, []) if str(x).isdigit()]
-    miss_eps = [int(x) for x in _safe_json_load(r.missing_episodes_json, []) if str(x).isdigit()]
-    dup_eps = [int(x) for x in _safe_json_load(r.duplicate_episodes_json, []) if str(x).isdigit()]
-    return OpenSeasonItemOut(
-        id=r.id,
-        task_id=r.task_id,
-        show_name=r.show_name,
-        show_path=r.show_path,
-        season_path=r.season_path,
-        tmdb_id=r.tmdb_id,
-        season_number=r.season_number,
-        total_episodes=r.total_episodes,
-        local_episode_count=r.local_episode_count,
-        recognized_episodes=rec_eps,
-        missing_episodes=miss_eps,
-        duplicate_episodes=dup_eps,
-        status=r.status,
-        status_detail=scrub_sensitive_text(r.status_detail) if r.status_detail else None,
-        archive_target_path=r.archive_target_path,
-        season_finished=bool(r.season_finished),
-        last_checked_at=_fmt_iso(r.last_checked_at),
-        updated_at=_fmt_iso(r.updated_at),
-    )
-
-
-def _season_to_detail(r: SeasonRecord) -> OpenSeasonDetailOut:
-    base = _season_to_item(r)
-    ev = scrub_nested_mapping(_safe_json_load(r.evidence_json, {}))
-    cf = scrub_nested_mapping(_safe_json_load(r.conflict_json, {}))
-    mp = scrub_nested_mapping(_safe_json_load(r.mapping_json, {}))
-    return OpenSeasonDetailOut(
-        **base.model_dump(),
-        evidence=ev if isinstance(ev, dict) else {},
-        conflict=cf if isinstance(cf, dict) else {},
-        mapping=mp if isinstance(mp, dict) else {},
-    )
-
-
-def _dir_group_to_out(g: DirectoryGroup) -> OpenDirectoryGroupItemOut:
-    raw_paths = scrub_nested_mapping(_safe_json_load(g.paths_json, []))
-    return OpenDirectoryGroupItemOut(
-        id=g.id,
-        task_id=g.task_id,
-        tmdb_id=g.tmdb_id,
-        category_key=g.category_key or "",
-        group_kind=g.group_kind or "",
-        title=g.title or "",
-        paths=raw_paths if isinstance(raw_paths, list) else [],
-        suggested_target_path=g.suggested_target_path or "",
-        confirmed_target_path=g.confirmed_target_path or "",
-        confirmation_mode=g.confirmation_mode or "",
-        status=g.status or "",
-        season_count=int(g.season_count or 0),
-        updated_at=_fmt_iso(g.updated_at),
-    )
 
 
 def create_open_v1_app() -> FastAPI:
@@ -254,13 +172,19 @@ def create_open_v1_app() -> FastAPI:
         root_path = str(request.scope.get("root_path") or "").rstrip("/")
         if root_path and rel_path.startswith(root_path):
             rel_path = rel_path[len(root_path) :] or "/"
-        if rel_path in EXCLUDED_PATHS:
-            return await call_next(request)
-
         t0 = time.perf_counter()
         status_code = 500
         try:
-            response = await call_next(request)
+            # 在 FastAPI 解码 JSON 前验证 Key，未配置时连畸形请求和未知路径也统一返回 503。
+            try:
+                authenticate_open_request(
+                    request, request.headers.get("x-api-key"), await bearer_auth_scheme(request)
+                )
+            except OpenApiError as exc:
+                response = await _handle_open_api_error(request, exc)
+            else:
+                response = await call_next(request)
+            response.headers["Cache-Control"] = "no-store"
             status_code = int(getattr(response, "status_code", 500))
             return response
         finally:
@@ -268,7 +192,7 @@ def create_open_v1_app() -> FastAPI:
                 latency_ms = max(0.0, (time.perf_counter() - t0) * 1000.0)
                 route_obj = request.scope.get("route")
                 route_tpl = getattr(route_obj, "path", None) if route_obj is not None else None
-                if route_tpl not in EXCLUDED_PATHS:
+                if rel_path not in EXCLUDED_PATHS and route_tpl not in EXCLUDED_PATHS:
                     open_api_metrics.record(request.method, route_tpl, status_code, latency_ms)
             except Exception:
                 open_api_metrics.mark_incomplete()
@@ -282,7 +206,7 @@ def create_open_v1_app() -> FastAPI:
             error=OpenApiErrorBody(
                 code=exc.code,
                 message=exc.message,
-                details=[OpenApiErrorDetail(field=d.get("field", ""), reason=d.get("reason", "")) for d in exc.details],
+                details=[OpenApiErrorDetail(**scrub_nested_mapping(d)) for d in exc.details],
             ),
             meta=meta,
         )
@@ -295,7 +219,9 @@ def create_open_v1_app() -> FastAPI:
         details: list[OpenApiErrorDetail] = []
         for err in exc.errors():
             loc_parts = [str(p) for p in (err.get("loc") or ()) if p not in ("body", "query", "path", "header")]
-            field_name = ".".join(loc_parts) or "request"
+            if err.get("type") == "extra_forbidden":
+                loc_parts[-1:] = ["unknown_field"]
+            field_name = scrub_sensitive_text(".".join(loc_parts)) or "request"
             details.append(
                 OpenApiErrorDetail(
                     field=field_name,
@@ -382,15 +308,26 @@ def create_open_v1_app() -> FastAPI:
         components = schema.setdefault("components", {})
         schemas_map = components.get("schemas")
         if isinstance(schemas_map, dict):
+            from app.core.open_api_metrics import FIXED_OPEN_V1_ROUTES
+
+            for route in FIXED_OPEN_V1_ROUTES:
+                operation = schema["paths"][route.path][route.method.lower()]
+                operation["x-any-of-scopes"] = list(route.scopes)
             # 移除 FastAPI 默认未使用的 HTTPValidationError，全部 422 统一使用 ErrorEnvelope
             schemas_map.pop("HTTPValidationError", None)
             schemas_map.pop("ValidationError", None)
-            for path_obj in (schema.get("paths") or {}).values():
+            for path_obj in [*schema.get("paths", {}).values(), *schema.get("webhooks", {}).values()]:
                 if not isinstance(path_obj, dict):
                     continue
                 for op_obj in path_obj.values():
                     if not isinstance(op_obj, dict):
                         continue
+                    if op_obj.get("security"):
+                        op_obj.setdefault("parameters", []).append({
+                            "name": "X-Request-Id", "in": "header", "required": False,
+                            "description": "可选请求跟踪标识，使用可打印 ASCII 字符",
+                            "schema": {"type": "string", "maxLength": 128},
+                        })
                     resps = op_obj.get("responses")
                     if isinstance(resps, dict) and "422" in resps:
                         resps["422"] = {
@@ -421,6 +358,7 @@ def create_open_v1_app() -> FastAPI:
         return get_swagger_ui_html(
             openapi_url="/api/open/v1/openapi.json",
             title="MediaFlow Open API Docs",
+            swagger_ui_parameters={"spec": open_app.openapi(), "validatorUrl": None},
         )
 
     # ── OpenAPI 3.1 终态 Webhooks 声明 ────────────────────────
@@ -435,7 +373,7 @@ def create_open_v1_app() -> FastAPI:
         body: DataEnvelope[IssueRecordOut],
         x_mediaflow_event: str = Header(default="issue.terminal", alias="X-MediaFlow-Event"),
         x_mediaflow_timestamp: str = Header(..., alias="X-MediaFlow-Timestamp"),
-        x_mediaflow_signature: str | None = Header(default=None, alias="X-MediaFlow-Signature"),
+        x_mediaflow_signature: str = Header(..., alias="X-MediaFlow-Signature"),
     ) -> dict[str, bool]:
         return {"received": True}
 
@@ -449,610 +387,15 @@ def create_open_v1_app() -> FastAPI:
         body: DataEnvelope[PtSearchJobOut],
         x_mediaflow_event: str = Header(default="pt_search_job.terminal", alias="X-MediaFlow-Event"),
         x_mediaflow_timestamp: str = Header(..., alias="X-MediaFlow-Timestamp"),
-        x_mediaflow_signature: str | None = Header(default=None, alias="X-MediaFlow-Signature"),
+        x_mediaflow_signature: str = Header(..., alias="X-MediaFlow-Signature"),
     ) -> dict[str, bool]:
         return {"received": True}
 
     # ==========================================================
-    # 1. 只读查询底座 (R01-R09 · Tag: ReadOnly · Scope: read:all)
-    # ==========================================================
+    # 1. 只读查询底座
+    from app.api.open_reads import register_read_routes
 
-    @open_app.get(
-        "/system/overview",
-        operation_id="getSystemOverview",
-        tags=["ReadOnly"],
-        summary="查询系统版本、服务配置状态与受管目录根路径",
-        response_model=DataEnvelope[SystemOverviewOut],
-        responses=_COMMON_ERROR_RESPONSES,
-    )
-    async def r01_get_system_overview(
-        request: Request,
-        principal: OpenApiKeyPrincipal = Depends(require_open_scopes("read:all")),
-    ) -> JSONResponse:
-        cfg = get_settings()
-        data = SystemOverviewOut(
-            app_name=cfg.app_name,
-            version=VERSION,
-            services_configured={
-                "clouddrive2": bool(cfg.cd2_url and cfg.cd2_token),
-                "moviepilot": bool(cfg.mp_url and cfg.mp_token),
-                "tmdb": bool(cfg.tmdb_api_key),
-                "douban_proxy": bool(cfg.douban_proxy_base),
-                "neodb": bool(cfg.neodb_enabled),
-            },
-            managed_roots=ManagedRootsOut(
-                source_root=cfg.source_root or "",
-                archive_root=cfg.archive_root or "",
-                library_root=cfg.library_root or "",
-            ),
-            caller_key_id=principal.key_id,
-            caller_scopes=sorted(principal.scopes),
-        )
-        return _json_envelope(data, request)
-
-    @open_app.get(
-        "/tasks",
-        operation_id="listTasks",
-        tags=["ReadOnly"],
-        summary="查询初检任务列表与统计摘要",
-        response_model=DataEnvelope[list[OpenTaskItemOut]],
-        responses=_COMMON_ERROR_RESPONSES,
-    )
-    async def r02_list_tasks(
-        request: Request,
-        db: AsyncSession = Depends(get_db),
-        _principal: OpenApiKeyPrincipal = Depends(require_open_scopes("read:all")),
-    ) -> JSONResponse:
-        rows = list((await db.scalars(select(Task).order_by(Task.updated_at.desc()))).all())
-        items = [
-            OpenTaskItemOut(
-                id=t.id,
-                name=t.name,
-                source_path=t.source_path,
-                media_type=t.media_type,
-                status=t.status,
-                summary=scrub_nested_mapping(_safe_json_load(t.summary_json, {})) or {},
-                created_at=_fmt_iso(t.created_at),
-                updated_at=_fmt_iso(t.updated_at),
-            )
-            for t in rows
-        ]
-        return _json_envelope(items, request)
-
-    @open_app.get(
-        "/seasons",
-        operation_id="listSeasons",
-        tags=["ReadOnly"],
-        summary="多条件分页查询最新有效剧季记录",
-        response_model=DataEnvelope[list[OpenSeasonItemOut]],
-        responses=_COMMON_ERROR_RESPONSES,
-    )
-    async def r03_list_seasons(
-        request: Request,
-        tmdb_id: int | None = Query(default=None, ge=1),
-        status: str | None = Query(default=None, max_length=64),
-        path_prefix: str | None = Query(default=None, max_length=1024),
-        updated_after: str | None = Query(default=None, description="ISO-8601 UTC 时间戳"),
-        latest_only: bool = Query(default=True, description="同一 season_path 仅保留最新任务记录"),
-        page: int = Query(default=1, ge=1),
-        page_size: int = Query(default=50, ge=1, le=200),
-        db: AsyncSession = Depends(get_db),
-        _principal: OpenApiKeyPrincipal = Depends(require_open_scopes("read:all")),
-    ) -> JSONResponse:
-        dt_after = _parse_updated_after(updated_after)
-        stmt = select(SeasonRecord).join(Task, SeasonRecord.task_id == Task.id)
-        if tmdb_id is not None:
-            stmt = stmt.where(SeasonRecord.tmdb_id == str(tmdb_id))
-        if status:
-            stmt = stmt.where(SeasonRecord.status == status.strip())
-        if path_prefix:
-            np = normalize_dir_path(path_prefix)
-            if np and np != "/":
-                stmt = stmt.where(
-                    or_(
-                        SeasonRecord.season_path == np,
-                        SeasonRecord.season_path.startswith(np + "/"),
-                        SeasonRecord.show_path == np,
-                        SeasonRecord.show_path.startswith(np + "/"),
-                    )
-                )
-        if dt_after is not None:
-            stmt = stmt.where(SeasonRecord.updated_at >= dt_after.replace(tzinfo=None))
-
-        stmt = stmt.order_by(
-            Task.updated_at.desc(),
-            literal_column("tasks.rowid").desc(),
-            SeasonRecord.updated_at.desc(),
-            literal_column("season_records.rowid").desc(),
-        )
-        all_rows = list((await db.scalars(stmt)).all())
-
-        if latest_only:
-            deduped: list[SeasonRecord] = []
-            seen_paths: set[str] = set()
-            for r in all_rows:
-                key = normalize_dir_path(r.season_path) or r.id
-                if key not in seen_paths:
-                    seen_paths.add(key)
-                    deduped.append(r)
-            all_rows = deduped
-
-        total = len(all_rows)
-        total_pages = math.ceil(total / page_size) if total > 0 else 0
-        start = (page - 1) * page_size
-        sliced = [_season_to_item(r) for r in all_rows[start : start + page_size]]
-        page_meta = OpenApiPaginationMeta(
-            page=page,
-            page_size=page_size,
-            total=total,
-            total_pages=total_pages,
-            has_next=page < total_pages,
-        )
-        return _json_envelope(sliced, request, pagination=page_meta)
-
-    @open_app.get(
-        "/seasons/by-path",
-        operation_id="getSeasonByPath",
-        tags=["ReadOnly"],
-        summary="按 season_path 或 show_path 精确反查最新剧季状态与证据",
-        response_model=DataEnvelope[list[OpenSeasonDetailOut]],
-        responses={**_COMMON_ERROR_RESPONSES, 404: {"model": ErrorEnvelope, "description": "未找到对应路径记录"}},
-    )
-    async def r04_get_season_by_path(
-        request: Request,
-        path: str = Query(..., min_length=1, max_length=1024, description="季目录或剧集根目录路径"),
-        db: AsyncSession = Depends(get_db),
-        _principal: OpenApiKeyPrincipal = Depends(require_open_scopes("read:all")),
-    ) -> JSONResponse:
-        norm_p = normalize_dir_path(path)
-        stmt = (
-            select(SeasonRecord)
-            .join(Task, SeasonRecord.task_id == Task.id)
-            .where(or_(SeasonRecord.season_path == norm_p, SeasonRecord.show_path == norm_p))
-            .order_by(
-                Task.updated_at.desc(),
-                literal_column("tasks.rowid").desc(),
-                SeasonRecord.updated_at.desc(),
-                literal_column("season_records.rowid").desc(),
-            )
-        )
-        rows = list((await db.scalars(stmt)).all())
-        if not rows:
-            raise OpenApiError(404, "TARGET_NOT_FOUND", f"未找到路径 ({norm_p}) 对应的已建档剧季记录")
-
-        deduped: list[SeasonRecord] = []
-        seen_sp: set[str] = set()
-        for r in rows:
-            sp = normalize_dir_path(r.season_path) or r.id
-            if sp not in seen_sp:
-                seen_sp.add(sp)
-                deduped.append(r)
-        deduped.sort(key=lambda x: x.season_number)
-        return _json_envelope([_season_to_detail(r) for r in deduped], request)
-
-    @open_app.get(
-        "/works/{tmdb_id}",
-        operation_id="getWorkByTmdbId",
-        tags=["ReadOnly"],
-        summary="按作品 TMDB ID 聚合所有季状态、多目录组与映射确认规则",
-        response_model=DataEnvelope[OpenWorkAggregateOut],
-        responses={**_COMMON_ERROR_RESPONSES, 404: {"model": ErrorEnvelope, "description": "作品未入库"}},
-    )
-    async def r05_get_work_by_tmdb_id(
-        request: Request,
-        tmdb_id: int = Path(..., ge=1),
-        db: AsyncSession = Depends(get_db),
-        _principal: OpenApiKeyPrincipal = Depends(require_open_scopes("read:all")),
-    ) -> JSONResponse:
-        tid_str = str(tmdb_id)
-        s_rows = list(
-            (
-                await db.scalars(
-                    select(SeasonRecord)
-                    .join(Task, SeasonRecord.task_id == Task.id)
-                    .where(SeasonRecord.tmdb_id == tid_str)
-                    .order_by(
-                        Task.updated_at.desc(),
-                        literal_column("tasks.rowid").desc(),
-                        SeasonRecord.updated_at.desc(),
-                        literal_column("season_records.rowid").desc(),
-                    )
-                )
-            ).all()
-        )
-        g_rows = list(
-            (
-                await db.scalars(
-                    select(DirectoryGroup)
-                    .where(DirectoryGroup.tmdb_id == tid_str)
-                    .order_by(DirectoryGroup.updated_at.desc())
-                )
-            ).all()
-        )
-        m_rows = list(
-            (
-                await db.scalars(
-                    select(SeasonMapping).where(
-                        SeasonMapping.is_active.is_(True),
-                        or_(SeasonMapping.source_tmdb_id == tmdb_id, SeasonMapping.target_tmdb_id == tmdb_id),
-                    )
-                )
-            ).all()
-        )
-        c_rows = list(
-            (
-                await db.scalars(
-                    select(ManualSeasonConfirmation).where(
-                        ManualSeasonConfirmation.is_active.is_(True),
-                        or_(
-                            ManualSeasonConfirmation.tmdb_id == tid_str,
-                            ManualSeasonConfirmation.confirmed_tmdb_id == tmdb_id,
-                        ),
-                    )
-                )
-            ).all()
-        )
-        if not (s_rows or g_rows or m_rows or c_rows):
-            raise OpenApiError(404, "TARGET_NOT_FOUND", f"未找到 TMDB ID={tmdb_id} 的任何剧季或治理记录")
-
-        seen_sp: set[str] = set()
-        latest_seasons: list[SeasonRecord] = []
-        titles: list[str] = []
-        for r in s_rows:
-            if r.show_name and r.show_name not in titles:
-                titles.append(r.show_name)
-            sp = normalize_dir_path(r.season_path) or r.id
-            if sp not in seen_sp:
-                seen_sp.add(sp)
-                latest_seasons.append(r)
-        latest_seasons.sort(key=lambda x: (x.season_number, x.season_path))
-
-        out = OpenWorkAggregateOut(
-            tmdb_id=tmdb_id,
-            titles=titles,
-            seasons=[_season_to_detail(r) for r in latest_seasons],
-            directory_groups=[_dir_group_to_out(g) for g in g_rows],
-            season_mappings=[
-                {
-                    "id": m.id,
-                    "source_tmdb_id": m.source_tmdb_id,
-                    "source_season": m.source_season,
-                    "season_path": m.season_path,
-                    "target_tmdb_id": m.target_tmdb_id,
-                    "target_season": m.target_season,
-                    "target_title": m.target_title,
-                    "numbering_mode": m.numbering_mode,
-                    "expected_total_episodes": m.expected_total_episodes,
-                }
-                for m in m_rows
-            ],
-            manual_confirmations=[
-                {
-                    "id": c.id,
-                    "season_path": c.season_path,
-                    "season_number": c.season_number,
-                    "confirmed_tmdb_id": c.confirmed_tmdb_id,
-                    "confirmed_total_episodes": c.confirmed_total_episodes,
-                    "broadcast_status": c.broadcast_status,
-                    "note": scrub_sensitive_text(c.note),
-                }
-                for c in c_rows
-            ],
-        )
-        return _json_envelope(out, request)
-
-    @open_app.get(
-        "/anomalies",
-        operation_id="listAnomalies",
-        tags=["ReadOnly"],
-        summary="分页聚合查询异常剧集、待复核清理、待确认多目录组与实盘空壳",
-        response_model=DataEnvelope[list[OpenAnomalyItemOut]],
-        responses=_COMMON_ERROR_RESPONSES,
-    )
-    async def r06_list_anomalies(
-        request: Request,
-        kind: str | None = Query(default=None, description="season_anomaly | review_needed | directory_group | empty_shell"),
-        updated_after: str | None = Query(default=None),
-        page: int = Query(default=1, ge=1),
-        page_size: int = Query(default=50, ge=1, le=200),
-        db: AsyncSession = Depends(get_db),
-        _principal: OpenApiKeyPrincipal = Depends(require_open_scopes("read:all")),
-    ) -> JSONResponse:
-        dt_after = _parse_updated_after(updated_after)
-        dt_naive = dt_after.replace(tzinfo=None) if dt_after else None
-        items: list[OpenAnomalyItemOut] = []
-
-        if kind in (None, "", "season_anomaly", "review_needed"):
-            s_stmt = (
-                select(SeasonRecord)
-                .join(Task, SeasonRecord.task_id == Task.id)
-                .where(
-                    SeasonRecord.status.in_([
-                        "review_needed",
-                        "unknown",
-                        "read_failed",
-                        "identity_review",
-                        "period_review",
-                        "already_archived",
-                        "archive_check",
-                    ])
-                )
-            )
-            if dt_naive is not None:
-                s_stmt = s_stmt.where(SeasonRecord.updated_at >= dt_naive)
-            s_stmt = s_stmt.order_by(Task.updated_at.desc(), SeasonRecord.updated_at.desc())
-            seen_sp: set[str] = set()
-            for r in (await db.scalars(s_stmt)).all():
-                sp = normalize_dir_path(r.season_path) or r.id
-                if sp in seen_sp:
-                    continue
-                seen_sp.add(sp)
-                item_kind = "review_needed" if r.status in ("review_needed", "already_archived", "archive_check") else "season_anomaly"
-                if kind and kind != item_kind:
-                    continue
-                items.append(
-                    OpenAnomalyItemOut(
-                        kind=item_kind,  # type: ignore[arg-type]
-                        record_id=r.id,
-                        target_path=r.season_path,
-                        show_name=r.show_name,
-                        tmdb_id=r.tmdb_id,
-                        season_number=r.season_number,
-                        status=r.status,
-                        detail=scrub_sensitive_text(r.status_detail or ""),
-                        updated_at=_fmt_iso(r.updated_at),
-                    )
-                )
-
-        if kind in (None, "", "directory_group"):
-            g_stmt = select(DirectoryGroup).where(DirectoryGroup.status == "pending_confirm")
-            if dt_after is not None:
-                g_stmt = g_stmt.where(DirectoryGroup.updated_at >= dt_after)
-            for g in (await db.scalars(g_stmt)).all():
-                items.append(
-                    OpenAnomalyItemOut(
-                        kind="directory_group",
-                        record_id=g.id,
-                        target_path=g.suggested_target_path or g.category_key,
-                        show_name=g.title,
-                        tmdb_id=g.tmdb_id,
-                        season_number=None,
-                        status=g.status,
-                        detail=f"同 TMDB ID 多目录待确认 ({g.group_kind})",
-                        updated_at=_fmt_iso(g.updated_at),
-                    )
-                )
-
-        if kind in (None, "", "empty_shell"):
-            l_stmt = select(SourceDirectoryLedger).where(
-                SourceDirectoryLedger.ledger_status.in_(["empty_dir", "attachment_shell", "season_attachment_only", "read_failed"])
-            )
-            if dt_naive is not None:
-                l_stmt = l_stmt.where(SourceDirectoryLedger.updated_at >= dt_naive)
-            for l_row in (await db.scalars(l_stmt)).all():
-                items.append(
-                    OpenAnomalyItemOut(
-                        kind="empty_shell",
-                        record_id=l_row.id,
-                        target_path=l_row.dir_path,
-                        show_name=l_row.dir_name,
-                        tmdb_id=l_row.tmdb_id,
-                        season_number=None,
-                        status=l_row.ledger_status,
-                        detail=f"实盘账本状态: {l_row.ledger_status}",
-                        updated_at=_fmt_iso(l_row.updated_at),
-                    )
-                )
-
-        items.sort(key=lambda x: x.updated_at or "", reverse=True)
-        total = len(items)
-        total_pages = math.ceil(total / page_size) if total > 0 else 0
-        start = (page - 1) * page_size
-        page_meta = OpenApiPaginationMeta(
-            page=page,
-            page_size=page_size,
-            total=total,
-            total_pages=total_pages,
-            has_next=page < total_pages,
-        )
-        return _json_envelope(items[start : start + page_size], request, pagination=page_meta)
-
-    @open_app.get(
-        "/directory-ledger",
-        operation_id="listDirectoryLedger",
-        tags=["ReadOnly"],
-        summary="分页查询实盘目录盘点账本与清理审计记录",
-        response_model=DataEnvelope[OpenDirectoryLedgerOut],
-        responses=_COMMON_ERROR_RESPONSES,
-    )
-    async def r07_list_directory_ledger(
-        request: Request,
-        scope_root: str | None = Query(default=None),
-        ledger_status: str | None = Query(default=None),
-        updated_after: str | None = Query(default=None),
-        page: int = Query(default=1, ge=1),
-        page_size: int = Query(default=50, ge=1, le=200),
-        db: AsyncSession = Depends(get_db),
-        _principal: OpenApiKeyPrincipal = Depends(require_open_scopes("read:all")),
-    ) -> JSONResponse:
-        dt_after = _parse_updated_after(updated_after)
-        dt_naive = dt_after.replace(tzinfo=None) if dt_after else None
-
-        l_filters = []
-        if scope_root:
-            nr = normalize_dir_path(scope_root)
-            l_filters.append(or_(SourceDirectoryLedger.scope_root == nr, SourceDirectoryLedger.scope_root.startswith(nr + "/")))
-        if ledger_status:
-            l_filters.append(SourceDirectoryLedger.ledger_status == ledger_status.strip())
-        if dt_naive is not None:
-            l_filters.append(SourceDirectoryLedger.updated_at >= dt_naive)
-
-        c_stmt = select(func.count()).select_from(SourceDirectoryLedger)
-        if l_filters:
-            c_stmt = c_stmt.where(*l_filters)
-        total = int((await db.scalar(c_stmt)) or 0)
-        total_pages = math.ceil(total / page_size) if total > 0 else 0
-
-        l_stmt = select(SourceDirectoryLedger)
-        if l_filters:
-            l_stmt = l_stmt.where(*l_filters)
-        l_stmt = (
-            l_stmt.order_by(SourceDirectoryLedger.updated_at.desc())
-            .offset((page - 1) * page_size)
-            .limit(page_size)
-        )
-        l_rows = list((await db.scalars(l_stmt)).all())
-
-        a_stmt = select(DirectoryCleanupAudit)
-        if scope_root:
-            nr = normalize_dir_path(scope_root)
-            a_stmt = a_stmt.where(
-                or_(
-                    DirectoryCleanupAudit.source_scope_root == nr,
-                    DirectoryCleanupAudit.source_scope_root.startswith(nr + "/"),
-                )
-            )
-        if dt_naive is not None:
-            a_stmt = a_stmt.where(DirectoryCleanupAudit.updated_at >= dt_naive)
-        a_stmt = a_stmt.order_by(DirectoryCleanupAudit.updated_at.desc()).limit(page_size)
-        a_rows = list((await db.scalars(a_stmt)).all())
-
-        out = OpenDirectoryLedgerOut(
-            ledgers=[
-                OpenDirectoryLedgerItemOut(
-                    dir_path=r.dir_path,
-                    dir_name=r.dir_name,
-                    scope_root=r.scope_root,
-                    tmdb_id=r.tmdb_id or "",
-                    ledger_status=r.ledger_status,
-                    video_count=int(r.video_file_count or 0),
-                    season_dir_count=int(r.physical_season_count or 0),
-                    attachment_count=max(0, int(r.total_file_count or 0) - int(r.video_file_count or 0)),
-                    matched_archive_path=r.archive_show_path or "",
-                    updated_at=_fmt_iso(r.updated_at),
-                )
-                for r in l_rows
-            ],
-            audits=[
-                OpenCleanupAuditItemOut(
-                    id=a.id,
-                    dir_path=a.source_show_path,
-                    action=a.action,
-                    outcome=a.root_state,
-                    summary=f"{a.season_state} / {a.root_state}",
-                    deleted_files_count=int((_safe_json_load(a.detail_json, {}) or {}).get("deleted_files") or 0)
-                    if isinstance((_safe_json_load(a.detail_json, {}) or {}).get("deleted_files"), int)
-                    else len((_safe_json_load(a.detail_json, {}) or {}).get("deleted_files") or []),
-                    updated_at=_fmt_iso(a.updated_at),
-                )
-                for a in a_rows
-            ],
-        )
-        page_meta = OpenApiPaginationMeta(
-            page=page,
-            page_size=page_size,
-            total=total,
-            total_pages=total_pages,
-            has_next=page < total_pages,
-        )
-        return _json_envelope(out, request, pagination=page_meta)
-
-    @open_app.get(
-        "/directory-groups",
-        operation_id="listDirectoryGroups",
-        tags=["ReadOnly"],
-        summary="查询同一 TMDB ID 多目录组清单与确认状态",
-        response_model=DataEnvelope[list[OpenDirectoryGroupItemOut]],
-        responses=_COMMON_ERROR_RESPONSES,
-    )
-    async def r08_list_directory_groups(
-        request: Request,
-        status: str | None = Query(default=None),
-        tmdb_id: int | None = Query(default=None, ge=1),
-        db: AsyncSession = Depends(get_db),
-        _principal: OpenApiKeyPrincipal = Depends(require_open_scopes("read:all")),
-    ) -> JSONResponse:
-        stmt = select(DirectoryGroup)
-        if status:
-            stmt = stmt.where(DirectoryGroup.status == status.strip())
-        if tmdb_id is not None:
-            stmt = stmt.where(DirectoryGroup.tmdb_id == str(tmdb_id))
-        stmt = stmt.order_by(DirectoryGroup.updated_at.desc())
-        rows = list((await db.scalars(stmt)).all())
-        return _json_envelope([_dir_group_to_out(g) for g in rows], request)
-
-    @open_app.get(
-        "/governance-rules",
-        operation_id="getGovernanceRules",
-        tags=["ReadOnly"],
-        summary="查询已生效的跨条目季映射、人工确认、补缺站点规则与整理复用规则",
-        response_model=DataEnvelope[OpenGovernanceRulesOut],
-        responses=_COMMON_ERROR_RESPONSES,
-    )
-    async def r09_get_governance_rules(
-        request: Request,
-        db: AsyncSession = Depends(get_db),
-        _principal: OpenApiKeyPrincipal = Depends(require_open_scopes("read:all")),
-    ) -> JSONResponse:
-        mappings = list((await db.scalars(select(SeasonMapping).where(SeasonMapping.is_active.is_(True)))).all())
-        confs = list(
-            (await db.scalars(select(ManualSeasonConfirmation).where(ManualSeasonConfirmation.is_active.is_(True)))).all()
-        )
-        site_rules = list((await db.scalars(select(GapFillSiteRule))).all())
-        repair_rules = list(
-            (await db.scalars(select(TransferRepairRule).where(TransferRepairRule.is_active.is_(True)))).all()
-        )
-
-        out = OpenGovernanceRulesOut(
-            season_mappings=[
-                {
-                    "id": m.id,
-                    "source_tmdb_id": m.source_tmdb_id,
-                    "source_season": m.source_season,
-                    "season_path": m.season_path,
-                    "target_tmdb_id": m.target_tmdb_id,
-                    "target_season": m.target_season,
-                    "target_title": m.target_title,
-                    "numbering_mode": m.numbering_mode,
-                    "expected_total_episodes": m.expected_total_episodes,
-                }
-                for m in mappings
-            ],
-            manual_confirmations=[
-                {
-                    "id": c.id,
-                    "season_path": c.season_path,
-                    "tmdb_id": c.tmdb_id,
-                    "season_number": c.season_number,
-                    "confirmed_tmdb_id": c.confirmed_tmdb_id,
-                    "confirmed_total_episodes": c.confirmed_total_episodes,
-                    "broadcast_status": c.broadcast_status,
-                }
-                for c in confs
-            ],
-            gap_fill_site_rules=[
-                {
-                    "category": sr.category,
-                    "status": sr.status,
-                    "selected_site_ids": _safe_json_load(getattr(sr, "selected_site_ids_json", "[]"), []),
-                    "version": getattr(sr, "version", 1),
-                }
-                for sr in site_rules
-            ],
-            transfer_repair_rules=[
-                {
-                    "id": rr.id,
-                    "scope_kind": rr.scope_kind,
-                    "show_title": rr.show_title,
-                    "tmdb_id": rr.tmdb_id,
-                    "season_number": rr.season_number,
-                    "numbering_mode": rr.numbering_mode,
-                    "episode_offset": rr.episode_offset,
-                }
-                for rr in repair_rules
-            ],
-        )
-        return _json_envelope(out, request)
+    register_read_routes(open_app)
 
     # ==========================================================
     # 2. 剧集目录异常工单 (I01-I04 · Tag: Issues · 黑盒闭环)
@@ -1100,6 +443,7 @@ def create_open_v1_app() -> FastAPI:
         summary="批量提交剧集目录异常工单（单批 1-20 条，异步串行处理）",
         response_model=DataEnvelope[IssueBatchAcceptedOut],
         responses={
+            404: {"model": ErrorEnvelope, "description": "目标未找到"},
             202: {"model": DataEnvelope[IssueBatchAcceptedOut], "description": "批量工单已受理入队"},
             **_COMMON_ERROR_RESPONSES,
             409: {"model": ErrorEnvelope, "description": "目标多目录歧义或幂等键参数冲突"},
@@ -1128,7 +472,7 @@ def create_open_v1_app() -> FastAPI:
         db: AsyncSession = Depends(get_db),
         _principal: OpenApiKeyPrincipal = Depends(require_open_scopes("issue:submit", "read:all")),
     ) -> JSONResponse:
-        out = await get_external_issue(db, issue_id)
+        out = await get_external_issue(db, issue_id, _principal)
         return _json_envelope(out, request)
 
     @open_app.get(
@@ -1141,10 +485,10 @@ def create_open_v1_app() -> FastAPI:
     )
     async def i04_list_issues(
         request: Request,
-        status: str | None = Query(default=None),
+        status: IssueStatusLiteral | None = Query(default=None),
         is_terminal: bool | None = Query(default=None),
         external_issue_id: str | None = Query(default=None),
-        tmdb_id: int | None = Query(default=None, ge=1),
+        tmdb_id: int | None = Query(default=None, ge=1, le=9223372036854775807),
         season_path: str | None = Query(default=None),
         updated_after: str | None = Query(default=None),
         page: int = Query(default=1, ge=1),
@@ -1155,6 +499,7 @@ def create_open_v1_app() -> FastAPI:
         dt_after = _parse_updated_after(updated_after)
         items, page_meta = await list_external_issues(
             db,
+            principal=_principal,
             status=status,
             is_terminal=is_terminal,
             external_issue_id=external_issue_id,
@@ -1271,7 +616,7 @@ def create_open_v1_app() -> FastAPI:
         db: AsyncSession = Depends(get_db),
         _principal: OpenApiKeyPrincipal = Depends(require_open_scopes("pt:search", "read:all")),
     ) -> JSONResponse:
-        job_out = await get_pt_search_batch_job(db, job_id)
+        job_out = await get_pt_search_batch_job(db, job_id, _principal)
         return _json_envelope(job_out, request)
 
     @open_app.post(

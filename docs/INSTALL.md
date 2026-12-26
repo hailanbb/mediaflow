@@ -6,11 +6,11 @@ Windows 和 Docker 共用主仓源码。选一种方式即可。已有服务时�
 
 ## 取得程序
 
-准备 Git。运行以下命令可固定到 v2.6.45。也可以从 [v2.6.45 源码页](https://github.com/hailanbb/mediaflow/tree/v2.6.45) 下载 ZIP，解压后进入包含 `app/` 和 `docker-compose.yml` 的目录。固定标签中的说明沿用发布当时的布局，本文档在主仓默认分支更新。
+准备 Git。运行以下命令可固定到 v2.6.46。也可以从 [v2.6.46 源码页](https://github.com/hailanbb/mediaflow/tree/v2.6.46) 下载 ZIP，解压后进入包含 `app/` 和 `docker-compose.yml` 的目录。固定标签中的说明沿用发布当时的布局，本文档在主仓默认分支更新。
 
 ```sh
-git clone --branch v2.6.45 --single-branch https://github.com/hailanbb/mediaflow.git MediaFlow-2.6.45
-cd MediaFlow-2.6.45
+git clone --branch v2.6.46 --single-branch https://github.com/hailanbb/mediaflow.git MediaFlow-2.6.46
+cd MediaFlow-2.6.46
 ```
 
 ## Windows
@@ -71,7 +71,7 @@ chmod +x /root/docker/mediaflow/mf.sh
 | 补缺、订阅、整理修复 | `MF_MP_URL`、`MF_MP_TOKEN` | 查询能返回 MP 的结果。提交资源前还需在 MP 配置站点和下载器。 |
 | 使用自己的 TMDB 配置 | `MF_TMDB_API_KEY` | 能查到对应作品和季的资料。 |
 | 保存任务和回执 | `MF_DATA_DIR` | 重启后仍看到原任务。Windows 和容器的取值见上文。 |
-| 开放外部系统接口（可选） | `MF_OPEN_API_KEYS` 或 `data/open_api_keys.json` | 默认未配置即返回 `503` 关闭。可在网页端「系统配置 → 开放 API」在线生成、启停、配置终态回调与删除，或通过环境变量只读注入。 |
+| 开放外部系统接口（可选） | `MF_OPEN_API_KEYS` 或 `data/open_api_keys.json` | 默认未配置即返回 `503` 关闭。可在网页端「系统配置 → 开放 API」在线生成、启停、配置终态回调与删除，或通过环境变量只读注入。启用回调需同时配置签名密钥。详见 [外部 API 接入指南](requirements/MediaFlow外部系统开放API需求与交互方案-v2.6.46.md)。 |
 | 网页端热配置服务（可选） | `data/service_overrides.json` | 启动后可在侧边栏「系统配置 → 外部服务」在线测试并热保存 CD2、MP、TMDB、豆瓣、NeoDB 连接，无需重启；业务根路径仍在 `.env` 管理。 |
 
 [环境变量模板](../.env.example) · [配置定义](../app/config.py) · [可选的豆瓣代理](../cloudflare-douban-proxy/README.md)

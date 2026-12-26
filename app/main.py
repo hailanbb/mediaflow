@@ -86,6 +86,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception as e:
         logging.getLogger("mediaflow.startup").error("启动自愈孤儿任务异常: %s", e)
 
+    import asyncio
+
+    notification_task = None
     # 自愈重启前中断在途的开放 API 异常工单（queued/processing）与异步 PT 检索任务（queued/running）
     # 注意：已进入 pending_internal 的外部工单属于等待本系统工作台处理，持久化保留不改写。
     try:
@@ -142,13 +145,45 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                         finished_at=now_utc,
                     )
                 )
-            if orphan_issues or orphan_pt_jobs:
-                await db.commit()
+            # 发送中重启无法判定接收方是否收到，标记失败供轮询，不重复投递。
+            await db.flush()
+            pending = []
+            for model, terminal in (
+                (ExternalDirectoryIssue, ("resolved", "rejected", "failed")),
+                (OpenPtSearchJob, ("completed", "failed")),
+            ):
+                await db.execute(
+                    update(model).where(model.webhook_status == "sending").values(webhook_status="failed")
+                )
+                ids = await db.scalars(select(model.id).where(
+                    model.status.in_(terminal),
+                    model.notify_webhook.is_(True),
+                    model.webhook_status == "pending",
+                ))
+                pending.extend((model, item_id) for item_id in ids)
+            await db.commit()
+
+        if pending:
+            async def notify_after_restart():
+                from app.services.open_issue_service import _maybe_fire_issue_webhook
+                from app.services.open_pt_search_service import notify_terminal_pt_job
+
+                for model, item_id in pending:
+                    try:
+                        if model is ExternalDirectoryIssue:
+                            await _maybe_fire_issue_webhook(item_id)
+                        else:
+                            await notify_terminal_pt_job(item_id)
+                    except Exception as exc:
+                        logging.getLogger("mediaflow.startup").warning(
+                            "恢复终态通知失败 %s (%s)", item_id, type(exc).__name__
+                        )
+
+            notification_task = asyncio.create_task(notify_after_restart())
     except Exception as e:
         logging.getLogger("mediaflow.startup").error("启动自愈开放 API 孤儿工单/作业异常: %s", e)
 
     # 启动媒体整理智能修复后台调度（仅在非测试进程下启用，支持自动扫描与核验恢复）
-    import asyncio
     import sys
 
     repair_scheduler_task = None
@@ -165,6 +200,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
+        if notification_task is not None:
+            notification_task.cancel()
+            await asyncio.gather(notification_task, return_exceptions=True)
         if repair_scheduler_task is not None:
             repair_scheduler_task.cancel()
             try:

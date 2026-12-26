@@ -63,10 +63,10 @@ FIXED_OPEN_V1_ROUTES: tuple[OpenRouteSpec, ...] = (
     OpenRouteSpec("POST", "/issues/batch", ("issue:submit",), "批量提交目录异常工单"),
     OpenRouteSpec("GET", "/issues/{issue_id}", ("issue:submit", "read:all"), "查询单条异常工单结果"),
     OpenRouteSpec("GET", "/issues", ("issue:submit", "read:all"), "分页查询异常工单"),
-    OpenRouteSpec("GET", "/pt/sites", ("pt:search",), "脱敏 PT 站点目录"),
+    OpenRouteSpec("GET", "/pt/sites", ("pt:search", "read:all"), "脱敏 PT 站点目录"),
     OpenRouteSpec("POST", "/pt/search", ("pt:search",), "PT 站点资源检索（同步/转异步）"),
     OpenRouteSpec("POST", "/pt/search/jobs", ("pt:search",), "创建异步批量 PT 检索作业"),
-    OpenRouteSpec("GET", "/pt/search/jobs/{job_id}", ("pt:search",), "查询异步 PT 检索作业"),
+    OpenRouteSpec("GET", "/pt/search/jobs/{job_id}", ("pt:search", "read:all"), "查询异步 PT 检索作业"),
     OpenRouteSpec("POST", "/pt/torrents/analyze", ("pt:search", "read:all"), "离线种子标题解析裁决"),
 )
 

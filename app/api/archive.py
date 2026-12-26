@@ -3473,16 +3473,7 @@ async def execute_archive(
             await _refresh_task_summary(tid, db)
 
         await db.commit()
-        if success_count > 0:
-            from app.services.open_issue_service import resolve_linked_external_issues
-            archived_paths = [
-                r.season_path for r in records
-                if r.status in ("archived", "archived_pending_cleanup")
-            ]
-            if archived_paths:
-                await resolve_linked_external_issues(
-                    db, season_paths=archived_paths, summary_note="已在内部完成归档移入并通过复核"
-                )
+        await _close_verified_archive_issues(db, season_results, records)
 
     finally:
         await cd2.close()
@@ -3969,6 +3960,27 @@ async def _reconcile_single_archive_record(
         _release_show_locks(locks)
 
 
+async def _close_verified_archive_issues(db, results, records):
+    """按本轮已确认的回执联动，历史幂等回放、暂缓和未通过复核的记录均不结案。"""
+    from app.services.open_issue_service import resolve_linked_external_issues
+    verified = {
+        r["season_record_id"]: r for r in results
+        if r.get("season_record_id") and r.get("outcome") == "archived" and not r.get("already_done")
+    }
+    if not verified:
+        return
+    seasons = [r.season_path for r in records if r.id in verified]
+    roots = [r.show_path for r in records if verified.get(r.id, {}).get("root_state") == "root_cleaned"]
+    await resolve_linked_external_issues(
+        db, season_paths=seasons, handled_problems={"redundant_source_covered_by_archive"},
+        summary_note="已在内部完成归档并通过复核",
+    )
+    await resolve_linked_external_issues(
+        db, show_paths=roots, handled_problems={"empty_shell_directory"},
+        summary_note="已核实归档并回收源剧根空壳",
+    )
+
+
 @router.post("/reconcile")
 async def reconcile_archive_season(
     body: ArchiveReconcileRequest,
@@ -4001,6 +4013,7 @@ async def reconcile_archive_season(
             )
             await _refresh_task_summary(rec.task_id, db)
             await db.commit()
+            await _close_verified_archive_issues(db, [res], [rec])
             return res
         finally:
             await cd2.close()
@@ -4009,6 +4022,7 @@ async def reconcile_archive_season(
     cd2 = CloudDrive2Client()
     results: list[dict[str, Any]] = []
     deferred_list: list[dict[str, Any]] = []
+    reconcile_records = []
     affected_tasks: set[str] = set()
     try:
         for rid in target_ids:
@@ -4017,6 +4031,7 @@ async def reconcile_archive_season(
                 results.append({"ok": False, "season_record_id": rid, "outcome": "missing", "message": "季度记录不存在"})
                 continue
             affected_tasks.add(rec.task_id)
+            reconcile_records.append(rec)
             item_res = await _reconcile_single_archive_record(
                 rec,
                 resume_remaining=body.resume_remaining,
@@ -4036,7 +4051,7 @@ async def reconcile_archive_season(
             if fake_failures:
                 from app.services.show_root_cleanup_service import sync_archive_receipts_for_show_root
 
-                failed_rids = {dv["season_record_id"] for dv in deferred_list if any(dv["show_name"] in fmsg for fmsg in fake_failures)}
+                failed_rids = {failure["season_record_id"] for failure in fake_failures}
                 for r_it in results:
                     if r_it.get("season_record_id") in failed_rids:
                         r_it["outcome"] = "archived_pending_cleanup"
@@ -4061,6 +4076,7 @@ async def reconcile_archive_season(
         for tid in affected_tasks:
             await _refresh_task_summary(tid, db)
         await db.commit()
+        await _close_verified_archive_issues(db, results, reconcile_records)
     finally:
         await cd2.close()
 
@@ -4649,6 +4665,7 @@ async def _clean_duplicates_impl(
     halted_any = False
     errors: list[str] = []
     affected_tasks: set[str] = set()
+    verified_duplicate_paths: set[str] = set()
     single_blocked_response: CleanupResponse | None = None
     last_rec: SeasonRecord | None = None
     last_diagnostic_id = ""
@@ -4831,6 +4848,8 @@ async def _clean_duplicates_impl(
                     rec.status = re_st
                     note_tail = plan.get("distinct_retention_note") or "实时核验已无可清理副本"
                     rec.status_detail = f"{re_det}（{note_tail}）"
+                if regular_live and not live_missing:
+                    verified_duplicate_paths.add(season_path)
                 continue
 
             if not plan.get("can_clean", False):
@@ -5266,6 +5285,8 @@ async def _clean_duplicates_impl(
                         }, ensure_ascii=False),
                     )
                     db.add(op_log)
+                    if verification_passed and not fresh_duplicates and not fresh_missing and regular_fresh:
+                        verified_duplicate_paths.add(season_path)
 
                 except Exception as fe:
                     log.warning("清理后实物核验与重新诊断失败: %s", fe)
@@ -5277,16 +5298,12 @@ async def _clean_duplicates_impl(
                 await _refresh_task_summary(tid, db)
 
         await db.commit()
-        if total_deleted_videos or total_deleted_orphans or not errors:
+        if verified_duplicate_paths:
             from app.services.open_issue_service import resolve_linked_external_issues
-            cleaned_sp = [
-                r.season_path for r in records
-                if not r.duplicate_episodes_json or r.duplicate_episodes_json == "[]"
-            ]
-            if cleaned_sp:
-                await resolve_linked_external_issues(
-                    db, season_paths=cleaned_sp, summary_note="已完成同集重复版本清理并通过实盘复核"
-                )
+            await resolve_linked_external_issues(
+                db, season_paths=verified_duplicate_paths, handled_problems={"duplicate_episode_versions"},
+                summary_note="已完成同集重复版本清理并通过实盘复核",
+            )
 
     finally:
         if owns_cd2:
@@ -5600,6 +5617,18 @@ async def clean_source_redundant(
     return await _clean_source_redundant_impl(body, db)
 
 
+async def _close_verified_source_issues(db, season_paths, shell_paths):
+    from app.services.open_issue_service import resolve_linked_external_issues
+    await resolve_linked_external_issues(
+        db, season_paths=season_paths, handled_problems={"redundant_source_covered_by_archive", "empty_shell_directory"},
+        summary_note="已核实归档覆盖并清理源端冗余季目录",
+    )
+    await resolve_linked_external_issues(
+        db, show_paths=shell_paths, handled_problems={"empty_shell_directory"},
+        summary_note="已回收源剧根空壳并经父目录强刷确认",
+    )
+
+
 async def _verify_deferred_deleted_dirs_batch(
     cd2: CloudDrive2Client,
     db: AsyncSession,
@@ -5807,6 +5836,8 @@ async def _clean_source_redundant_impl(
     effective_defer = bool(defer_parent_refresh or len(records) > 1)
     local_deferred_verifications: list[dict[str, Any]] = []
     target_deferred_list = deferred_verifications_out if deferred_verifications_out is not None else local_deferred_verifications
+    verified_redundant: dict[str, str] = {}
+    verified_shells: dict[str, str] = {}
     success_count = 0
     errors: list[str] = []
     affected_tasks: set[str] = set()
@@ -5935,6 +5966,7 @@ async def _clean_source_redundant_impl(
                 )
                 sh_res0 = (sh_exec.get("results") or [{}])[0]
                 if sh_res0.get("cleaned"):
+                    verified_shells[rec.id] = show_path
                     success_count += 1
                     affected_tasks.add(rec.task_id)
                     cleanup_notes.append(f"{rec.show_name}: {sh_res0.get('reason') or '剧集外层已移除'}")
@@ -6448,6 +6480,10 @@ async def _clean_source_redundant_impl(
                     }, ensure_ascii=False),
                 )
                 db.add(op_log)
+                if not refresh_errors and not (deferred_verify_item and deferred_verifications_out is not None):
+                    verified_redundant[rec.id] = source_season_path
+                    if shell_cleaned:
+                        verified_shells[rec.id] = show_path
 
             except Exception as e:
                 err_msg = f"{rec.show_name} S{rec.season_number:02d}: 清理失败 - {str(e)[:150]}"
@@ -6457,6 +6493,8 @@ async def _clean_source_redundant_impl(
         if deferred_verifications_out is None and local_deferred_verifications:
             batch_failures = await _verify_deferred_deleted_dirs_batch(cd2, db, local_deferred_verifications)
             for bf in batch_failures:
+                verified_redundant.pop(bf["season_record_id"], None)
+                verified_shells.pop(bf["season_record_id"], None)
                 success_count = max(0, success_count - 1)
                 errors.append(f"{bf['show_name']} S{bf['season_number']:02d}: {bf['error']}")
 
@@ -6465,13 +6503,8 @@ async def _clean_source_redundant_impl(
                 await _refresh_task_summary(tid, db)
 
         await db.commit()
-        if success_count > 0:
-            from app.services.open_issue_service import resolve_linked_external_issues
-            redundant_sp = [r.season_path for r in records if r.status == "cleaned_redundant"]
-            if redundant_sp:
-                await resolve_linked_external_issues(
-                    db, season_paths=redundant_sp, summary_note="已完成源端冗余季目录安全清理"
-                )
+        if verified_shells or verified_redundant:
+            await _close_verified_source_issues(db, verified_redundant.values(), verified_shells.values())
 
     finally:
         if owns_cd2:
@@ -7800,6 +7833,7 @@ async def _run_recommended_batch_plan_locked(
     executed_hebing: list[dict[str, Any]] = []
     failed_steps: list[dict[str, Any]] = []
     touched_record_ids: set[str] = set()
+    verified_merge_paths: set[str] = set()
     merged_show_paths_norm: set[str] = set()
     merged_target_by_from_norm: dict[str, str] = {}
     done_steps = 0
@@ -7835,6 +7869,8 @@ async def _run_recommended_batch_plan_locked(
                 res = await execute_directory_merge(
                     db, body.task_id, m_item["group_id"], plan_id=m_item["plan_id"], cd2_client=cd2_exec, skip_summary_refresh=True
                 )
+                if res.get("ok") and not res.get("refresh_failed"):
+                    verified_merge_paths.update(res.get("cleaned_dirs") or [])
                 rec_obj = {"status": "completed", "group_id": m_item["group_id"], "title": m_item["title"], "result": res}
                 step_receipts[step_key] = rec_obj
                 executed_merges.append(rec_obj)
@@ -8072,6 +8108,20 @@ async def _run_recommended_batch_plan_locked(
     all_rows_after = list((await db.scalars(
         select(SeasonRecord).where(SeasonRecord.task_id == body.task_id)
     )).all())
+    if verified_merge_paths:
+        from app.services.open_issue_service import resolve_linked_external_issues
+        await resolve_linked_external_issues(
+            db, show_paths=verified_merge_paths, handled_problems={"empty_shell_directory", "multi_directory_conflict"},
+            summary_note="已在内部工作台合并目录并清理已核实的旧目录",
+        )
+    if batch_deferred_verifications:
+        verified_ids = {it["season_record_id"] for it in batch_deferred_verifications}
+        verified_ids -= {it["season_record_id"] for it in verify_failures}
+        verified_ids &= {it["season_record_id"] for it in executed_redundant}
+        await _close_verified_source_issues(
+            db, [r.season_path for r in all_rows_after if r.id in verified_ids],
+            [it["deleted_path"] for it in batch_deferred_verifications if it["season_record_id"] in verified_ids],
+        )
     pending_dg_after = {
         g.id for g in (await db.scalars(
             select(DirectoryGroup).where(DirectoryGroup.task_id == body.task_id, DirectoryGroup.status == "pending_confirm")
@@ -8382,7 +8432,7 @@ async def _normalize_locked_season_extras(rec, db):
         from app.services.open_issue_service import resolve_linked_external_issues
         await resolve_linked_external_issues(
             db,
-            season_paths=[norm_season],
+            season_paths=[norm_season], handled_problems={"unnormalized_extras"},
             summary_note=f"已按 Emby 规范智能命名并移入 extras 目录（共 {len(moved_list)} 部花絮/彩蛋）",
         )
         return {
@@ -8481,12 +8531,19 @@ async def execute_show_root_cleanup(
     """执行已确认预览的剧根收尾计划（支持由内到外逐层清理与父目录强刷核验）."""
     from app.services.show_root_cleanup_service import execute_show_root_cleanup_plan
 
-    return await execute_show_root_cleanup_plan(
+    result = await execute_show_root_cleanup_plan(
         db,
         plan_id=body.plan_id,
         selected_show_paths=body.selected_show_paths,
         scope_root=body.scope_root or "",
     )
+    verified = [
+        r.get("source_show_path") for r in result.get("results", [])
+        if r.get("cleaned") and r.get("root_state") == "root_cleaned"
+    ]
+    if verified:
+        await _close_verified_source_issues(db, [], verified)
+    return result
 
 
 class OverflowSpecialPreviewRequest(BaseModel):
@@ -8620,7 +8677,7 @@ async def execute_overflow_special(
                 from app.services.open_issue_service import resolve_linked_external_issues
                 await resolve_linked_external_issues(
                     db,
-                    season_paths=[rec.season_path],
+                    season_paths=[rec.season_path], handled_problems={"tail_special_overflow", "unnormalized_extras"},
                     summary_note="已完成超范围尾集迁入 Season 0 或 DVD 重编号并通过实盘复核",
                 )
                 exec_res["status"] = new_status

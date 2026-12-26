@@ -2273,6 +2273,15 @@
               <div id="sysCfgApiStatusOpenOverview" class="space-y-3"></div>
               <div id="sysCfgApiStatusEndpoints" class="space-y-2"></div>
               <div id="sysCfgApiStatusSnapshots" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
+              <section aria-labelledby="pendingIssueTitle" class="space-y-2">
+                <div class="flex items-center flex-wrap gap-3">
+                  <h3 id="pendingIssueTitle" class="font-bold">待核处的外部工单</h3>
+                  <button type="button" onclick="loadPendingIssues(1)" class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold cursor-pointer">查看或刷新工单</button>
+                  <span id="pendingIssueStatus" role="status"></span>
+                </div>
+                <p>先到对应工作台处理。若已在其他系统核实，或需要驳回，可在此填写结论。</p>
+                <div id="pendingIssueList" class="space-y-2"></div>
+              </section>
             </div>
           </div>
         </div>
@@ -22146,7 +22155,7 @@
         const cidrText = (k.allowed_cidrs || []).length ? k.allowed_cidrs.join(', ') : '任意来源';
         const rl = k.rate_limit || {};
         const hookText = k.webhook_configured
-          ? `${k.webhook_url_masked || '已配置'}${k.has_webhook_secret ? ' · 已签名' : ' · 无签名'}`
+          ? `${k.webhook_url_masked || '已配置'}${k.has_webhook_secret ? ' · 已签名' : ' · 缺少签名密钥，暂停投递'}`
           : '未配置';
         const expText = k.expires_at ? _formatSysCfgTime(k.expires_at) + ' (' + String(k.expires_at).slice(0, 10) + ')' : '永不过期';
         const actionsHtml = k.readonly
@@ -22249,6 +22258,7 @@
       const allowedCidrs = cidrsRaw ? cidrsRaw.split(/[,\n\s]+/).map(s => s.trim()).filter(Boolean) : [];
       const webhookUrl = String(document.getElementById('openKeyWebhookUrlInput')?.value || '').trim();
       const webhookSecret = String(document.getElementById('openKeyWebhookSecretInput')?.value || '').trim();
+      if (webhookUrl && !webhookSecret) { showErr('启用终态回调需要同时填写签名密钥。'); return; }
 
       const reqId = `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
       _sysCfgState.openKeyLastRequestId = reqId;
@@ -22399,6 +22409,8 @@
       const webhookUrl = String(document.getElementById('openKeyEditWebhookUrl')?.value || '').trim();
       const secretAction = document.getElementById('openKeyEditWebhookSecretAction')?.value || 'keep';
       const webhookSecret = String(document.getElementById('openKeyEditWebhookSecret')?.value || '').trim();
+      const target = (_sysCfgState.openKeysData?.keys || []).find(k => k.key_id === keyId);
+      if (!webhookUrl && target?.webhook_configured && !confirm('保存空地址将关闭此 Key 的终态推送并清除回调签名密钥，确认关闭吗？')) return;
       const btn = document.getElementById('openKeyWebhookSaveBtn');
       if (btn) btn.disabled = true;
       try {
@@ -22440,7 +22452,7 @@
           <ul class="list-disc pl-4 space-y-1 text-slate-600 dark:text-slate-300">
             <li>删除后该 Key 立即失效，外部调用将收到 401/503，且该 ID 不会被重新分配。</li>
             <li>已存在的历史工单与检索作业记录保留（当前活跃工单 ${target.active_issue_count || 0} 条、活跃作业 ${target.active_job_count || 0} 条）。</li>
-            <li>所有待发或重试中的终态 Webhook 回调将立即停止发送${activeCount > 0 ? '（含上述活跃记录）' : ''}。</li>
+            <li>尚未发起的终态 Webhook 回调将停止发送${activeCount > 0 ? '（含上述活跃记录）' : ''}。</li>
           </ul>
         `;
       }
@@ -22641,12 +22653,12 @@
           : `<div class="space-y-2">
               <div class="flex items-center justify-between"><span class="font-bold text-slate-800 dark:text-slate-100">外部异常工单全库快照</span><span class="font-mono text-[11px] text-slate-500">总计 ${iss.total || 0}</span></div>
               <div class="grid grid-cols-3 gap-2 text-center">
-                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500">queued</div><div class="font-mono font-bold">${ic.queued || 0}</div></div>
-                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500">processing</div><div class="font-mono font-bold">${ic.processing || 0}</div></div>
-                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500">pending_internal</div><div class="font-mono font-bold text-amber-600">${ic.pending_internal || 0}</div></div>
-                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500">resolved</div><div class="font-mono font-bold text-emerald-600">${ic.resolved || 0}</div></div>
-                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500">rejected</div><div class="font-mono font-bold">${ic.rejected || 0}</div></div>
-                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500">failed</div><div class="font-mono font-bold text-rose-600">${ic.failed || 0}</div></div>
+                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500" title="queued">排队中</div><div class="font-mono font-bold">${ic.queued || 0}</div></div>
+                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500" title="processing">核查中</div><div class="font-mono font-bold">${ic.processing || 0}</div></div>
+                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500" title="pending_internal">待核处</div><div class="font-mono font-bold text-amber-600">${ic.pending_internal || 0}</div></div>
+                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500" title="resolved">已解决</div><div class="font-mono font-bold text-emerald-600">${ic.resolved || 0}</div></div>
+                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500" title="rejected">已驳回</div><div class="font-mono font-bold">${ic.rejected || 0}</div></div>
+                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500" title="failed">失败</div><div class="font-mono font-bold text-rose-600">${ic.failed || 0}</div></div>
               </div>
             </div>`;
 
@@ -22655,10 +22667,10 @@
           : `<div class="space-y-2">
               <div class="flex items-center justify-between"><span class="font-bold text-slate-800 dark:text-slate-100">异步 PT 检索作业全库快照</span><span class="font-mono text-[11px] text-slate-500">总计 ${jobs.total || 0}</span></div>
               <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
-                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500">queued</div><div class="font-mono font-bold">${jc.queued || 0}</div></div>
-                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500">running</div><div class="font-mono font-bold text-indigo-600">${jc.running || 0}</div></div>
-                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500">completed</div><div class="font-mono font-bold text-emerald-600">${jc.completed || 0}</div></div>
-                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500">failed</div><div class="font-mono font-bold text-rose-600">${jc.failed || 0}</div></div>
+                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500" title="queued">排队中</div><div class="font-mono font-bold">${jc.queued || 0}</div></div>
+                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500" title="running">检索中</div><div class="font-mono font-bold text-indigo-600">${jc.running || 0}</div></div>
+                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500" title="completed">已完成</div><div class="font-mono font-bold text-emerald-600">${jc.completed || 0}</div></div>
+                <div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800"><div class="text-[10px] text-slate-500" title="failed">失败</div><div class="font-mono font-bold text-rose-600">${jc.failed || 0}</div></div>
               </div>
               <div class="text-[11px] text-slate-500 dark:text-slate-400">其中已完成但含部分查询失败的作业（另行统计，不重复计入失败作业）：<b class="font-mono text-amber-600 dark:text-amber-400">${jobs.partial_failed_jobs || 0}</b></div>
             </div>`;
@@ -22667,6 +22679,106 @@
           <div class="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">${issHtml}</div>
           <div class="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/70">${jobsHtml}</div>
         `;
+      }
+    }
+
+    // 外部异常工单单独分页，接口状态的定时刷新不覆盖当前列表或结案草稿。
+    const issueDesk = { serial: 0, items: [], page: 1, current: null, saving: false };
+
+    async function loadPendingIssues(page = 1) {
+      const serial = ++issueDesk.serial;
+      const host = document.getElementById('pendingIssueList');
+      const message = document.getElementById('pendingIssueStatus');
+      message.textContent = '正在读取待核处工单…';
+      host.setAttribute('aria-busy', 'true');
+      try {
+        const res = await api(`/api/tasks/external-issues/pending?page=${page}&page_size=10`);
+        if (serial !== issueDesk.serial) return;
+        const pages = Math.max(1, Math.ceil(res.total / 10));
+        if (page > pages) return loadPendingIssues(pages);
+        issueDesk.items = res.items;
+        issueDesk.page = page;
+        message.textContent = res.total ? `共 ${res.total} 条 · 第 ${page} / ${pages} 页` : '暂无待核处工单。';
+        const buttonStyle = 'px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold cursor-pointer';
+        const cards = res.items.map((it, i) => {
+          const path = it.season_path || it.show_path;
+          const zone = it.storage_zone === 'archive_root' ? '归档库' : '源端';
+          const season = it.season_number == null ? '整剧' : 'S' + String(it.season_number).padStart(2, '0');
+          const note = it.symptom?.summary || '未附说明';
+          const episodes = (it.symptom?.episodes || []).join('、');
+          return `<article class="p-3 space-y-2 rounded-xl border border-slate-200 dark:border-slate-700 break-all">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <strong>${zone} · ${escapeHtml(season)} · ${escapeHtml((it.diagnosis || []).join('、') || '待人工核实')}</strong>
+              <button type="button" class="${buttonStyle}" onclick="openIssueDecision(${i})">填写结论</button>
+            </div>
+            <div>${escapeHtml(path)} ${renderCd2DirJumpBtn(path, '查看目录')}</div>
+            <div>提单说明　${escapeHtml(note)}${episodes ? ' · 涉及集号 ' + escapeHtml(episodes) : ''}</div>
+            <div class="text-slate-500 dark:text-slate-400">工单 ${escapeHtml(it.issue_id)}${it.external_issue_id ? ' · 外部单号 ' + escapeHtml(it.external_issue_id) : ''} · ${escapeHtml(it.updated_at || '')}</div>
+          </article>`;
+        });
+        if (pages > 1) cards.push(`<div class="flex gap-2">
+          <button type="button" class="${buttonStyle}" ${page === 1 ? 'disabled' : ''} onclick="loadPendingIssues(${page-1})">上一页</button>
+          <button type="button" class="${buttonStyle}" ${page === pages ? 'disabled' : ''} onclick="loadPendingIssues(${page+1})">下一页</button>
+        </div>`);
+        host.innerHTML = cards.join('');
+      } catch (err) {
+        if (serial !== issueDesk.serial) return;
+        message.textContent = '读取失败，请重试。' + (err.message || '');
+        host.innerHTML = '';
+        issueDesk.items = [];
+      } finally {
+        if (serial === issueDesk.serial) host.removeAttribute('aria-busy');
+      }
+    }
+
+    function openIssueDecision(index) {
+      const item = issueDesk.items[index];
+      if (!item || issueDesk.saving) return;
+      issueDesk.current = item;
+      document.getElementById('issueDecisionPath').textContent = item.issue_id + ' · ' + (item.season_path || item.show_path);
+      document.getElementById('issueDecisionChoice').value = '';
+      document.getElementById('issueDecisionSummary').value = '';
+      document.getElementById('issueDecisionError').textContent = '';
+      document.getElementById('issueDecisionDialog').showModal();
+    }
+
+    function cancelIssueDecision() {
+      if (!issueDesk.saving) {
+        issueDesk.current = null;
+        document.getElementById('issueDecisionDialog').close();
+      }
+    }
+
+    async function submitIssueDecision(ev) {
+      ev.preventDefault();
+      if (!issueDesk.current || issueDesk.saving) return;
+      const decision = document.getElementById('issueDecisionChoice').value;
+      const summary = document.getElementById('issueDecisionSummary').value.trim();
+      const error = document.getElementById('issueDecisionError');
+      if (!['resolved', 'rejected'].includes(decision) || !summary || summary.length > 500) {
+        error.textContent = '请明确选择结论，并填写 1 至 500 字的核处说明。';
+        return;
+      }
+      const button = document.getElementById('issueDecisionSubmit');
+      const dialog = document.getElementById('issueDecisionDialog');
+      const id = issueDesk.current.issue_id;
+      issueDesk.saving = true;
+      button.disabled = true;
+      error.textContent = '正在保存…';
+      try {
+        await api(`/api/tasks/external-issues/${encodeURIComponent(id)}/close`, {
+          method: 'POST', body: JSON.stringify({ decision, summary }),
+        });
+        issueDesk.current = null;
+        dialog.close();
+        setSysCfgGlobalStatus(`工单 ${id} 已结案，媒体文件保持不变。`, 'success');
+        await loadPendingIssues(issueDesk.page);
+        loadSystemApiStatus(true);
+      } catch (err) {
+        error.textContent = (err.message || '未能确认保存结果。') + ' 请先刷新工单列表核对状态。';
+      } finally {
+        issueDesk.saving = false;
+        button.disabled = false;
       }
     }
 
@@ -23138,15 +23250,15 @@
 
         <fieldset class="p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2.5">
           <legend class="px-1 font-semibold text-slate-700 dark:text-slate-200">可选静态终态回调（Webhook）</legend>
-          <p class="text-[11px] text-slate-500 dark:text-slate-400">仅在需要外部接收端自动收取异常工单或异步批量 PT 检索完成推送时填写；普通主动调用接口请直接留空。</p>
+          <p class="text-[11px] text-slate-500 dark:text-slate-400">需要自动接收工单或异步检索结果时，请同时填写地址和签名密钥。每项终态最多推送一次，未收到时可主动查单。</p>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label for="openKeyWebhookUrlInput" class="block font-semibold text-slate-700 dark:text-slate-200 mb-1">回调 URL（留空即关闭回调）</label>
               <input id="openKeyWebhookUrlInput" name="webhook_url" type="url" autocomplete="off" spellcheck="false" placeholder="https://example.internal/hooks/mediaflow" class="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-mono">
             </div>
             <div>
-              <label for="openKeyWebhookSecretInput" class="block font-semibold text-slate-700 dark:text-slate-200 mb-1">HMAC-SHA256 签名密钥（可选）</label>
-              <input id="openKeyWebhookSecretInput" name="webhook_secret" type="password" autocomplete="new-password" placeholder="可选，配置后附带 X-MediaFlow-Signature" class="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-mono">
+              <label for="openKeyWebhookSecretInput" class="block font-semibold text-slate-700 dark:text-slate-200 mb-1">HMAC-SHA256 签名密钥（启用回调必填）</label>
+              <input id="openKeyWebhookSecretInput" name="webhook_secret" type="password" autocomplete="new-password" placeholder="与接收端约定的签名密钥" class="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-mono">
             </div>
           </div>
         </fieldset>
@@ -23180,6 +23292,27 @@
     </div>
   </dialog>
 
+  <dialog id="issueDecisionDialog" aria-labelledby="issueDecisionTitle" oncancel="if (issueDesk.saving) event.preventDefault()" class="m-auto rounded-2xl max-w-lg w-[94vw] bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800">
+    <form onsubmit="submitIssueDecision(event)" class="p-5 space-y-3 text-sm">
+      <h3 id="issueDecisionTitle" class="font-bold text-base">填写工单结论</h3>
+      <div id="issueDecisionPath" class="break-all text-xs"></div>
+      <p>请先核实目录或完成内部处理。结案只更新工单，不移动或删除文件。提单方可看到结论和说明，请勿填写密钥或私人信息。</p>
+      <label for="issueDecisionChoice" class="block font-semibold">核处结论</label>
+      <select id="issueDecisionChoice" required class="w-full p-2 rounded-lg border dark:bg-slate-950 dark:border-slate-700">
+        <option value="">请选择结论</option>
+        <option value="resolved">已处理并核实</option>
+        <option value="rejected">驳回，说明原因</option>
+      </select>
+      <label for="issueDecisionSummary" class="block font-semibold">给提单方的说明（必填，最多 500 字）</label>
+      <textarea id="issueDecisionSummary" rows="4" required maxlength="500" class="w-full p-2 rounded-lg border dark:bg-slate-950 dark:border-slate-700"></textarea>
+      <div role="alert" id="issueDecisionError" class="text-rose-600 dark:text-rose-400"></div>
+      <div class="flex justify-end gap-2">
+        <button type="button" onclick="cancelIssueDecision()" class="px-3 py-2 rounded-lg border">取消</button>
+        <button type="submit" id="issueDecisionSubmit" class="px-3 py-2 rounded-lg bg-indigo-600 text-white font-bold">确认结案</button>
+      </div>
+    </form>
+  </dialog>
+
   <!-- 编辑开放 API Key 静态回调弹窗 -->
   <dialog id="openKeyWebhookDialog" closedby="any" aria-labelledby="openKeyWebhookTitle" class="m-auto rounded-2xl max-w-lg w-[94vw] p-0 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
     <div class="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
@@ -23189,7 +23322,7 @@
     <form id="openKeyWebhookForm" onsubmit="submitOpenKeyWebhookForm(event)" class="p-5 space-y-3 text-xs">
       <div id="openKeyWebhookMeta" class="text-[11px] text-slate-500 dark:text-slate-400"></div>
       <div id="openKeyWebhookError" role="alert" class="hidden p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300"></div>
-      <p class="text-[11px] text-slate-500 dark:text-slate-400">用于在异常工单或异步批量 PT 检索结束时自动 POST 推送结果；不需要自动推送请留空关闭。</p>
+      <p class="text-[11px] text-slate-500 dark:text-slate-400">请重新输入完整地址。保存空地址将关闭回调，缺少签名密钥时暂停推送，可主动查询结果。</p>
       <div>
         <label for="openKeyEditWebhookUrl" class="block font-semibold mb-1">回调目标 URL（清空即关闭回调）</label>
         <input id="openKeyEditWebhookUrl" type="url" autocomplete="off" spellcheck="false" placeholder="https://example.internal/hooks/mediaflow" class="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono">
@@ -23199,7 +23332,7 @@
         <select id="openKeyEditWebhookSecretAction" onchange="onOpenKeyWebhookSecretActionChange()" class="w-full px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs">
           <option value="keep">保留当前密钥（变更地址时不可直接沿用旧密钥）</option>
           <option value="replace">替换为新密钥</option>
-          <option value="clear">清除签名密钥（不发送签名头）</option>
+          <option value="clear">清除签名密钥并暂停推送</option>
         </select>
         <input id="openKeyEditWebhookSecret" type="password" autocomplete="new-password" placeholder="输入新的 HMAC-SHA256 签名密钥" class="hidden w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono">
       </div>

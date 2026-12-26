@@ -17,7 +17,7 @@ from typing import Any
 from app.clients.moviepilot import has_valid_torrent_info
 from app.core.episode_parser import is_trailer_or_preview_only, parse_episode
 from app.core.inspector import _parse_mp_season_pack_torrents
-from app.core.open_api_auth import sanitize_public_url, scrub_sensitive_text
+from app.core.open_api_auth import sanitize_public_url, scrub_nested_mapping, scrub_sensitive_text
 from app.core.review_engine import extract_release_profile
 from app.schemas.open_v1 import (
     PtArbiterStatsOut,
@@ -35,7 +35,7 @@ from app.schemas.open_v1 import (
 )
 from app.services.download_service import (
     _candidate_has_chinese,
-    _candidate_seeders,
+    _extract_standalone_episodes,
     _candidate_site_id,
     _candidate_site_name,
     _candidate_size_bytes,
@@ -143,7 +143,7 @@ def build_torrent_fingerprint(site_id: int | None, torrent_info: dict[str, Any])
     raw_size = torrent_info.get("size")
     try:
         size_val = max(0, int(float(raw_size))) if raw_size not in (None, "") else 0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         size_val = 0
     ident = info_hash or norm_title or "unknown"
     digest = hashlib.sha256(f"{site_id or 0}:{ident}:{size_val}".encode("utf-8")).hexdigest()[:16]
@@ -232,6 +232,11 @@ def extract_pt_media_tags(torrent_info: dict[str, Any], meta_info: dict[str, Any
 
 def _extract_structured_episodes(meta_info: dict[str, Any]) -> list[int]:
     raw_list = meta_info.get("episode_list")
+    if not raw_list and meta_info.get("begin_episode"):
+        first = str(meta_info["begin_episode"])
+        last = str(meta_info.get("end_episode") or first)
+        if first.isdecimal() and last.isdecimal() and 1 <= int(first) <= int(last) <= 2000:
+            return list(range(int(first), int(last) + 1))
     if not isinstance(raw_list, list):
         return []
     eps: set[int] = set()
@@ -363,7 +368,24 @@ def classify_candidate_episode_scope(
         (claimed_cnt is not None and claimed_cnt >= 2 and not _ONGOING_MARKER_RE.search(combined))
         or (_COMPLETE_WORD_RE.search(combined) and not _ONGOING_MARKER_RE.search(combined))
     )
-    is_multi_season = bool(_MULTI_SEASON_RE.search(combined))
+    title_seasons = {int(n) for n in re.findall(r"(?i)(?<![A-Za-z0-9])S(\d{1,2})(?=E|[._\s-]|$)", combined)}
+    seasons = p.get("season_list") if isinstance(p.get("season_list"), list) else []
+    meta_seasons = {
+        int(n) for n in [*seasons, p.get("begin_season"), p.get("end_season")]
+        if n is not None and str(n).isdecimal()
+    }
+    is_multi_season = bool(_MULTI_SEASON_RE.search(combined) or len(title_seasons) > 1 or len(meta_seasons) > 1)
+    if not is_multi_season and title_seasons and meta_seasons and title_seasons != meta_seasons:
+        range_conflict = "标题季号与结构化季号不一致"
+    for field in ("begin_episode", "end_episode"):
+        value = str(p.get(field) or "0")
+        if value.isdecimal() and (len(value) > 4 or int(value) > 2000):
+            range_conflict = "结构化集号超出支持的范围"
+    start, end = p.get("begin_episode"), p.get("end_episode")
+    if start and end and str(start).isdecimal() and str(end).isdecimal() and int(start) > int(end) > 0:
+        range_conflict = "结构化集号区间倒序"
+    if struct_eps and title_eps and not set(title_eps).issubset(struct_eps):
+        range_conflict = "标题集号与结构化明细不一致"
 
     explicit_movie = (
         media_type == "movie"
@@ -395,7 +417,7 @@ def classify_candidate_episode_scope(
             conflict_warning=range_conflict,
         )
 
-    if is_multi_season and not struct_eps and not title_eps:
+    if is_multi_season:
         return PtEpisodeScopeOut(
             scope_kind="multi_season",
             season_number=None,
@@ -496,14 +518,18 @@ def classify_candidate_episode_scope(
             evidence_source="title_inferred",
         )
 
-    if is_multi_season:
-        return PtEpisodeScopeOut(
-            scope_kind="multi_season",
-            season_number=None,
-            episodes=[],
-            episode_ranges_text="",
-            evidence_source="title_inferred",
-        )
+    if eff_season is not None and not has_pack_claim and (t.get("files") or t.get("file_list") or t.get("filelist")):
+        # 明细兜底时不将不可信的起始/结束集号展开成任意长度的列表。
+        files_only = {"torrent_info": t, "media_info": m, "meta_info": {}}
+        episodes = [n for n in _extract_standalone_episodes(files_only, eff_season, []) if 1 <= n <= 2000]
+        if episodes:
+            return PtEpisodeScopeOut(
+                scope_kind="single_episode" if len(episodes) == 1 else "multi_episode",
+                season_number=eff_season,
+                episodes=episodes,
+                episode_ranges_text=compress_episode_ranges(episodes),
+                evidence_source="file_list",
+            )
 
     if has_pack_claim:
         note = (
@@ -555,10 +581,18 @@ def normalize_pt_candidate(
     t = raw.get("torrent_info") if isinstance(raw.get("torrent_info"), dict) else (raw if isinstance(raw, dict) else {})
     m = raw.get("media_info") if isinstance(raw.get("media_info"), dict) else {}
     p = raw.get("meta_info") if isinstance(raw.get("meta_info"), dict) else {}
+    # 只从预期的标量文本字段读取，禁止上游把嵌套私有配置作为“标题”等直接转成字符串。
+    list_fields = ("files", "file_list", "filelist", "labels", "episode_table")
+    t = {k: v for k, v in t.items() if not isinstance(v, (dict, list)) or k in list_fields}
+    m = {k: v for k, v in m.items() if not isinstance(v, (dict, list))}
+    p = {k: v for k, v in p.items() if not isinstance(v, (dict, list)) or k in ("season_list", "episode_list")}
+    ids = {str(i).strip() for i in (m.get("tmdb_id"), t.get("tmdbid"), t.get("tmdb_id")) if i not in (None, "", 0, "0")}
+    if len(ids) == 1:
+        m["tmdb_id"] = next(iter(ids))
     wrapped = {"torrent_info": t, "media_info": m, "meta_info": p}
 
-    raw_title = str(t.get("title") or raw.get("title") or "").strip()
-    data_incomplete = not bool(raw_title)
+    raw_title = str(t.get("title") or (raw.get("title") if isinstance(raw.get("title"), str) else "") or "").strip()
+    data_incomplete = not bool(raw_title) or any(k in raw and not isinstance(raw[k], dict) for k in ("torrent_info", "media_info", "meta_info"))
     title = scrub_sensitive_text(raw_title) or "未知种子"
     subtitle = scrub_sensitive_text(str(t.get("description") or p.get("subtitle") or "").strip())
 
@@ -574,8 +608,10 @@ def normalize_pt_candidate(
             sv = int(float(raw_seeders))
             if sv >= 0:
                 seeders = sv
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             seeders = None
+        if seeders is None:
+            data_incomplete = True
 
     def _opt_nonneg_int(val: Any) -> int | None:
         if val is None or isinstance(val, bool) or str(val).strip() == "":
@@ -583,20 +619,24 @@ def normalize_pt_candidate(
         try:
             iv = int(float(val))
             return iv if iv >= 0 else None
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
 
     peers = _opt_nonneg_int(t.get("peers"))
     grabs = _opt_nonneg_int(t.get("grabs"))
     pubdate = str(t.get("pubdate") or "").strip() or None
     raw_labels = t.get("labels") if isinstance(t.get("labels"), list) else []
-    labels = [scrub_sensitive_text(str(x).strip()) for x in raw_labels if str(x).strip()]
+    labels = [scrub_sensitive_text(x.strip()) for x in raw_labels if isinstance(x, str) and x.strip()]
     vol = str(
         t.get("downloadvolumefactor_desc")
         or t.get("volume_factor")
         or ("FREE" if t.get("downloadvolumefactor") == 0 else "")
     ).strip()
     safe_page_url = sanitize_public_url(str(t.get("page_url") or ""))
+    if t.get("page_url") in (t.get("enclosure"), t.get("download_url")) or (
+        safe_page_url and re.search(r"(?i)/(?:download(?:\.php)?|dl|rss)(?:[/?]|$)|\.torrent(?:[?]|$)", safe_page_url)
+    ):
+        safe_page_url = None
     has_enclosure = bool(
         str(t.get("enclosure") or t.get("download_url") or "").strip()
         or has_valid_torrent_info({"enclosure": t.get("enclosure")})
@@ -658,7 +698,19 @@ def normalize_pt_candidate(
                     keyword_fallback=keyword_fallback,
                 )
 
-    return PtResourceItemOut(
+        if len(ids) > 1 or (search_tmdb_id and ids and str(search_tmdb_id) not in ids):
+            id_verified, id_reason = False, "TMDB ID 不符"
+        elif (media_type == "tv" and rec_type.lower() in ("电影", "movie")) or (
+            media_type == "movie" and rec_type.lower() in ("电视剧", "tv")
+        ):
+            id_verified, id_reason = False, "影视类型不符"
+        elif media_type == "tv" and target_season is not None:
+            if episode_scope.season_number not in (None, target_season) or episode_scope.scope_kind == "multi_season":
+                id_verified, id_reason = False, "季号不符"
+            elif episode_scope.conflict_warning == "标题季号与结构化季号不一致":
+                id_verified, id_reason = False, episode_scope.conflict_warning
+
+    item = PtResourceItemOut(
         torrent_fingerprint=fingerprint,
         data_incomplete=data_incomplete,
         torrent=PtTorrentMetaOut(
@@ -683,6 +735,7 @@ def normalize_pt_candidate(
         episode_scope=episode_scope,
         identity_check=PtIdentityCheckOut(verified=id_verified, reason=id_reason),
     )
+    return PtResourceItemOut.model_validate(scrub_nested_mapping(item.model_dump(mode="json")))
 
 
 def _is_non_regular_extra_torrent(title: str, subtitle: str, target_season: int | None) -> bool:
@@ -721,9 +774,17 @@ def summarize_tv_torrents_arbiter(
 
     conflict_box: dict[str, Any] = {}
     pack_consensus_raw: dict[str, Any] | None = None
-    if raw_candidates and (clean_title or tmdb_id):
+    # 先过滤再做整季包共识，避免已排除的错季、同名异片或冲突项通过总集数再次影响最高集号。
+    pack_candidates = [
+        raw for raw, item in zip(raw_candidates, normalized_items)
+        if item.identity_check.verified and not item.data_incomplete
+        and item.episode_scope.scope_kind not in ("movie", "multi_season", "conflict")
+        and (season_num is None or item.episode_scope.season_number in (None, season_num))
+        and not _is_non_regular_extra_torrent(item.torrent.title, item.torrent.subtitle, season_num)
+    ]
+    if pack_candidates and (clean_title or tmdb_id):
         pack_consensus_raw = _parse_mp_season_pack_torrents(
-            raw_candidates,
+            pack_candidates,
             clean_title=clean_title or str(tmdb_id or ""),
             tmdb_id=tmdb_id,
             season_num=eff_season,
@@ -802,7 +863,7 @@ def summarize_tv_torrents_arbiter(
         elif sk in ("single_episode", "multi_episode"):
             single_or_multi_count += 1
 
-        if sk in ("movie", "multi_season", "conflict"):
+        if item.data_incomplete or sk in ("movie", "multi_season", "conflict"):
             continue
 
         # 第 2 层防线：排除花絮/SP/PV/预告/纯享加更
@@ -814,7 +875,7 @@ def summarize_tv_torrents_arbiter(
         if valid_item_eps:
             covered_union.update(valid_item_eps)
             observed_eps.update(valid_item_eps)
-        elif sk == "claimed_pack":
+        elif sk == "claimed_pack" and not conflict_out:
             combined = f"{item.torrent.title} {item.torrent.subtitle}"
             if not _ONGOING_MARKER_RE.search(combined):
                 claimed_n, _ = _extract_claimed_pack_count(combined)
@@ -823,7 +884,7 @@ def summarize_tv_torrents_arbiter(
                         observed_eps.add(claimed_n)
 
     max_ep = max(observed_eps) if observed_eps else None
-    return PtArbiterSummaryOut(
+    summary = PtArbiterSummaryOut(
         complete_pack_consensus=consensus_out,
         max_observed_episode=max_ep,
         covered_episodes_union=sorted(covered_union),
@@ -836,6 +897,7 @@ def summarize_tv_torrents_arbiter(
             returned_sites=returned_sites,
         ),
     )
+    return PtArbiterSummaryOut.model_validate(scrub_nested_mapping(summary.model_dump(mode="json")))
 
 
 def analyze_offline_torrents(req: PtTorrentAnalyzeRequest) -> tuple[list[PtResourceItemOut], PtArbiterSummaryOut | None]:
@@ -858,7 +920,7 @@ def analyze_offline_torrents(req: PtTorrentAnalyzeRequest) -> tuple[list[PtResou
         )
 
     expected_titles = [t for t in [req.show_title, *req.aliases] if t.strip()]
-    need_verify = bool(req.tmdb_id or expected_titles)
+    need_verify = bool(req.tmdb_id or expected_titles or req.season is not None)
 
     items = [
         normalize_pt_candidate(

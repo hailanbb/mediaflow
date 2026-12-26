@@ -23,6 +23,17 @@ def new_pt_job_id() -> str:
     return f"ptjob_{uuid4().hex[:18]}"
 
 
+class IssueSubmission(Base):
+    """单次受理的幂等回执。一个工单可被同一调用方的多个请求或批次复用。"""
+
+    __tablename__ = "open_issue_submissions"
+
+    key_digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_hash: Mapped[str] = mapped_column(String(64))
+    issue_ids_json: Mapped[str] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
 class ExternalDirectoryIssue(Base):
     """外部系统提交的剧集目录异常工单（外部仅提单与查结果，内部全权闭环）。"""
 
@@ -52,7 +63,7 @@ class ExternalDirectoryIssue(Base):
     notify_webhook: Mapped[bool] = mapped_column(Boolean, default=True)
     webhook_status: Mapped[str] = mapped_column(
         String(32), default="not_configured"
-    )  # not_configured | pending | delivered | failed | skipped
+    )  # not_configured | pending | sending | delivered | failed | skipped
     webhook_target_url: Mapped[str] = mapped_column(Text, default="")
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
@@ -86,7 +97,7 @@ class OpenPtSearchJob(Base):
     notify_webhook: Mapped[bool] = mapped_column(Boolean, default=True)
     webhook_status: Mapped[str] = mapped_column(
         String(32), default="not_configured"
-    )  # not_configured | pending | delivered | failed | skipped
+    )  # not_configured | pending | sending | delivered | failed | skipped
     webhook_target_url: Mapped[str] = mapped_column(Text, default="")
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)

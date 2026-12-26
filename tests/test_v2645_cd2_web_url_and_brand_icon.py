@@ -71,7 +71,7 @@ class TestCd2WebUrlAndBrandIcon(unittest.IsolatedAsyncioTestCase):
             # 1. 初始 /version 与 /config/roots 返回 cd2_url 与空的 cd2_web_url，且零凭据泄露
             r_ver = await http.get("/api/system/version")
             self.assertEqual(r_ver.status_code, 200)
-            self.assertEqual(r_ver.json()["version"], "2.6.45")
+            self.assertEqual(r_ver.json()["version"], "2.6.46")
             self.assertEqual(r_ver.json()["cd2_url"], "http://192.168.0.10:19798")
             self.assertEqual(r_ver.json()["cd2_web_url"], "")
             self.assertNotIn("cd2_secret_token", r_ver.text)

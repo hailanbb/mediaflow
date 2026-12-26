@@ -331,8 +331,15 @@ class TestSeasonSourceReconciliation(unittest.IsolatedAsyncioTestCase):
 
     async def test_direct_season_entry_keeps_parent_identity(self):
         files = ["Example.S02E01-E12.mkv"]
-        from_show = await self.scan(files, category="/其他库/节目")
-        from_season = await self.scan(files, category="/其他库/节目", season_entry=True)
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+
+        # 两次读取跨秒时 last_successful_read_at 天然不同，固定时钟后仍比较全部来源证据。
+        instant = datetime.now(timezone.utc)
+        with patch("app.core.inspector.datetime", wraps=datetime) as clock:
+            clock.now.return_value = instant
+            from_show = await self.scan(files, category="/其他库/节目")
+            from_season = await self.scan(files, category="/其他库/节目", season_entry=True)
         from dataclasses import asdict
         def stable_evidence(value):
             if isinstance(value, dict):

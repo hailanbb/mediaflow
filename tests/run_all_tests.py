@@ -21,6 +21,11 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.46 网关契约、工单并发幂等、批次原子性与回调恢复", "cmd": [sys.executable, "tests/test_v2646_open_gateway.py"], "type": "python"},
+    {"name": "v2.6.46 只读查询、增量与审计分页", "cmd": [sys.executable, "tests/test_v2646_open_reads.py"], "type": "python"},
+    {"name": "v2.6.46 目录工单体检、内部核处与精准联动", "cmd": [sys.executable, "tests/test_v2646_open_issues.py"], "type": "python"},
+    {"name": "v2.6.46 PT 检索、快照与异步任务", "cmd": [sys.executable, "tests/test_v2646_open_pt.py"], "type": "python"},
+    {"name": "v2.6.46 外部工单核处交互", "cmd": ["node", "tests/test_v2646_open_ui.js"], "type": "node"},
     {"name": "CD2 外网/浏览器网页直达地址 (cd2_web_url)、自动推断、热保存同步与系统图标对外抓取专项验收", "cmd": [sys.executable, "tests/test_v2645_cd2_web_url_and_brand_icon.py"], "type": "python"},
     {"name": "v2.6.44 待复核清理确定性排序、稳定ID对象对齐、带Emby刮削交换一步直清与写前核验后端验收", "cmd": [sys.executable, "tests/test_v2643_review_clean_stability.py"], "type": "python"},
     {"name": "v2.6.44 待复核清理极简两步闭环、快选竞态防护与简明白话回执前端验收", "cmd": ["node", "tests/test_v2643_review_clean_ui.js"], "type": "node"},

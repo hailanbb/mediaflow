@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Generic, Literal, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeVar
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 T = TypeVar("T")
 
@@ -91,13 +91,41 @@ class ManagedRootsOut(_StrictWhiteListModel):
     library_root: str = ""
 
 
+class OpenServiceHealthOut(_StrictWhiteListModel):
+    status: str = "unknown"
+    checked_at: str | None = None
+    latency_ms: int | None = None
+
+
 class SystemOverviewOut(_StrictWhiteListModel):
     app_name: str = "MediaFlow"
-    version: str = Field(examples=["2.6.45"])
+    version: str = Field(examples=["2.6.46"])
+    runtime_status: str = "running"
     services_configured: dict[str, bool] = Field(default_factory=dict)
+    service_health: dict[str, OpenServiceHealthOut] = Field(
+        default_factory=dict, description="最近一次内部探测结果，未探测为 unknown。此接口不访问外部服务。"
+    )
     managed_roots: ManagedRootsOut
     caller_key_id: str = ""
     caller_scopes: list[str] = Field(default_factory=list)
+
+
+class OpenTaskSummaryOut(_StrictWhiteListModel):
+    total: int | None = None
+    total_seasons: int | None = None
+    review_needed: int | None = None
+    review_clean_seasons: int | None = None
+    archive_check: int | None = Field(default=None, description="异常剧集")
+    download_needed: int | None = None
+    download_pushed: int | None = None
+    download_no_resource: int | None = None
+    archive_ready: int | None = None
+    airing: int | None = None
+    held_seasons: int | None = None
+    pending_directory_groups: int | None = None
+    anomaly_decision: int | None = None
+    anomaly_cleanable: int | None = None
+    anomaly_pending_evidence: int | None = None
 
 
 class OpenTaskItemOut(_StrictWhiteListModel):
@@ -106,7 +134,7 @@ class OpenTaskItemOut(_StrictWhiteListModel):
     source_path: str
     media_type: str
     status: str
-    summary: dict[str, Any] = Field(default_factory=dict)
+    summary: OpenTaskSummaryOut = Field(default_factory=OpenTaskSummaryOut)
     created_at: str | None = None
     updated_at: str | None = None
 
@@ -132,10 +160,103 @@ class OpenSeasonItemOut(_StrictWhiteListModel):
     updated_at: str | None = None
 
 
+class OpenBroadcastOut(_StrictWhiteListModel):
+    status: str = ""
+    schedule_verified: bool | None = None
+    aired_episodes: list[int] = Field(default_factory=list)
+    upcoming_episodes: list[int] = Field(default_factory=list)
+    undated_episodes: list[int] = Field(default_factory=list)
+    uncollected_aired_episodes: list[int] = Field(default_factory=list)
+    source_episodes: list[int] = Field(default_factory=list)
+    archived_episodes: list[int] = Field(default_factory=list)
+    emby_episodes: list[int] = Field(default_factory=list)
+    covered_episodes: list[int] = Field(default_factory=list)
+
+
+class OpenEpisodeBasisOut(_StrictWhiteListModel):
+    identity_basis: str = ""
+    total_episodes_source: str = ""
+    broadcast_basis: str = ""
+    last_successful_read_at: str | None = None
+
+
+class OpenTotalConflictOut(_StrictWhiteListModel):
+    tmdb_total: int | None = None
+    douban_total: int | None = None
+    douban_id: str | int | None = None
+    effective_total: int | None = None
+    disputed_tail_episodes: list[int] = Field(default_factory=list)
+    tail_deferred: bool | None = None
+    tail_basis: str | None = None
+
+
+class OpenSeasonEvidenceOut(_StrictWhiteListModel):
+    meta_status: str = ""
+    metadata_binding_verified: bool | None = None
+    unit_kind: str = ""
+    video_file_count: int | None = None
+    tmdb_total: int | None = None
+    douban_total: int | None = None
+    douban_bound: bool | None = None
+    source_only_episodes: list[int] = Field(default_factory=list)
+    broadcast_evidence: OpenBroadcastOut | None = None
+    evidence_provenance: OpenEpisodeBasisOut | None = None
+    source_total_conflict: OpenTotalConflictOut | None = None
+    stale_cache_reused: bool | None = None
+
+
+class OpenConflictOut(_StrictWhiteListModel):
+    blocking: bool | None = None
+    kind: str = ""
+    reason: str = ""
+    message: str = ""
+    detail: str = ""
+
+
+class OpenMappingOut(_StrictWhiteListModel):
+    id: int | None = None
+    mapping_id: str | None = None
+    mapping_kind: str = ""
+    source_tmdb_id: int | None = None
+    source_season: int | None = None
+    season_path: str = ""
+    target_tmdb_id: int | None = None
+    target_season: int | None = None
+    target_title: str = ""
+    numbering_mode: str = ""
+    episode_offset: int = 0
+    expected_total_episodes: int | None = None
+
+
+class OpenConfirmationOut(_StrictWhiteListModel):
+    id: int
+    season_path: str
+    tmdb_id: str
+    season_number: int
+    identity_confirmed: bool
+    confirmed_tmdb_id: int | None = None
+    confirmed_season_number: int | None = None
+    confirmed_total_episodes: int | None = None
+    broadcast_status: str
+    note: str = ""
+
+
 class OpenSeasonDetailOut(OpenSeasonItemOut):
-    evidence: dict[str, Any] = Field(default_factory=dict)
-    conflict: dict[str, Any] = Field(default_factory=dict)
-    mapping: dict[str, Any] = Field(default_factory=dict)
+    evidence: OpenSeasonEvidenceOut
+    conflict: OpenConflictOut
+    mapping: OpenMappingOut = Field(description="最近一次核对时的映射快照")
+    effective_mapping: OpenMappingOut | None = Field(default=None, description="当前生效的跨条目映射")
+    manual_confirmation: OpenConfirmationOut | None = None
+
+
+class OpenDirectoryMemberOut(_StrictWhiteListModel):
+    norm_path: str
+    side: str = ""
+    category: str = ""
+    raw_name: str = ""
+    tmdb_id: str | int | None = None
+    seasons: list[int] = Field(default_factory=list)
+    episodes_by_season: dict[str, list[int]] = Field(default_factory=dict)
 
 
 class OpenDirectoryGroupItemOut(_StrictWhiteListModel):
@@ -145,7 +266,7 @@ class OpenDirectoryGroupItemOut(_StrictWhiteListModel):
     category_key: str = ""
     group_kind: str = ""
     title: str = ""
-    paths: list[dict[str, Any] | str] = Field(default_factory=list)
+    paths: list[OpenDirectoryMemberOut | str] = Field(default_factory=list)
     suggested_target_path: str = ""
     confirmed_target_path: str = ""
     confirmation_mode: str = ""
@@ -159,12 +280,15 @@ class OpenWorkAggregateOut(_StrictWhiteListModel):
     titles: list[str] = Field(default_factory=list)
     seasons: list[OpenSeasonDetailOut] = Field(default_factory=list)
     directory_groups: list[OpenDirectoryGroupItemOut] = Field(default_factory=list)
-    season_mappings: list[dict[str, Any]] = Field(default_factory=list)
-    manual_confirmations: list[dict[str, Any]] = Field(default_factory=list)
+    season_mappings: list[OpenMappingOut] = Field(default_factory=list)
+    manual_confirmations: list[OpenConfirmationOut] = Field(default_factory=list)
+
+
+OpenAnomalyKind = Literal["season_anomaly", "review_needed", "directory_group", "empty_shell"]
 
 
 class OpenAnomalyItemOut(_StrictWhiteListModel):
-    kind: Literal["season_anomaly", "review_needed", "directory_group", "empty_shell"]
+    kind: OpenAnomalyKind
     record_id: str
     target_path: str
     show_name: str = ""
@@ -176,6 +300,7 @@ class OpenAnomalyItemOut(_StrictWhiteListModel):
 
 
 class OpenDirectoryLedgerItemOut(_StrictWhiteListModel):
+    id: str
     dir_path: str
     dir_name: str = ""
     scope_root: str = ""
@@ -203,11 +328,28 @@ class OpenDirectoryLedgerOut(_StrictWhiteListModel):
     audits: list[OpenCleanupAuditItemOut] = Field(default_factory=list)
 
 
+class OpenSiteRuleOut(_StrictWhiteListModel):
+    category: str
+    status: str
+    selected_site_ids: list[int]
+    version: int
+
+
+class OpenRepairRuleOut(_StrictWhiteListModel):
+    id: str
+    scope_kind: str
+    show_title: str
+    tmdb_id: int | None = None
+    season_number: int
+    numbering_mode: str
+    episode_offset: int
+
+
 class OpenGovernanceRulesOut(_StrictWhiteListModel):
-    season_mappings: list[dict[str, Any]] = Field(default_factory=list)
-    manual_confirmations: list[dict[str, Any]] = Field(default_factory=list)
-    gap_fill_site_rules: list[dict[str, Any]] = Field(default_factory=list)
-    transfer_repair_rules: list[dict[str, Any]] = Field(default_factory=list)
+    season_mappings: list[OpenMappingOut] = Field(default_factory=list)
+    manual_confirmations: list[OpenConfirmationOut] = Field(default_factory=list)
+    gap_fill_site_rules: list[OpenSiteRuleOut] = Field(default_factory=list)
+    transfer_repair_rules: list[OpenRepairRuleOut] = Field(default_factory=list)
 
 
 # ── 2. 黑盒剧集目录异常工单 Schema (I01-I04) ──────────────────
@@ -241,29 +383,26 @@ IssueSymptomCategoryLiteral = Literal[
 ]
 
 
-class IssueTargetInput(_StrictWhiteListModel):
+class _OpenRequest(BaseModel):
+    """拒绝拼错或未授权的动作参数，不能在忽略字段后按默认策略受理。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class IssueTargetInput(_OpenRequest):
     season_path: str | None = Field(default=None, max_length=1024)
     show_path: str | None = Field(default=None, max_length=1024)
-    tmdb_id: int | None = Field(default=None, ge=1)
+    tmdb_id: int | None = Field(default=None, ge=1, le=9223372036854775807)
     season_number: int | None = Field(default=None, ge=0, le=999)
 
-    @model_validator(mode="after")
-    def _ensure_at_least_one_locator(self) -> "IssueTargetInput":
-        has_season = bool((self.season_path or "").strip())
-        has_show = bool((self.show_path or "").strip())
-        has_tmdb = self.tmdb_id is not None and self.tmdb_id > 0
-        if not (has_season or has_show or has_tmdb):
-            raise ValueError("target 必须至少提供 season_path、show_path 或 tmdb_id 之一")
-        return self
 
-
-class IssueSymptomInput(_StrictWhiteListModel):
+class IssueSymptomInput(_OpenRequest):
     category: IssueSymptomCategoryLiteral = "unknown"
     summary: str = Field(default="", max_length=1000)
     episodes: list[int] = Field(default_factory=list, max_length=500)
 
 
-class IssueCreateRequest(_StrictWhiteListModel):
+class IssueCreateRequest(_OpenRequest):
     external_issue_id: str | None = Field(default=None, max_length=128)
     target: IssueTargetInput
     symptom: IssueSymptomInput = Field(default_factory=IssueSymptomInput)
@@ -271,7 +410,7 @@ class IssueCreateRequest(_StrictWhiteListModel):
     notify_webhook: bool = True
 
 
-class IssueBatchCreateRequest(_StrictWhiteListModel):
+class IssueBatchCreateRequest(_OpenRequest):
     items: list[IssueCreateRequest] = Field(min_length=1, max_length=20)
 
 
@@ -348,18 +487,18 @@ class PtSiteCatalogOut(_StrictWhiteListModel):
     fetched_at: str
 
 
-class PtSearchRequest(_StrictWhiteListModel):
+class PtSearchRequest(_OpenRequest):
     snapshot_id: str | None = Field(default=None, max_length=64)
     media_type: Literal["tv", "movie"] = "tv"
-    tmdb_id: int | None = Field(default=None, ge=1)
+    tmdb_id: int | None = Field(default=None, ge=1, le=9223372036854775807)
     keyword: str = Field(default="", max_length=256)
     season: int | None = Field(default=None, ge=0, le=999)
     year: str | None = Field(default=None, pattern=r"^\d{4}$")
-    aliases: list[str] = Field(default_factory=list, max_length=20)
+    aliases: list[Annotated[str, Field(max_length=256)]] = Field(default_factory=list, max_length=20)
     expected_total_episodes: int | None = Field(default=None, ge=1, le=2000)
 
     site_policy: Literal["mp_default", "explicit", "mediaflow_rule"] = "mp_default"
-    site_ids: list[int] | None = Field(default=None, max_length=50)
+    site_ids: list[Annotated[int, Field(gt=0)]] | None = Field(default=None, max_length=50)
     category: Literal["anime", "non_anime"] | None = None
 
     keyword_fallback: bool = False
@@ -383,7 +522,7 @@ class PtSearchRequest(_StrictWhiteListModel):
     include_arbiter: bool | None = None
 
     cache_mode: Literal["prefer_cache", "bypass_cache"] = "prefer_cache"
-    timeout_seconds: int = Field(default=25, ge=1, le=55)
+    timeout_seconds: int = Field(default=25, ge=5, le=55)
     fallback_to_async: bool = True
 
 
@@ -500,12 +639,15 @@ class PtSearchDataOut(_StrictWhiteListModel):
     items: list[PtResourceItemOut] = Field(default_factory=list)
 
 
-class PtSearchJobCreateRequest(_StrictWhiteListModel):
+class PtSearchJobCreateRequest(_OpenRequest):
     queries: list[PtSearchRequest] = Field(min_length=1, max_length=20)
     notify_webhook: bool = True
 
 
 class PtSearchJobQueryResultOut(_StrictWhiteListModel):
+    snapshot_id: str | None = None
+    snapshot_expires_at: str | None = None
+    pagination: OpenApiPaginationMeta | None = None
     index: int
     ok: bool = True
     error_code: str | None = None
@@ -536,14 +678,14 @@ class PtTorrentAnalyzeItemInput(_StrictWhiteListModel):
     size_bytes: int | None = Field(default=None, ge=0)
     seeders: int | None = Field(default=None, ge=0)
     site_name: str = Field(default="", max_length=128)
-    tmdb_id: int | None = Field(default=None, ge=1)
+    tmdb_id: int | None = Field(default=None, ge=1, le=9223372036854775807)
 
 
 class PtTorrentAnalyzeRequest(_StrictWhiteListModel):
     media_type: Literal["tv", "movie"] = "tv"
     show_title: str = Field(default="", max_length=256)
-    aliases: list[str] = Field(default_factory=list, max_length=20)
-    tmdb_id: int | None = Field(default=None, ge=1)
+    aliases: list[Annotated[str, Field(max_length=256)]] = Field(default_factory=list, max_length=20)
+    tmdb_id: int | None = Field(default=None, ge=1, le=9223372036854775807)
     season: int | None = Field(default=1, ge=0, le=999)
     year: str | None = Field(default=None, pattern=r"^\d{4}$")
     expected_total_episodes: int | None = Field(default=None, ge=1, le=2000)

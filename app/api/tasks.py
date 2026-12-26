@@ -15,8 +15,8 @@ from typing import Any, Literal
 
 from collections import Counter
 
-from fastapi import APIRouter, Body, Depends, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -191,6 +191,40 @@ async def get_orphan_directory_groups_audit(
     from app.services.directory_ledger_service import inspect_orphan_directory_groups
 
     return await inspect_orphan_directory_groups(db)
+
+
+@router.get("/external-issues/pending")
+async def pending_external_issues(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    from app.services.open_issue_service import internal_pending_issues
+    return await internal_pending_issues(db, page, page_size)
+
+
+class CloseExternalIssueRequest(BaseModel):
+    decision: Literal["resolved", "rejected"]
+    summary: str = Field(min_length=1, max_length=500)
+
+
+@router.post("/external-issues/{issue_id}/close", response_model=StatusResponse)
+async def close_external_issue(
+    issue_id: str,
+    body: CloseExternalIssueRequest,
+    db: AsyncSession = Depends(get_db),
+) -> StatusResponse:
+    """仅内部显式登记结论，不直接修改源目录、成品库或初检记录。"""
+    from app.services.open_issue_service import resolve_linked_external_issues
+
+    if not body.summary.strip():
+        raise HTTPException(status_code=400, detail="请填写给提单方的核处说明")
+    changed = await resolve_linked_external_issues(
+        db, issue_id=issue_id, rejected=body.decision == "rejected", summary_note=body.summary.strip(),
+    )
+    if not changed:
+        raise HTTPException(status_code=409, detail="工单已结案或不在内部待办中，请刷新列表")
+    return StatusResponse(ok=True, message="已登记工单处理结论，未操作媒体文件")
 
 
 @router.get("/{task_id}", response_model=TaskOut)
@@ -1716,11 +1750,12 @@ async def confirm_task_directory_group(
     from app.services.open_issue_service import resolve_linked_external_issues
     raw_grp_paths = _safe_json(updated.paths_json, [])
     grp_show_paths = [
-        (p.get("show_path") or p.get("path") or "") if isinstance(p, dict) else str(p)
+        (p.get("norm_path") or p.get("show_path") or p.get("path") or "") if isinstance(p, dict) else str(p)
         for p in (raw_grp_paths if isinstance(raw_grp_paths, list) else [])
     ]
     await resolve_linked_external_issues(
-        db, show_paths=grp_show_paths, summary_note="已在内部工作台完成同 TMDB 多目录组确认"
+        db, show_paths=grp_show_paths, handled_problems={"multi_directory_conflict"},
+        summary_note="已在内部工作台完成同 TMDB 多目录组确认"
     )
     enriched = await enrich_directory_groups_from_db(
         db, task_id, [serialize_directory_group(updated)]
@@ -1856,15 +1891,12 @@ async def execute_task_directory_group_merge(
             plan_id=plan.get("plan_id", ""),
             cd2_client=cd2,
         )
-        if isinstance(res, dict) and res.get("ok"):
+        if res.get("ok") and not res.get("refresh_failed"):
             from app.services.open_issue_service import resolve_linked_external_issues
-            raw_grp_paths = _safe_json(group.paths_json, [])
-            grp_show_paths = [
-                (p.get("show_path") or p.get("path") or "") if isinstance(p, dict) else str(p)
-                for p in (raw_grp_paths if isinstance(raw_grp_paths, list) else [])
-            ]
             await resolve_linked_external_issues(
-                db, show_paths=grp_show_paths, summary_note="已在内部工作台完成同 TMDB 多目录合并清理"
+                db, show_paths=res.get("cleaned_dirs") or [],
+                handled_problems={"empty_shell_directory", "multi_directory_conflict"},
+                summary_note="已在内部工作台合并目录并清理已核实的旧目录",
             )
         return res
     except (ValueError, RuntimeError) as exc:
@@ -2045,6 +2077,12 @@ async def clean_directory_group_source_season(
         summary = await refresh_task_summary(task_id, db)
         await db.commit()
 
+        from app.services.open_issue_service import resolve_linked_external_issues
+        await resolve_linked_external_issues(
+            db, season_paths=[rec.season_path],
+            handled_problems={"redundant_source_covered_by_archive", "multi_directory_conflict"},
+            summary_note="已核实归档覆盖并完成对应源季清理",
+        )
         reloaded_group = await db.get(DirectoryGroup, group_id)
         enriched = await enrich_directory_groups_from_db(
             db, task_id, [serialize_directory_group(reloaded_group)] if reloaded_group else []
@@ -2164,7 +2202,8 @@ async def upsert_season_mapping(
     await db.commit()
     from app.services.open_issue_service import resolve_linked_external_issues
     await resolve_linked_external_issues(
-        db, season_paths=[rec.season_path], summary_note="已在内部工作台确认跨条目/作品季映射"
+        db, season_paths=[rec.season_path], handled_problems={"identity_or_season_mismatch"},
+        summary_note="已在内部工作台确认跨条目/作品季映射"
     )
 
     return {
@@ -2958,7 +2997,9 @@ async def _save_manual_season_confirmation(
     await db.refresh(rec)
     from app.services.open_issue_service import resolve_linked_external_issues
     await resolve_linked_external_issues(
-        db, season_paths=[rec.season_path], summary_note="已在内部工作台保存人工确认与集数/身份校准"
+        db, season_paths=[old_season_path, rec.season_path],
+        handled_problems={"identity_or_season_mismatch", "total_or_broadcast_dispute"},
+        summary_note="已在内部工作台保存人工确认与集数/身份校准"
     )
 
     from app.core.season_classifier import get_record_work_context

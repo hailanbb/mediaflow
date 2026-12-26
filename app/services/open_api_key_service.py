@@ -432,6 +432,8 @@ async def create_open_api_key(
     except ValueError as exc:
         raise OpenKeyAdminError(400, "INVALID_WEBHOOK_URL", str(exc)) from exc
     webhook_secret = str(body.get("webhook_secret") or "").strip() if webhook_url else ""
+    if webhook_url and not webhook_secret:
+        raise OpenKeyAdminError(400, "WEBHOOK_SECRET_REQUIRED", "启用终态回调需要同时填写签名密钥")
 
     req_id = str(body.get("request_id") or "").strip()[:80] or None
     expected_version = body.get("expected_version")
@@ -716,6 +718,8 @@ async def update_open_api_key_webhook(
                     "WEBHOOK_SECRET_REQUIRED_ON_URL_CHANGE",
                     "回调地址已变更，为防止旧签名密钥用于新目标，请重新输入新密钥或明确清除旧密钥",
                 )
+            if secret_action == "keep" and not old_secret:
+                raise OpenKeyAdminError(400, "WEBHOOK_SECRET_REQUIRED", "请选“替换为新密钥”并填写签名密钥")
             target["raw_entry"]["webhook_url"] = new_url
             if secret_action == "clear":
                 target["raw_entry"].pop("webhook_secret", None)

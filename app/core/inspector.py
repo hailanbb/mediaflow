@@ -963,6 +963,7 @@ async def run_inspection(
     recheck_mode: str = "standard",
     cached_season_meta: dict[int, dict[str, Any]] | None = None,
     timings_out: dict[str, Any] | None = None,
+    sync_directory_groups: bool = True,
 ) -> InspectionResult:
     """执行初检流程 — 扫描 CD2 目录、解析集号、查询 TMDB、生成诊断。
 
@@ -3430,7 +3431,7 @@ async def run_inspection(
             if grp:
                 raw_groups.append(grp)
 
-        if db is not None:
+        if db is not None and sync_directory_groups:
             is_cancelled = bool(cancelled_tasks and task_id in cancelled_tasks)
             partial_keys_arg = (
                 {

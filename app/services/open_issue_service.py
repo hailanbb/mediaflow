@@ -24,7 +24,7 @@ import posixpath
 import re
 from typing import Any
 
-from sqlalchemy import func, literal_column, or_, select
+from sqlalchemy import func, literal_column, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.clients.clouddrive2 import CloudDrive2Client
@@ -34,10 +34,12 @@ from app.config import get_settings
 from app.core.directory_governance import extract_dir_tmdb_id, normalize_dir_path
 from app.core.episode_parser import is_video_file, parse_episode
 from app.core.inspector import diagnose_season, run_inspection
+from app.core.season_classifier import TERMINAL_STATUSES
+from app.core.segments import analyze_regular_segment_integrity
+from app.core.source_cleanup_assets import checked_listing
 from app.core.open_api_auth import (
     OpenApiError,
     OpenApiKeyPrincipal,
-    get_Key_by_id,
     scrub_sensitive_text,
 )
 from app.database import async_session
@@ -91,7 +93,7 @@ def _parse_season_from_dirname(dirname: str) -> int | None:
 def validate_and_classify_sandbox_path(raw_path: str) -> tuple[str, str]:
     """严格校验受管路径沙箱：拦截相对路径、空字节、.. 穿越及根路径自身，返回 (norm_path, storage_zone)。"""
     val = str(raw_path or "").strip()
-    if not val or "\x00" in val or not val.startswith("/"):
+    if not val or "\\" in val or any(ord(c) < 32 for c in val) or not val.startswith("/"):
         raise OpenApiError(403, "PATH_OUT_OF_SANDBOX", "目录路径必须是以 '/' 开头的受管绝对路径")
     segments = [seg for seg in re.split(r"[\\/]+", val) if seg]
     if any(seg in (".", "..") for seg in segments):
@@ -102,10 +104,12 @@ def validate_and_classify_sandbox_path(raw_path: str) -> tuple[str, str]:
     src_root = normalize_dir_path(settings.source_root)
     arc_root = normalize_dir_path(settings.archive_root)
 
-    if src_root and src_root != "/" and norm.startswith(src_root + "/"):
-        return norm, "source_root"
-    if arc_root and arc_root != "/" and norm.startswith(arc_root + "/"):
-        return norm, "archive_root"
+    # 成品库嵌套在源根或相反时，不能把成品库解释为可写的源端。两个根本身均禁止访问。
+    if norm not in (src_root, arc_root):
+        roots = sorted(((arc_root, "archive_root"), (src_root, "source_root")), key=lambda x: -len(x[0]))
+        for root, zone in roots:
+            if root and root != "/" and norm.startswith(root + "/"):
+                return norm, zone
 
     raise OpenApiError(
         403,
@@ -136,16 +140,31 @@ async def _find_latest_season_record_by_path(
         SeasonRecord.updated_at.desc(),
         literal_column("season_records.rowid").desc(),
     )
-    rows = list((await db.scalars(stmt)).all())
-    if not rows:
-        return None
-    for r in rows:
-        if r.status not in ("source_absent", "cleaned_redundant", "archived"):
-            return r
-    return rows[0]
+    # 最新任务的终态同样有效，不能回退到旧任务并重写历史记录。
+    return await db.scalar(stmt.limit(1))
 
 
 async def _resolve_target_from_input(
+    db: AsyncSession, target: IssueTargetInput,
+) -> tuple[str, str, str, int | None, int | None]:
+    """所有寻址分支都要重新验证推导出的路径，包括数据库中的历史路径。"""
+    zone, show, season, tid, sn = await _locate_target(db, target)
+    show, show_zone = validate_and_classify_sandbox_path(show)
+    if season:
+        season, season_zone = validate_and_classify_sandbox_path(season)
+        if season_zone != zone or not (season == show or season.startswith(show + "/")):
+            raise OpenApiError(400, "INVALID_ARGUMENT", "定位出的剧季与剧目录不匹配")
+        inferred = _parse_season_from_dirname(posixpath.basename(season))
+        if inferred is not None and sn is not None and inferred != sn:
+            raise OpenApiError(400, "INVALID_ARGUMENT", "season_number 与目录标注的季号冲突")
+        if inferred is not None and show != posixpath.dirname(season):
+            raise OpenApiError(400, "INVALID_ARGUMENT", "季目录的 show_path 应为其直接上级剧目录")
+    if show_zone != zone:
+        raise OpenApiError(403, "PATH_OUT_OF_SANDBOX", "剧目录和季目录跨越了不同存储域")
+    return zone, show, season, tid, sn
+
+
+async def _locate_target(
     db: AsyncSession,
     target: IssueTargetInput,
 ) -> tuple[str, str, str, int | None, int | None]:
@@ -265,6 +284,8 @@ async def _resolve_target_from_input(
                 "TARGET_AMBIGUOUS",
                 f"TMDB ID={target.tmdb_id} S{target.season_number:02d} 命中 {len(by_path)} 个不同目录，请补充精确 season_path",
             )
+        if not by_path:
+            raise OpenApiError(404, "TARGET_NOT_FOUND", "该剧季没有可用的物理路径")
         chosen = next(iter(by_path.values()))
         norm_season, zone = validate_and_classify_sandbox_path(chosen.season_path)
         norm_show = normalize_dir_path(chosen.show_path) or norm_season
@@ -281,6 +302,8 @@ async def _resolve_target_from_input(
             "TARGET_AMBIGUOUS",
             f"TMDB ID={target.tmdb_id} 命中 {len(by_show)} 个不同剧集根目录，请补充精确 season_path 或 show_path",
         )
+    if not by_show:
+        raise OpenApiError(404, "TARGET_NOT_FOUND", "该作品没有可用的物理路径")
     chosen = next(iter(by_show.values()))
     norm_show, zone = validate_and_classify_sandbox_path(chosen.show_path)
     distinct_sp = {normalize_dir_path(r.season_path): r for r in pool if normalize_dir_path(r.show_path) == norm_show}
@@ -419,85 +442,166 @@ async def _ensure_managed_season_record(
 
 
 def _is_not_found_error(exc: BaseException) -> bool:
-    if isinstance(exc, FileNotFoundError):
-        return True
-    msg = str(exc).lower()
-    return any(tok in msg for tok in ("not_found", "not found", "不存在", "no such file", "404"))
+    # 代理 404 或 RPC 地址错误并不等于物理目录不存在。
+    return isinstance(exc, FileNotFoundError) or getattr(exc, "status", None) == 5
 
 
 async def _maybe_fire_issue_webhook(issue_id: str) -> None:
-    """当工单到达终态且 API Key 配置了静态 webhook_url 时，异步推送一次标准 data-meta 结果通知。"""
-    async with async_session() as db:
-        row = await db.get(ExternalDirectoryIssue, issue_id)
-        if not row or row.status not in TERMINAL_ISSUE_STATUSES or not row.notify_webhook:
-            return
-        pinned_wh_url = str(getattr(row, "webhook_target_url", "") or "").strip() or None
-        principal = get_Key_by_id(row.api_key_id, check_expiry=True)
-        if principal is None or not principal.webhook_url:
-            row.webhook_status = "not_configured"
-            await db.commit()
-            return
-        out = serialize_external_issue(row)
-        key_id = row.api_key_id
+    """只认领一次，在释放数据库连接后发送。任何投递失败均不改写业务结论。"""
+    from app.core.open_api_auth import scrub_nested_mapping
 
-    payload = {
-        "data": out.model_dump(mode="json"),
-        "meta": build_open_meta().model_dump(mode="json", exclude_none=True),
-    }
-    wh_status = await deliver_static_webhook(
-        key_id,
-        "issue.terminal",
-        payload,
-        expected_webhook_url=pinned_wh_url,
+    try:
+        async with async_session() as db:
+            claimed = await db.execute(
+                update(ExternalDirectoryIssue)
+                .where(
+                    ExternalDirectoryIssue.id == issue_id,
+                    ExternalDirectoryIssue.status.in_(TERMINAL_ISSUE_STATUSES),
+                    ExternalDirectoryIssue.notify_webhook.is_(True),
+                    ExternalDirectoryIssue.webhook_status == "pending",
+                )
+                .values(webhook_status="sending")
+            )
+            if not claimed.rowcount:
+                return
+            row = await db.get(ExternalDirectoryIssue, issue_id)
+            await db.commit()
+
+        wh_status = "skipped"
+        try:
+            if row.webhook_target_url:
+                payload = {
+                    "data": scrub_nested_mapping(serialize_external_issue(row).model_dump(mode="json")),
+                    "meta": build_open_meta().model_dump(mode="json", exclude_none=True),
+                }
+                wh_status = await deliver_static_webhook(
+                    row.api_key_id, "issue.terminal", payload,
+                    expected_webhook_url=row.webhook_target_url,
+                )
+        except Exception:
+            wh_status = "failed"
+        async with async_session() as db:
+            await db.execute(
+                update(ExternalDirectoryIssue)
+                .where(ExternalDirectoryIssue.id == issue_id, ExternalDirectoryIssue.webhook_status == "sending")
+                .values(webhook_status=wh_status)
+            )
+            await db.commit()
+    except Exception as exc:
+        log.warning("工单 %s 终态回调记录失败 (%s)", issue_id, type(exc).__name__)
+
+
+class _InspectionLookup:
+    """每次读取即缓存结果并关闭会话，网络探测期间不持有数据库连接。"""
+
+    async def execute(self, stmt):
+        async with async_session() as db:
+            return await db.execute(stmt)
+
+    async def scalars(self, stmt):
+        return (await self.execute(stmt)).scalars()
+
+
+def _record_snapshot(rec):
+    if not rec:
+        return None
+    return (rec.id, rec.status, rec.updated_at, rec.last_checked_at, rec.tmdb_id, rec.total_episodes,
+            rec.mapping_json, rec.conflict_json, rec.evidence_json)
+
+
+def _video_signature(files):
+    return sorted(
+        (f["path"], str(f.get("id") or ""), int(f.get("size") or 0), str(f.get("modified") or ""))
+        for f in files if not f["isDirectory"] and is_video_file(f["name"])
     )
-    async with async_session() as db_w:
-        row_w = await db_w.get(ExternalDirectoryIssue, issue_id)
-        if row_w:
-            row_w.webhook_status = wh_status
-            await db_w.commit()
+
+
+async def _missing_metadata(cd2, files, show_path, check_path, season_num):
+    """检查季 NFO 和海报，兼容海报放在剧根的 Emby 布局。"""
+    def valid_names(entries):
+        return [f["name"].lower() for f in entries if not f["isDirectory"] and int(f.get("size") or 0) > 0]
+
+    names = valid_names(files)
+    has_nfo = any(name.endswith(".nfo") for name in names)
+    poster = re.compile(rf"(?:poster|folder|season0*{season_num}-poster|season-specials-poster)\.(?:jpg|jpeg|png|webp)$")
+    has_poster = any(poster.fullmatch(name) for name in names)
+    if not has_poster and show_path != check_path:
+        try:
+            parents = checked_listing(await cd2.list_files(show_path, force_refresh=True), show_path)
+        except Exception as exc:
+            if not _is_not_found_error(exc):
+                raise
+        else:
+            has_poster = any(poster.fullmatch(name) for name in valid_names(parents))
+    return not has_nfo or not has_poster
 
 
 async def _process_single_issue(issue_id: str) -> None:
     """后台处理单个黑盒异常工单（严格遵循“短事务读 -> 无锁远程 I/O -> 短事务落盘”三段式）。"""
+    from app.api.archive import _acquire_show_locks, _release_show_locks
+
+    locks = []
     try:
         # ── 阶段 1：短事务接单并读取快照 ───────────────────────
         async with async_session() as db_r:
-            issue = await db_r.get(ExternalDirectoryIssue, issue_id)
-            if not issue or issue.status in TERMINAL_ISSUE_STATUSES:
+            claim = await db_r.execute(
+                update(ExternalDirectoryIssue)
+                .where(ExternalDirectoryIssue.id == issue_id, ExternalDirectoryIssue.status == "queued")
+                .values(status="processing")
+            )
+            if not claim.rowcount:
                 return
+            issue = await db_r.get(ExternalDirectoryIssue, issue_id)
             storage_zone = issue.storage_zone
             show_path = issue.show_path
             season_path = issue.season_path
             check_path = season_path or show_path
             season_num = issue.season_number if issue.season_number is not None else 1
             tmdb_id = issue.tmdb_id
-            try:
-                symptom = json.loads(issue.symptom_json or "{}")
-            except Exception:
-                symptom = {}
+            await db_r.commit()
 
-            existing_rec = await _find_latest_season_record_by_path(
-                db_r,
-                season_path=season_path,
-                show_path=show_path if not season_path else "",
-                season_number=issue.season_number,
-            )
-            before_status = existing_rec.status if existing_rec else None
+        # 等待同剧互斥锁时不持有 SQL 会话，入锁后再读状态，避免覆盖并发工作台结果。
+        locks = await _acquire_show_locks([show_path, check_path])
+        if any(validate_and_classify_sandbox_path(p)[1] != storage_zone for p in (show_path, check_path)):
+            raise ValueError("工单等待期间受管路径已变更")
+        async with async_session() as db_r:
+            issue = await db_r.get(ExternalDirectoryIssue, issue_id)
+            if issue is None or issue.status != "processing":
+                return
+            existing_rec = None
+            if season_path:
+                if storage_zone == "source_root":
+                    existing_rec = await _find_latest_season_record_by_path(db_r, season_path=season_path)
+                else:
+                    existing_rec = await db_r.scalar(
+                        select(SeasonRecord).where(SeasonRecord.archive_target_path == season_path)
+                        .order_by(SeasonRecord.updated_at.desc(), literal_column("season_records.rowid").desc())
+                    )
+            before_status = existing_rec.status if existing_rec and storage_zone == "source_root" else None
+            initial_snapshot = _record_snapshot(existing_rec)
             existing_total = existing_rec.total_episodes if existing_rec else None
             existing_finished = bool(existing_rec.season_finished) if existing_rec else True
             existing_task_id = existing_rec.task_id if existing_rec else ""
-
+            expected_id = str(existing_rec.tmdb_id or "") if existing_rec else ""
+            directory_id = extract_dir_tmdb_id(posixpath.basename(show_path))
+            trusted_id = expected_id or directory_id
+            identity_dispute = bool(
+                (tmdb_id and trusted_id and trusted_id != str(tmdb_id))
+                or (existing_rec and existing_rec.season_number != season_num)
+            )
             has_multi_dir_conflict = False
-            if tmdb_id:
-                pending_grp = await db_r.scalar(
+            if trusted_id and storage_zone == "source_root":
+                groups = await db_r.scalars(
                     select(DirectoryGroup).where(
-                        DirectoryGroup.tmdb_id == str(tmdb_id),
-                        DirectoryGroup.status == "pending_confirm",
+                        DirectoryGroup.tmdb_id == trusted_id, DirectoryGroup.status == "pending_confirm",
                     )
                 )
-                has_multi_dir_conflict = pending_grp is not None
-
-            issue.status = "processing"
+                has_multi_dir_conflict = any(
+                    (existing_task_id and group.task_id == existing_task_id)
+                    or any(isinstance(ent, dict) and ent.get("norm_path") == show_path
+                           for ent in json.loads(group.paths_json or "[]"))
+                    for group in groups
+                )
             issue.before_season_status = before_status
             await db_r.commit()
 
@@ -514,40 +618,51 @@ async def _process_single_issue(issue_id: str) -> None:
 
         try:
             try:
-                files = await cd2.list_files(check_path, force_refresh=True)
+                files = checked_listing(await cd2.list_files(check_path, force_refresh=True), check_path)
+                # 仅提供剧目录时，按实盘识别唯一的季。多季不猜选第一季、不递归补刮。
+                if not season_path:
+                    seasons = [
+                        (f["path"], _parse_season_from_dirname(f["name"]))
+                        for f in files if f["isDirectory"] and _parse_season_from_dirname(f["name"]) is not None
+                    ]
+                    if len(seasons) == 1 and not _video_signature(files):
+                        season_path, season_num = seasons[0]
+                        check_path = season_path
+                        files = checked_listing(await cd2.list_files(check_path, force_refresh=True), check_path)
+                    elif not seasons and _video_signature(files):
+                        season_path = show_path
             except Exception as list_exc:
                 if _is_not_found_error(list_exc):
                     not_found = True
                 else:
                     raise
 
-            if not not_found and storage_zone == "source_root" and season_path:
-                # 尝试调用主初检引擎获取完整跨源诊断（若仅 mock 了子目录则平滑回退到直接文件分析）
-                try:
-                    async with async_session() as db_probe:
-                        insp_res = await run_inspection(
-                            task_id=existing_task_id or "open_api_probe",
-                            source_path=show_path,
-                            cd2_client=cd2,
-                            mp_client=mp,
-                            tmdb_client=tmdb,
-                            archive_root=settings.archive_root,
-                            global_source_root=settings.source_root,
-                            only_season_path=season_path if season_path != show_path else None,
-                            db=db_probe,
-                            persist_metadata=False,
-                        )
-                    diag_from_engine = next(
-                        (s for s in insp_res.seasons if normalize_dir_path(s.season_path) == season_path),
-                        insp_res.seasons[0] if len(insp_res.seasons) == 1 else None,
-                    )
-                except Exception as insp_exc:
-                    log.debug("单季完整引擎探测降级至直接文件核验 [%s]: %s", check_path, insp_exc)
+            # 单季体检不递归扫描无关剧目；只接受目标季的精确命中。
+            if (not not_found and storage_zone == "source_root" and season_path
+                    and _video_signature(files) and not identity_dispute):
+                insp_res = await run_inspection(
+                    task_id=existing_task_id or "open_api_probe",
+                    source_path=season_path,
+                    cd2_client=cd2,
+                    mp_client=mp,
+                    tmdb_client=tmdb,
+                    archive_root=settings.archive_root,
+                    global_source_root=settings.source_root,
+                    only_season_path=season_path,
+                    db=_InspectionLookup(),
+                    persist_metadata=False,
+                    sync_directory_groups=False,
+                )
+                diag_from_engine = next(
+                    (s for s in insp_res.seasons if normalize_dir_path(s.season_path) == season_path
+                     and s.season_number == season_num), None,
+                )
+                if diag_from_engine and diag_from_engine.tmdb_id and tmdb_id:
+                    identity_dispute = str(diag_from_engine.tmdb_id) != str(tmdb_id)
 
             if not not_found:
                 file_entries = [f for f in files if isinstance(f, dict) and not f.get("isDirectory")]
                 video_entries = [f for f in file_entries if is_video_file(str(f.get("name") or ""))]
-                has_nfo = any(str(f.get("name") or "").lower().endswith(".nfo") for f in file_entries)
                 has_zero_byte = any(int(f.get("size") or 0) <= 0 for f in video_entries)
 
                 parsed_eps = [
@@ -555,6 +670,8 @@ async def _process_single_issue(issue_id: str) -> None:
                     for f in video_entries
                 ]
                 has_unnormalized_extras = any(ep.is_extra or ep.is_special for ep in parsed_eps) if season_num > 0 else False
+                unknown_video = any(not ep.episode_numbers and not (ep.is_extra or ep.is_special) for ep in parsed_eps)
+                wrong_season = any(ep.season_number not in (None, season_num) for ep in parsed_eps)
                 regular_eps_flat: list[int] = []
                 for ep in parsed_eps:
                     if season_num > 0 and (ep.is_extra or ep.is_special):
@@ -563,9 +680,15 @@ async def _process_single_issue(issue_id: str) -> None:
                         continue
                     regular_eps_flat.extend(ep.episode_numbers)
 
-                ep_counts = Counter(regular_eps_flat)
-                file_recognized = sorted(set(regular_eps_flat))
-                file_duplicates = sorted(n for n, c in ep_counts.items() if c > 1)
+                ep_counts = Counter(
+                    (n, ep.segment_part) for ep in parsed_eps
+                    if ep.season_number in (None, season_num) and not (season_num > 0 and (ep.is_extra or ep.is_special))
+                    for n in ep.episode_numbers
+                )
+                segments = analyze_regular_segment_integrity(files, season_num, existing_total, require_positive_size=True)
+                incomplete = set(segments["incomplete_episodes"])
+                file_recognized = sorted(set(regular_eps_flat) - incomplete)
+                file_duplicates = sorted({n for (n, _), c in ep_counts.items() if c > 1})
 
                 if diag_from_engine is not None:
                     eff_total = diag_from_engine.total_episodes
@@ -580,79 +703,86 @@ async def _process_single_issue(issue_id: str) -> None:
                     eff_conflict = diag_from_engine.conflict or {}
                     eff_mapping = diag_from_engine.mapping or {}
                     eff_arc_target = diag_from_engine.archive_target_path
-                    eff_tid = int(diag_from_engine.tmdb_id) if (diag_from_engine.tmdb_id and str(diag_from_engine.tmdb_id).isdigit()) else tmdb_id
+                    engine_tid = str(diag_from_engine.tmdb_id or trusted_id)
+                    eff_tid = int(engine_tid) if engine_tid.isdigit() else None
+                    has_multi_dir_conflict |= bool((eff_evidence.get("directory_group") or {}).get("requires_confirm"))
                 else:
                     eff_total = existing_total
                     eff_local_cnt = len(video_entries)
                     eff_recognized = file_recognized
                     eff_duplicates = file_duplicates
                     eff_finished = existing_finished
-                    eff_missing = (
-                        sorted(set(range(1, eff_total + 1)) - set(eff_recognized))
-                        if eff_total and eff_total > 0
-                        else []
-                    )
+                    # 未知总集数时只查已观察范围内的断档，不把视频文件数充作官方集数。
+                    end = eff_total or min(10000, max(eff_recognized, default=0))
+                    eff_missing = sorted(set(range(1, end + 1)) - set(eff_recognized)) if eff_finished else []
                     if eff_local_cnt == 0:
                         eff_status = "unknown"
                         eff_detail = "目录内未检测到有效正片视频文件"
                     else:
                         eff_status, eff_detail = diagnose_season(
                             recognized=eff_recognized,
-                            total_episodes=eff_total if eff_total else len(eff_recognized),
+                            total_episodes=eff_total,
                             season_finished=eff_finished,
                             has_duplicates=bool(eff_duplicates),
                             duplicate_episodes=eff_duplicates,
                             allow_bonus_specials=False,
                         )
-                        if eff_total is None and storage_zone == "source_root":
-                            eff_status = "unknown"
-                            eff_detail = "缺少已核实的官方总集数，待内部复核确认"
+                        if storage_zone == "source_root":
+                            eff_status = "review_needed" if eff_duplicates else "unknown"
+                            eff_detail = "未取得完整跨源诊断，需在工作台核对本季"
                     eff_evidence = {}
                     eff_conflict = {}
                     eff_mapping = {}
                     eff_arc_target = None
-                    eff_tid = tmdb_id
+                    eff_tid = int(trusted_id) if trusted_id.isdigit() else None
 
                 # 归纳内部细分问题码（严禁触发任何物理删除/移动）
                 problems: list[str] = []
+                if before_status in TERMINAL_STATUSES:
+                    problems.append("record_locked")
+                if not season_path and any(f["isDirectory"] for f in files):
+                    problems.append("show_scope_review")
+                elif not video_entries:
+                    problems.append("empty_shell_directory")
                 if has_zero_byte:
                     problems.append("zero_byte_corrupted_video")
-                if has_multi_dir_conflict and storage_zone == "source_root":
+                if unknown_video:
+                    problems.append("unrecognized_video")
+                if incomplete:
+                    problems.append("incomplete_segments")
+                if identity_dispute or wrong_season or eff_status == "identity_review" or eff_conflict.get("blocking"):
+                    problems.append("identity_or_season_mismatch")
+                if has_multi_dir_conflict:
                     problems.append("multi_directory_conflict")
-                if eff_duplicates or eff_status == "review_needed":
+                if eff_duplicates:
                     problems.append("duplicate_episode_versions")
                 if eff_total and eff_recognized and max(eff_recognized) > eff_total:
                     problems.append("tail_special_overflow")
                 if has_unnormalized_extras:
                     problems.append("unnormalized_extras")
-                if eff_local_cnt == 0:
-                    problems.append("empty_shell_directory")
+                if eff_missing or eff_status in ("download_needed", "period_missing"):
+                    problems.append("missing_aired_episodes")
                 if storage_zone == "source_root":
                     if eff_status in ("already_archived", "archive_check"):
                         problems.append("redundant_source_covered_by_archive")
-                    if eff_status in ("identity_review",) or eff_conflict.get("blocking"):
-                        problems.append("identity_or_season_mismatch")
-                    if eff_status in ("period_review", "unknown") and "empty_shell_directory" not in problems:
+                    elif eff_status not in ("archive_ready", "airing") and not problems:
                         problems.append("total_or_broadcast_dispute")
-                    if eff_missing or eff_status in ("download_needed", "period_missing"):
-                        problems.append("missing_aired_episodes")
-                else:
-                    # archive_root 成品库：缺集同样视为需内部管理员核处项
-                    if eff_missing:
-                        problems.append("missing_aired_episodes")
+                if diag_from_engine is not None:
+                    fresh = checked_listing(await cd2.list_files(check_path, force_refresh=True), check_path)
+                    if _video_signature(fresh) != _video_signature(files):
+                        problems.append("files_changed")
+                    files = fresh
 
-                # 无任何物理/集数/归属冲突时，检查是否需要自动补刮削 .nfo
-                symptom_cat = str(symptom.get("category") or "unknown")
-                if not problems and (not has_nfo or symptom_cat == "missing_metadata") and not has_nfo:
+                if not problems and await _missing_metadata(cd2, files, show_path, check_path, season_num):
+                    problems.append("missing_scrape_metadata")
                     if mp is not None:
                         scrape_res = await mp.scrape_media_path(check_path)
-                        if isinstance(scrape_res, dict) and scrape_res.get("success") is not False:
-                            auto_scraped = True
-                            problems.append("missing_scrape_metadata")
-                        else:
-                            problems.append("missing_scrape_metadata")
-                    else:
-                        problems.append("missing_scrape_metadata")
+                        if isinstance(scrape_res, dict) and scrape_res.get("success") is True:
+                            fresh = checked_listing(await cd2.list_files(check_path, force_refresh=True), check_path)
+                            if _video_signature(fresh) != _video_signature(files):
+                                problems.append("files_changed")
+                            else:
+                                auto_scraped = not await _missing_metadata(cd2, fresh, show_path, check_path, season_num)
         finally:
             await cd2.close()
             if mp is not None:
@@ -666,14 +796,14 @@ async def _process_single_issue(issue_id: str) -> None:
 
         async with async_session() as db_w:
             issue_w = await db_w.get(ExternalDirectoryIssue, issue_id)
-            if not issue_w:
+            if not issue_w or issue_w.status != "processing":
                 return
 
             if not_found:
                 res_obj = IssueResultOut(
                     resolution_code="INVALID_TARGET",
                     detected_problems=["directory_not_found"],
-                    summary=f"目标目录在网盘中不存在：{check_path}",
+                    summary="目标目录在网盘中不存在",
                     before_season_status=before_status,
                     after_season_status=before_status,
                     finished_at=now_iso,
@@ -686,7 +816,17 @@ async def _process_single_issue(issue_id: str) -> None:
                 await db_w.commit()
             else:
                 updated_task_id = ""
+                if season_path:
+                    issue_w.season_path = season_path
+                    issue_w.season_number = season_num
                 if storage_zone == "source_root" and season_path:
+                    latest = await _find_latest_season_record_by_path(db_w, season_path=season_path)
+                    if _record_snapshot(latest) != initial_snapshot:
+                        problems.append("record_locked")
+                        auto_scraped = False
+                if (storage_zone == "source_root" and season_path
+                        and not {"record_locked", "files_changed"}.intersection(problems)
+                        and not identity_dispute and (diag_from_engine is not None or existing_rec is None)):
                     _, updated_task_id = await _ensure_managed_season_record(
                         db_w,
                         show_path=show_path,
@@ -713,7 +853,7 @@ async def _process_single_issue(issue_id: str) -> None:
                     res_obj = IssueResultOut(
                         resolution_code="AUTO_SCRAPED",
                         detected_problems=["missing_scrape_metadata"],
-                        summary="实盘视频校验正常，已自动调用 MoviePilot 完成缺失刮削元数据补齐",
+                        summary="已调用 MoviePilot 补刮，经实盘复核 NFO 和海报均已到位，视频清单保持一致",
                         before_season_status=before_status,
                         after_season_status=eff_status if storage_zone == "source_root" else "healthy",
                         local_episode_count=eff_local_cnt,
@@ -740,7 +880,7 @@ async def _process_single_issue(issue_id: str) -> None:
                     summary_txt = (
                         f"已完成实盘目录强刷与跨源核验，剧季状态已刷新为 {eff_status}"
                         if res_code == "AUTO_REFRESHED"
-                        else "经实盘文件与元数据核验，当前目录视频齐全且无重复或冲突异常"
+                        else "实盘核验未发现重复、断档或元数据缺失" + ("，尚无官方总集数可核对季末" if not eff_total else "")
                     )
                     res_obj = IssueResultOut(
                         resolution_code=res_code,  # type: ignore[arg-type]
@@ -764,18 +904,16 @@ async def _process_single_issue(issue_id: str) -> None:
                     issue_w.tmdb_id = eff_tid
                 await db_w.commit()
 
-        await _maybe_fire_issue_webhook(issue_id)
     except Exception as exc:
-        log.exception("黑盒异常工单处理失败 [%s]: %s", issue_id, exc)
+        log.warning("黑盒异常工单处理失败 [%s]: %s", issue_id, type(exc).__name__)
         now_utc = datetime.now(timezone.utc)
-        err_msg = scrub_sensitive_text(str(exc))
         async with async_session() as db_err:
             issue_e = await db_err.get(ExternalDirectoryIssue, issue_id)
             if issue_e and issue_e.status not in TERMINAL_ISSUE_STATUSES:
                 res_obj = IssueResultOut(
                     resolution_code="EXECUTION_ERROR",
                     detected_problems=[],
-                    summary=f"工单处理期间发生上游或运行异常：{err_msg[:240]}",
+                    summary="目录或元数据服务核验失败，请管理员核对服务状态后重新提单",
                     before_season_status=issue_e.before_season_status,
                     finished_at=_fmt_utc(now_utc),
                 )
@@ -784,9 +922,14 @@ async def _process_single_issue(issue_id: str) -> None:
                 issue_e.result_json = json.dumps(res_obj.model_dump(mode="json"), ensure_ascii=False)
                 issue_e.finished_at = now_utc
                 await db_err.commit()
-        await _maybe_fire_issue_webhook(issue_id)
     finally:
-        _ISSUE_BG_TASKS.pop(issue_id, None)
+        _release_show_locks(locks)
+        if _ISSUE_BG_TASKS.get(issue_id) is asyncio.current_task():
+            _ISSUE_BG_TASKS.pop(issue_id, None)
+    try:
+        await _maybe_fire_issue_webhook(issue_id)
+    except Exception as exc:
+        log.warning("工单已写入，终态通知失败 [%s]: %s", issue_id, type(exc).__name__)
 
 
 def _compute_issue_request_hash(req: IssueCreateRequest) -> str:
@@ -803,64 +946,121 @@ async def _register_or_dedup_issue(
     db: AsyncSession,
     req: IssueCreateRequest,
     principal: OpenApiKeyPrincipal,
-    *,
-    idempotency_key: str | None = None,
-) -> tuple[ExternalDirectoryIssue, bool, bool]:
-    """登记单条工单或命中 24h 幂等 / 同路径未结案活跃工单归并。返回 (row, is_new, deduplicated)。"""
-    idem = (idempotency_key or "").strip() or None
-    req_hash = _compute_issue_request_hash(req)
+    legacy_key: str | None,
+    cutoff: datetime,
+) -> tuple[ExternalDirectoryIssue, bool]:
+    """仅在调用者的短事务内工作，不提交、不发起网络请求。"""
+    # 升级后 24 小时内兼容旧版单条记录和批次分项键，绝不命中别人的回执。
+    if legacy_key:
+        legacy = await db.scalar(select(ExternalDirectoryIssue).where(
+            ExternalDirectoryIssue.idempotency_key == legacy_key,
+            ExternalDirectoryIssue.api_key_id == principal.key_id,
+            ExternalDirectoryIssue.created_at >= cutoff,
+        ))
+        if legacy:
+            if legacy.request_hash != _compute_issue_request_hash(req) or legacy.notify_webhook != req.notify_webhook:
+                raise OpenApiError(409, "IDEMPOTENCY_CONFLICT", "原工单与本次提交内容不一致")
+            return legacy, False
 
-    if idem:
-        existing_idem = await db.scalar(
-            select(ExternalDirectoryIssue).where(ExternalDirectoryIssue.idempotency_key == idem)
-        )
-        if existing_idem is not None:
-            cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
-            created = existing_idem.created_at
-            if created and created.tzinfo is None:
-                created = created.replace(tzinfo=timezone.utc)
-            if created and created >= cutoff:
-                if existing_idem.request_hash != req_hash:
-                    raise OpenApiError(409, "IDEMPOTENCY_CONFLICT", "同一 Idempotency-Key 传入的工单目标或现象参数不一致")
-                return existing_idem, False, True
-            existing_idem.idempotency_key = None
-            await db.flush()
-
-    zone, norm_show, norm_season, tid, sn = await _resolve_target_from_input(db, req.target)
-
-    # 同路径未结案活跃工单自动归并（防外部定时巡检重复刷屏）
-    active_stmt = select(ExternalDirectoryIssue).where(
+    target = req.target
+    if not ((target.show_path or "").strip() or (target.season_path or "").strip() or target.tmdb_id):
+        raise OpenApiError(400, "INVALID_ARGUMENT", "请提供 season_path、show_path 或 tmdb_id")
+    zone, show, season, tid, sn = await _resolve_target_from_input(db, target)
+    # 同季物理路径相同即可归并。整剧工单没有季路径，必须另行比较剧根。
+    active = await db.scalar(select(ExternalDirectoryIssue).where(
+        ExternalDirectoryIssue.api_key_id == principal.key_id,
         ExternalDirectoryIssue.storage_zone == zone,
-        ExternalDirectoryIssue.season_path == norm_season,
-        ExternalDirectoryIssue.show_path == norm_show,
-        ExternalDirectoryIssue.status.in_(list(ACTIVE_ISSUE_STATUSES)),
-    ).order_by(ExternalDirectoryIssue.created_at.desc())
-    existing_active = await db.scalar(active_stmt)
-    if existing_active is not None:
-        return existing_active, False, True
+        ExternalDirectoryIssue.season_path == season,
+        *([] if season else [ExternalDirectoryIssue.show_path == show]),
+        ExternalDirectoryIssue.status.in_(ACTIVE_ISSUE_STATUSES),
+    ).order_by(ExternalDirectoryIssue.created_at.desc(), ExternalDirectoryIssue.id.desc()))
+    if active:
+        return active, False
 
-    has_wh = bool(principal.webhook_url and req.notify_webhook)
+    has_wh = bool(principal.webhook_url and principal.webhook_secret and req.notify_webhook)
     row = ExternalDirectoryIssue(
         id=new_issue_id(),
         external_issue_id=(req.external_issue_id or "").strip() or None,
-        idempotency_key=idem,
-        request_hash=req_hash,
+        request_hash=_compute_issue_request_hash(req),
         api_key_id=principal.key_id,
         storage_zone=zone,
-        show_path=norm_show,
-        season_path=norm_season,
+        show_path=show,
+        season_path=season,
         tmdb_id=tid,
         season_number=sn,
         symptom_json=json.dumps(req.symptom.model_dump(mode="json"), ensure_ascii=False),
         status="queued",
         notify_webhook=req.notify_webhook,
         webhook_status="pending" if has_wh else "not_configured",
-        webhook_target_url=principal.webhook_url or "",
+        webhook_target_url=principal.webhook_url if has_wh else "",
     )
     db.add(row)
-    await db.commit()
-    await db.refresh(row)
-    return row, True, False
+    await db.flush()
+    return row, True
+
+
+async def _accept_issues(
+    body: IssueCreateRequest | IssueBatchCreateRequest,
+    principal: OpenApiKeyPrincipal,
+    idempotency_key: str | None,
+) -> tuple[list[IssueRecordOut], list[str]]:
+    """在 SQLite 写事务内串行检查和登记整批，任一项无效会回滚整批。"""
+    from sqlalchemy import delete, text
+    from app.models.external_issue import IssueSubmission
+
+    batch = isinstance(body, IssueBatchCreateRequest)
+    requests = body.items if batch else [body]
+    key = (idempotency_key or "").strip()
+    if idempotency_key is not None and not key:
+        raise OpenApiError(400, "INVALID_ARGUMENT", "Idempotency-Key 不能为空")
+    digest = hashlib.sha256(json.dumps([principal.key_id, batch, key]).encode()).hexdigest()
+    params = [r.model_dump(mode="json") for r in requests]
+    body_hash = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
+    async with async_session() as db:
+        await db.execute(text("BEGIN IMMEDIATE"))
+        now = datetime.now(timezone.utc)
+        cutoff = now - timedelta(hours=24)
+        if key:
+            await db.execute(delete(IssueSubmission).where(IssueSubmission.created_at < cutoff))
+            previous = await db.get(IssueSubmission, digest)
+            if previous:
+                if previous.request_hash != body_hash:
+                    raise OpenApiError(409, "IDEMPOTENCY_CONFLICT", "同一 Idempotency-Key 的请求内容或批次顺序已变化")
+                ids = json.loads(previous.issue_ids_json)
+                rows = (await db.scalars(select(ExternalDirectoryIssue).where(
+                    ExternalDirectoryIssue.id.in_(ids),
+                    ExternalDirectoryIssue.api_key_id == principal.key_id,
+                ))).all()
+                records = {r.id: r for r in rows}
+                if any(i not in records for i in ids):
+                    raise OpenApiError(409, "IDEMPOTENCY_CONFLICT", "原受理回执不完整，请核对工单记录")
+                return [serialize_external_issue(records[i], deduplicated=True) for i in ids], []
+
+        created, out = [], []
+        for index, req in enumerate(requests):
+            legacy_key = f"{key}#{index}" if key and batch else key
+            row, fresh = await _register_or_dedup_issue(db, req, principal, legacy_key, cutoff)
+            if fresh:
+                created.append(row.id)
+            out.append(serialize_external_issue(row, deduplicated=not fresh))
+        if key:
+            db.add(IssueSubmission(
+                key_digest=digest,
+                request_hash=body_hash,
+                issue_ids_json=json.dumps([item.issue_id for item in out]),
+                created_at=now,
+            ))
+        await db.commit()
+    return out, created
+
+
+_BATCH_RUNNERS: set[asyncio.Task] = set()
+
+
+def _start_issue(issue_id: str) -> asyncio.Task:
+    task = asyncio.create_task(_process_single_issue(issue_id))
+    _ISSUE_BG_TASKS[issue_id] = task
+    return task
 
 
 async def create_external_issue(
@@ -869,28 +1069,19 @@ async def create_external_issue(
     *,
     idempotency_key: str | None = None,
 ) -> tuple[int, IssueRecordOut, dict[str, str]]:
-    """提交单个异常工单：短等内终态结案返 200，转后台或 pending_internal 返 202 + Location。"""
-    async with async_session() as db:
-        row, is_new, deduplicated = await _register_or_dedup_issue(
-            db, req, principal, idempotency_key=idempotency_key
-        )
-        issue_id = row.id
-
-    bg_task = _ISSUE_BG_TASKS.get(issue_id)
-    if is_new or (bg_task is None and row.status == "queued"):
-        bg_task = asyncio.create_task(_process_single_issue(issue_id))
-        _ISSUE_BG_TASKS[issue_id] = bg_task
-
-    if req.wait_seconds > 0 and bg_task is not None and not bg_task.done():
+    """只有首次受理者可调度。wait_seconds=0 时直接返回受理快照。"""
+    items, created = await _accept_issues(req, principal, idempotency_key)
+    out = items[0]
+    task = _start_issue(out.issue_id) if created else _ISSUE_BG_TASKS.get(out.issue_id)
+    if req.wait_seconds > 0 and task is not None:
         try:
-            await asyncio.wait_for(asyncio.shield(bg_task), timeout=float(req.wait_seconds))
+            await asyncio.wait_for(asyncio.shield(task), timeout=req.wait_seconds)
         except asyncio.TimeoutError:
             pass
-
-    async with async_session() as db_after:
-        fresh = await db_after.get(ExternalDirectoryIssue, issue_id)
-        out = serialize_external_issue(fresh or row, deduplicated=deduplicated)
-
+        async with async_session() as db:
+            fresh = await db.get(ExternalDirectoryIssue, out.issue_id)
+            if fresh:
+                out = serialize_external_issue(fresh, deduplicated=out.deduplicated)
     if out.is_terminal:
         return 200, out, {}
     return 202, out, {"Location": f"/api/open/v1/issues/{out.issue_id}"}
@@ -902,56 +1093,37 @@ async def create_external_issues_batch(
     *,
     idempotency_key: str | None = None,
 ) -> IssueBatchAcceptedOut:
-    """批量提交异常工单（单批上限 20 条，固定返回 202 Accepted，后台按顺序串行消费防锁库）。"""
-    created_ids: list[str] = []
-    out_items: list[IssueRecordOut] = []
-    accepted_cnt = 0
-    dedup_cnt = 0
+    items, created = await _accept_issues(req, principal, idempotency_key)
 
-    base_idem = (idempotency_key or "").strip()
-    async with async_session() as db:
-        for idx, item_req in enumerate(req.items):
-            sub_idem = f"{base_idem}#{idx}" if base_idem else None
-            row, is_new, deduplicated = await _register_or_dedup_issue(
-                db, item_req, principal, idempotency_key=sub_idem
-            )
-            if deduplicated:
-                dedup_cnt += 1
-            else:
-                accepted_cnt += 1
-            if is_new:
-                created_ids.append(row.id)
-            out_items.append(serialize_external_issue(row, deduplicated=deduplicated))
+    async def run_serially() -> None:
+        for iid in created:
+            try:
+                await _start_issue(iid)
+            except Exception as exc:
+                log.error("批次工单 %s 处理异常 (%s)", iid, type(exc).__name__)
 
-    if created_ids:
-        async def _run_serial_batch(ids: list[str]) -> None:
-            for iid in ids:
-                t = asyncio.create_task(_process_single_issue(iid))
-                _ISSUE_BG_TASKS[iid] = t
-                try:
-                    await t
-                except Exception:
-                    pass
-
-        asyncio.create_task(_run_serial_batch(created_ids))
-
+    if created:
+        runner = asyncio.create_task(run_serially())
+        _BATCH_RUNNERS.add(runner)
+        runner.add_done_callback(_BATCH_RUNNERS.discard)
     return IssueBatchAcceptedOut(
-        accepted_count=accepted_cnt,
-        deduplicated_count=dedup_cnt,
-        items=out_items,
+        accepted_count=len(created), deduplicated_count=len(items) - len(created), items=items
     )
 
 
-async def get_external_issue(db: AsyncSession, issue_id: str) -> IssueRecordOut:
+async def get_external_issue(
+    db: AsyncSession, issue_id: str, principal: OpenApiKeyPrincipal
+) -> IssueRecordOut:
     row = await db.get(ExternalDirectoryIssue, issue_id)
-    if not row:
-        raise OpenApiError(404, "TARGET_NOT_FOUND", f"异常工单 ({issue_id}) 不存在")
+    if not row or ("read:all" not in principal.scopes and row.api_key_id != principal.key_id):
+        raise OpenApiError(404, "TARGET_NOT_FOUND", "异常工单不存在")
     return serialize_external_issue(row)
 
 
 async def list_external_issues(
     db: AsyncSession,
     *,
+    principal: OpenApiKeyPrincipal,
     status: str | None = None,
     is_terminal: bool | None = None,
     external_issue_id: str | None = None,
@@ -962,6 +1134,8 @@ async def list_external_issues(
     page_size: int = 50,
 ) -> tuple[list[IssueRecordOut], OpenApiPaginationMeta]:
     filters = []
+    if "read:all" not in principal.scopes:
+        filters.append(ExternalDirectoryIssue.api_key_id == principal.key_id)
     if status:
         filters.append(ExternalDirectoryIssue.status == status.strip())
     if is_terminal is True:
@@ -973,7 +1147,7 @@ async def list_external_issues(
     if tmdb_id is not None:
         filters.append(ExternalDirectoryIssue.tmdb_id == tmdb_id)
     if season_path:
-        norm_sp = normalize_dir_path(season_path)
+        norm_sp, _ = validate_and_classify_sandbox_path(season_path)
         filters.append(
             or_(
                 ExternalDirectoryIssue.season_path == norm_sp,
@@ -994,7 +1168,7 @@ async def list_external_issues(
         stmt = stmt.where(*filters)
     stmt = (
         stmt.order_by(ExternalDirectoryIssue.updated_at.desc(), ExternalDirectoryIssue.id.desc())
-        .offset((page - 1) * page_size)
+        .offset(min((page - 1) * page_size, total))
         .limit(page_size)
     )
     rows = list((await db.scalars(stmt)).all())
@@ -1011,6 +1185,62 @@ async def list_external_issues(
 
 # ── MediaFlow 内部工作台结案联动钩子 ──────────────────────────
 
+_PROBLEM_LABELS = {
+    "show_scope_review": "剧目录含子目录或多个季，请按季核对",
+    "empty_shell_directory": "目录中没有视频",
+    "zero_byte_corrupted_video": "视频大小为零或未知",
+    "unrecognized_video": "存在无法识别集号的视频",
+    "incomplete_segments": "正片分段不完整",
+    "identity_or_season_mismatch": "作品或季号存在冲突",
+    "multi_directory_conflict": "同一作品有多个目录待确认",
+    "duplicate_episode_versions": "同集存在多个版本",
+    "tail_special_overflow": "集号超出资料总数",
+    "unnormalized_extras": "花絮或特别篇需核对归属",
+    "missing_aired_episodes": "本地存在集号断档",
+    "redundant_source_covered_by_archive": "源端和归档库覆盖关系待核对",
+    "total_or_broadcast_dispute": "集数、播期或识别结果待核实",
+    "record_locked": "原记录已结案或在核验期间发生了变化，已保留工作台结果",
+    "files_changed": "核验期间视频清单发生变化",
+    "missing_scrape_metadata": "未核实 NFO 和海报均已到位",
+}
+
+
+def _json_or(raw, default):
+    try:
+        obj = json.loads(raw or "")
+    except (TypeError, ValueError):
+        return default
+    return obj if isinstance(obj, type(default)) else default
+
+
+async def internal_pending_issues(db: AsyncSession, page: int, page_size: int) -> dict[str, Any]:
+    """只供内部工作台读取待办；不透出 Key、回调地址或数据库内部上下文。"""
+    model = ExternalDirectoryIssue
+    pending = model.status == "pending_internal"
+    total = await db.scalar(select(func.count()).select_from(model).where(pending))
+    rows = await db.scalars(
+        select(model).where(pending).order_by(model.updated_at.desc(), model.id.desc())
+        .offset((page - 1) * page_size).limit(page_size)
+    )
+    items = []
+    for row in rows:
+        problems = _json_or(row.detected_problems_json, [])
+        symptom = _json_or(row.symptom_json, {})
+        items.append({
+            "issue_id": row.id, "external_issue_id": row.external_issue_id,
+            "storage_zone": row.storage_zone, "show_path": row.show_path, "season_path": row.season_path,
+            "tmdb_id": row.tmdb_id, "season_number": row.season_number, "updated_at": _fmt_utc(row.updated_at),
+            "symptom": {
+                "category": symptom.get("category", "unknown"),
+                "summary": scrub_sensitive_text(str(symptom.get("summary") or "")),
+                "episodes": symptom.get("episodes", []),
+            },
+            "detected_problems": problems,
+            "diagnosis": [_PROBLEM_LABELS.get(str(code), "待核对") for code in problems],
+        })
+    return {"total": int(total or 0), "page": page, "page_size": page_size, "items": items}
+
+
 async def resolve_linked_external_issues(
     db: AsyncSession,
     *,
@@ -1018,6 +1248,8 @@ async def resolve_linked_external_issues(
     show_paths: Iterable[str] = (),
     summary_note: str = "已在 MediaFlow 内部工作台完成处理",
     rejected: bool = False,
+    issue_id: str | None = None,
+    handled_problems: Iterable[str] | None = None,
 ) -> int:
     """当 MediaFlow 内部完成副本清理、迁特别季、花絮归位、清冗余/空壳、目录组合并或人工确认后，
     自动将关联的 pending_internal 外部工单推进至终态 resolved / rejected 并异步触发终态 Webhook。
@@ -1027,7 +1259,7 @@ async def resolve_linked_external_issues(
         norm_shows = {normalize_dir_path(p) for p in show_paths if p and str(p).strip()}
         norm_seasons.discard("")
         norm_shows.discard("")
-        if not norm_seasons and not norm_shows:
+        if not issue_id and not norm_seasons and not norm_shows:
             return 0
 
         conds = []
@@ -1037,10 +1269,12 @@ async def resolve_linked_external_issues(
             conds.append(ExternalDirectoryIssue.show_path.in_(list(norm_shows)))
             conds.append(ExternalDirectoryIssue.season_path.in_(list(norm_shows)))
 
-        stmt = select(ExternalDirectoryIssue).where(
-            ExternalDirectoryIssue.status == "pending_internal",
-            or_(*conds),
-        )
+        # 自动联动仅匹配源盘事件；成品库必须由管理员按工单号显式核处。
+        stmt = select(ExternalDirectoryIssue).where(ExternalDirectoryIssue.status == "pending_internal")
+        if issue_id:
+            stmt = stmt.where(ExternalDirectoryIssue.id == issue_id)
+        else:
+            stmt = stmt.where(ExternalDirectoryIssue.storage_zone == "source_root", or_(*conds))
         pending_issues = list((await db.scalars(stmt)).all())
         if not pending_issues:
             return 0
@@ -1050,57 +1284,49 @@ async def resolve_linked_external_issues(
         resolved_ids: list[str] = []
 
         for issue in pending_issues:
-            rec = await _find_latest_season_record_by_path(
-                db,
-                season_path=issue.season_path,
-                show_path=issue.show_path if not issue.season_path else "",
-                season_number=issue.season_number,
-            )
-            try:
-                problems = json.loads(issue.detected_problems_json or "[]")
-            except Exception:
-                problems = []
-
-            rec_eps: list[int] = []
-            miss_eps: list[int] = []
-            dup_eps: list[int] = []
-            if rec is not None:
-                try:
-                    rec_eps = json.loads(rec.recognized_episodes_json or "[]")
-                except Exception:
-                    rec_eps = []
-                try:
-                    miss_eps = json.loads(rec.missing_episodes_json or "[]")
-                except Exception:
-                    miss_eps = []
-                try:
-                    dup_eps = json.loads(rec.duplicate_episodes_json or "[]")
-                except Exception:
-                    dup_eps = []
-
+            problems = _json_or(issue.detected_problems_json, [])
+            if handled_problems is not None and (not problems or not set(problems) <= set(handled_problems)):
+                # 例：目录组确认不等于本季副本已清理。多项并存时保留待办供内部最终核处。
+                continue
+            rec = None
+            if issue.storage_zone == "source_root" and issue.season_path:
+                rec = await _find_latest_season_record_by_path(db, season_path=issue.season_path)
+            miss_eps = _json_or(rec.missing_episodes_json, []) if rec else []
+            dup_eps = _json_or(rec.duplicate_episodes_json, []) if rec else []
             res_code = "REJECTED_INTERNAL" if rejected else "INTERNAL_HANDLED"
             res_obj = IssueResultOut(
                 resolution_code=res_code,  # type: ignore[arg-type]
                 detected_problems=problems if isinstance(problems, list) else [],
-                summary=summary_note,
+                summary=scrub_sensitive_text(summary_note),
                 before_season_status=issue.before_season_status,
                 after_season_status=rec.status if rec is not None else ("rejected" if rejected else "handled"),
-                local_episode_count=rec.local_episode_count if rec is not None else len(rec_eps),
+                local_episode_count=rec.local_episode_count if rec is not None else None,
                 total_episodes=rec.total_episodes if rec is not None else None,
                 missing_episodes=miss_eps if isinstance(miss_eps, list) else [],
                 duplicate_episodes=dup_eps if isinstance(dup_eps, list) else [],
                 finished_at=now_iso,
             )
-            issue.status = "rejected" if rejected else "resolved"
-            issue.resolution_code = res_code
-            issue.result_json = json.dumps(res_obj.model_dump(mode="json"), ensure_ascii=False)
-            issue.finished_at = now_utc
-            resolved_ids.append(issue.id)
+            changed = await db.execute(
+                update(ExternalDirectoryIssue)
+                .where(ExternalDirectoryIssue.id == issue.id, ExternalDirectoryIssue.status == "pending_internal")
+                .values(
+                    status="rejected" if rejected else "resolved", resolution_code=res_code,
+                    result_json=json.dumps(res_obj.model_dump(mode="json"), ensure_ascii=False),
+                    finished_at=now_utc, updated_at=now_utc,
+                )
+            )
+            if changed.rowcount:
+                resolved_ids.append(issue.id)
 
         await db.commit()
         for iid in resolved_ids:
-            asyncio.create_task(_maybe_fire_issue_webhook(iid))
+            callback = asyncio.create_task(_maybe_fire_issue_webhook(iid))
+            _BATCH_RUNNERS.add(callback)
+            callback.add_done_callback(_BATCH_RUNNERS.discard)
         return len(resolved_ids)
     except Exception as exc:
-        log.warning("联动更新外部工单终态时发生非阻塞异常: %s", exc)
+        await db.rollback()
+        if issue_id:
+            raise
+        log.warning("联动更新外部工单终态时发生非阻塞异常: %s", type(exc).__name__)
         return 0

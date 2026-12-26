@@ -28,6 +28,7 @@ from app.api.tasks import (
     _format_utc_iso,
     create_season_recheck_job,
     get_season_recheck_job,
+    _SEASON_RECHECK_TASKS,
     reconcile_source_presence,
 )
 from app.core.inspector import _classify_episode_air_time
@@ -480,8 +481,10 @@ class TestV2636Backend(unittest.IsolatedAsyncioTestCase):
                     rec2.evidence_json = json.dumps(ev2, ensure_ascii=False)
                     await db2.commit()
 
+                # 等待实际任务结束。并行跑套件时 SQLite 可能需要超过 100 ms。
+                worker = _SEASON_RECHECK_TASKS[r1["job_id"]]
                 gate.set()
-                await asyncio.sleep(0.1)
+                await asyncio.wait_for(asyncio.shield(worker), timeout=10)
                 st = await get_season_recheck_job("t-recheck", r1["job_id"])
                 self.assertEqual(st["status"], "superseded")
 
