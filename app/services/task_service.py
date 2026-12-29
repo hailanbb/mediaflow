@@ -97,12 +97,12 @@ def get_task_progress(task_id: str) -> dict:
     }
 
 
-async def start_background_inspection(task_id: str) -> None:
+async def start_background_inspection(task_id: str, *, inspect_only=False) -> None:
     """后台独立会话执行初检（F09: 具备代次互斥与工作协程生命周期追踪）。"""
     from app.database import async_session
     try:
         async with async_session() as db:
-            await execute_inspection(task_id, db)
+            await execute_inspection(task_id, db, inspect_only=inspect_only)
     except Exception as e:
         import logging
         logging.getLogger("mediaflow.task_service").error("后台初检异常: %s", e)
@@ -135,6 +135,7 @@ async def execute_inspection(
     task_id: str,
     db: AsyncSession,
     *,
+    inspect_only: bool = False,
     retry_scope_path: str | None = None,
     cd2_client=None,
     mp_client=None,
@@ -503,6 +504,11 @@ async def execute_inspection(
                 ev_diag = diag.evidence or {}
                 b_ev_diag = (ev_diag.get("broadcast_evidence") or {}) if isinstance(ev_diag, dict) else {}
                 prev_r = prev_by_season_path.get(normalize_dir_path(diag.season_path))
+                # “本轮跳过”只在显式新一轮全量初检时解除，局部重试不解除。
+                if prev_r and is_scoped_retry:
+                    previous_hold = json.loads(prev_r.evidence_json or "{}").get("hold_for_task")
+                    if previous_hold:
+                        ev_diag["hold_for_task"] = previous_hold
                 rec_checked_at = (
                     prev_r.last_checked_at
                     if (b_ev_diag.get("last_check_incomplete") and prev_r and prev_r.last_checked_at)
@@ -652,6 +658,10 @@ async def execute_inspection(
                 summary_dict["still_airing_count"] = summary_dict.get("airing", 0)
                 task.summary_json = json.dumps(summary_dict, ensure_ascii=False)
 
+        if not inspect_only and final_status in ("completed", "partial"):
+            from app.services.automation_queue import enqueue
+            for show in sorted({d.show_path for d in diags_to_insert if d.status != "manually_handled"}):
+                await enqueue(db, task_id, show, wake=True)
         await db.commit()
 
         total_db_seasons = len(await get_task_seasons(task_id, None, db))

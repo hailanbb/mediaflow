@@ -99,7 +99,8 @@ class ManualActionsTest(unittest.IsolatedAsyncioTestCase):
             r = await self.http.post("/api/archive/delete-source-show", json={"season_record_id": "gap"})
         # 遵循安全红线：缺集待补剧集严禁删除源端整剧
         self.assertFalse(r.json()["ok"])
-        self.assertIn("缺集待补", r.json()["message"])
+        self.assertEqual(r.json()["code"], "VIDEO_PROTECTED")
+        disk.delete_file.assert_not_awaited()
 
     async def test_gap_delete_source_season_preview_and_execute(self):
         # G22 (v2.5.45): 缺集待补取消删除源端本季入口，preview 与 execute 均必须返回 409 拦截
@@ -115,7 +116,7 @@ class ManualActionsTest(unittest.IsolatedAsyncioTestCase):
         # ready 状态的剧集禁止通过单季清源删源（仅限 already_archived）
         r = await self.http.post("/api/archive/delete-source-season", json={"season_record_id": "ready"})
         self.assertEqual(r.status_code, 409)
-        self.assertIn("仅限", r.json().get("detail", r.json().get("message", "")))
+        self.assertEqual(r.json()["code"], "VIDEO_PROTECTED")
 
     async def test_l05_airing_work_season_blocks_all_write_endpoints_with_zero_external_writes(self):
         """L05: 连载季 E05 有两份(review_needed)且关联物理目录带 download_needed -> 直接调用删源、清理、归档、手动完成时外部写入为零."""

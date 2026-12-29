@@ -4,6 +4,7 @@
 
 | 你要解决的问题 | 看哪一份 |
 | --- | --- |
+| 手动初检与 cd2spect 自动处理、保留原视频 | [智能处理配置与保护范围](AUTOMATION.md) |
 | 第一次装到 Windows 或 NAS | [安装与配置](INSTALL.md) |
 | 不懂卡片上的判断，想知道点击后会发生什么 | [12 个模块的操作与验收](requirements/README.md) |
 | 数量对不上、操作超时、回执没更新 | [操作与排错](OPERATIONS.md) |

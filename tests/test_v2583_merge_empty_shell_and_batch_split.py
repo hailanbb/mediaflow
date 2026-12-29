@@ -358,8 +358,8 @@ class TestV2583RecommendedBatchSplit(unittest.TestCase):
         html = (ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
         self.assertIn("openRecommendedBatchModal('merge_directory')", html)
         self.assertIn("批量处理多目录问题", html)
-        self.assertIn("openRecommendedBatchModal('redundant_clean')", html)
-        self.assertIn("批量冗余清理", html)
+        self.assertIn("/api/automation/reinspect", html)
+        self.assertIn("查看保留记录", html)
         self.assertIn("all_seasons: true", html)
         self.assertIn("is_empty_shell_cleanup", html)
 

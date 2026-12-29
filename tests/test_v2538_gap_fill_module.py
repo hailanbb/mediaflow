@@ -345,9 +345,7 @@ class TestV2538GapFillModule(unittest.IsolatedAsyncioTestCase):
                 out = await execute_gap_fill_download(["rec_pack"], db, batch_run_id="batch-d567")
 
             self.assertTrue(out["ok"])
-            clear_mock.assert_awaited_once()
-            self.assertIsNone(clear_mock.await_args.kwargs.get("episodes"))
-            self.assertFalse(clear_mock.await_args.kwargs.get("explicit_only"))
+            clear_mock.assert_not_awaited()
             self.assertEqual(out["submitted"][0]["already_owned_count"], 8)
             self.assertTrue(out["submitted"][0]["submitted_unverified"])
 

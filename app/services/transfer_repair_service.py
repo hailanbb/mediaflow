@@ -2592,6 +2592,8 @@ async def execute_repair_plans(
                 target_dir = cached_cfg["target_path"]
                 transfer_type = cached_cfg["transfer_type"]
                 scrape_flag = cached_cfg["scrape"]
+                if transfer_type not in ("copy", "link", "softlink"):
+                    transfer_type = "copy"
                 lib_type_folder = cached_cfg["library_type_folder"]
                 lib_cat_folder = cached_cfg["library_category_folder"]
 
@@ -2620,7 +2622,7 @@ async def execute_repair_plans(
                     library_category_folder=lib_cat_folder,
                     preview=True,
                     background=False,
-                    allow_logid=True,
+                    allow_logid=False,
                 )
                 try:
                     pv_raw = await mp_client.manual_transfer_v2(preview_payload)
@@ -2758,14 +2760,20 @@ async def execute_repair_plans(
                 episode_offset=int(plan.get("episode_offset") or 0),
                 target_storage=entry["target_storage"],
                 target_path=target_dir or None,
-                transfer_type=entry["transfer_type"],
+                transfer_type=entry["transfer_type"] if entry["transfer_type"] in ("copy", "link", "softlink") else "copy",
                 scrape=entry["scrape"],
                 library_type_folder=entry["library_type_folder"],
                 library_category_folder=entry["library_category_folder"],
                 preview=False,
                 background=True,
-                allow_logid=True,
+                allow_logid=False,
             )
+            from app.models.automation import AutomationWork
+            if automatic:
+                control = await db.get(AutomationWork, "automation", populate_existing=True)
+                if control and control.paused:
+                    results_map[item.id] = {"id": item.id, "ok": False, "reason": "已暂停自动处理"}
+                    continue
             pre_submit_hid = int(item.latest_history_id or 0)
             item.idempotency_key = idem_key
             item.status = "submitted"
@@ -3908,6 +3916,11 @@ async def verify_inflight_items(
 
 async def run_transfer_repair_tick(db: AsyncSession, mp_client: MoviePilotClient) -> dict[str, Any]:
     """后台调度器单次心跳：核验在途项并自动补刮削 → 近 24h 结案兜底补刮削 → 定时增量扫描 → 自动修复 ready 项。"""
+    from app.models.automation import AutomationWork
+    control = await db.get(AutomationWork, "automation")
+    if control and control.paused:
+        return {"verified": 0, "auto_scraped": 0, "scanned": False, "auto_executed": 0,
+                "executing_remaining": 0, "paused": True}
     baseline = await get_or_create_baseline(db, mp_client)
     tick_info: dict[str, Any] = {
         "verified": 0,

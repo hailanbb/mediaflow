@@ -63,6 +63,8 @@ async def subscription_sources(sub_id: int, db: AsyncSession = Depends(get_db)):
 
 @router.post("/subscriptions/{sub_id}/operation-preview")
 async def preview_subscription_operation(sub_id: int, body: SubscriptionPlanRequest, db: AsyncSession = Depends(get_db)):
+    if body.cleanup:
+        raise HTTPException(409, "视频保护已启用，请仅取消订阅并保留文件")
     from app.services.subscription_service import preview
     from app.clients.clouddrive2 import CloudDrive2Client
     _check_mp_configured()
@@ -697,7 +699,9 @@ async def batch_delete_subscriptions(
     body: BatchDeleteSubscriptionsRequest,
     db: AsyncSession = Depends(get_db),
 ) -> StatusResponse:
-    """批量取消指定订阅（可选联动彻底清理电视剧受控源季目录与空剧集目录并刷新 CD2）。"""
+    """只允许经验证的保留文件退订。"""
+    if body.cleanup_source:
+        return StatusResponse(ok=False, message="视频保护已拦截旧批量删源计划，请仅退订")
     if not body.sub_ids:
         return StatusResponse(ok=False, message="未选择任何订阅")
 
@@ -819,7 +823,7 @@ async def batch_delete_subscriptions(
                         cur_diag = diagnose_subscription(current_sub)
                         if cur_diag.is_protected:
                             raise ValueError(f"订阅处于保护状态（{cur_diag.clean_rule_name}），已拦截退订")
-                    if cleanup_source and not is_movie_sub(current_sub):
+                    if not is_movie_sub(current_sub):
                         await check_queues(mp, current_sub)
                     await mp.delete_subscription(sid)
                     mp_deleted = True

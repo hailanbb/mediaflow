@@ -208,7 +208,8 @@ class VersionTests(unittest.TestCase):
         from app.api.system import app_version
         from app.config import VERSION
         page = f.immediate(main.root())
-        info = f.immediate(app_version())
+        from starlette.requests import Request
+        info = f.immediate(app_version(Request({"type": "http", "headers": []})))
         self.assertIn(f'>v{VERSION}</span>', page.body.decode('utf-8'))
         self.assertNotIn('__MEDIAFLOW_VERSION__', page.body.decode('utf-8'))
         self.assertEqual(json.loads(info.body)['version'], VERSION)

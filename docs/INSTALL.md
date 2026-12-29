@@ -6,11 +6,13 @@ Windows 和 Docker 共用主仓源码。选一种方式即可。已有服务时�
 
 ## 取得程序
 
-准备 Git。运行以下命令可固定到 v2.6.49。也可以从 [v2.6.49 源码页](https://github.com/hailanbb/mediaflow/tree/v2.6.49) 下载 ZIP，解压后进入包含 `app/` 和 `docker-compose.yml` 的目录。固定标签中的说明沿用发布当时的布局，本文档在主仓默认分支更新。
+v2.6.50 首次启动会重新核查尚未完成的任务。请先阅读[智能处理与视频保护](AUTOMATION.md)，确认挂载和上游保留能力。
+
+准备 Git。运行以下命令可固定到 v2.6.50。也可以从 [v2.6.50 源码页](https://github.com/hailanbb/mediaflow/tree/v2.6.50) 下载 ZIP，解压后进入包含 `app/` 和 `docker-compose.yml` 的目录。固定标签中的说明沿用发布当时的布局，本文档在主仓默认分支更新。
 
 ```sh
-git clone --branch v2.6.49 --single-branch https://github.com/hailanbb/mediaflow.git MediaFlow-2.6.49
-cd MediaFlow-2.6.49
+git clone --branch v2.6.50 --single-branch https://github.com/hailanbb/mediaflow.git MediaFlow-2.6.50
+cd MediaFlow-2.6.50
 ```
 
 ## Windows

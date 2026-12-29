@@ -262,6 +262,7 @@ class TestMoviePilotManualDownload(unittest.TestCase):
                 self.assertIsNone(await mp.recognize_media("Unknown FLAC Album"))
 
                 mp._post = AsyncMock(return_value={"success": True, "data": {"download_id": "abc"}})
+                mp.require_preservation = AsyncMock()
                 res = await mp.submit_download_without_media(
                     {"title": "Girls Like Girls 2026", "enclosure": "https://pt.test/dl/1"},
                     tmdb_id=1397485,

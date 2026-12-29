@@ -56,8 +56,8 @@ for(const [tab,filter,want,absent] of [
  assert(node('episodeItemContainer').innerHTML.includes(want),tab+':'+filter);
  assert(!node('episodeItemContainer').innerHTML.includes(absent));
  if(tab==='no_resource') {
-   assert(node('batchActionContainer').innerHTML.includes('batchDiscardButton'));
-   assert(node('episodeItemContainer').innerHTML.includes('放弃补缺并预览删源'));
+   assert(!node('batchActionContainer').innerHTML.includes('batchDiscardButton'));
+   assert(!node('episodeItemContainer').innerHTML.includes('放弃补缺并预览删源'));
  } else if(tab==='pushed_pending') assert(!node('episodeItemContainer').innerHTML.includes('openDeleteSourceSeasonModal'));
 }
 ctx.currentGapView='todo';

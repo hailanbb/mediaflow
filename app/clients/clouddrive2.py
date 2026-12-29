@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from app.config import get_settings
+from app.core.video_guard import refuse
 
 log = logging.getLogger("mediaflow.clouddrive2")
 
@@ -235,6 +236,8 @@ class CloudDrive2Client:
 
     async def _call_rpc(self, method: str, req_pb: bytes, timeout: int = 30) -> list[bytes]:
         """调用 CD2 gRPC-Web RPC 方法。"""
+        if method not in _READ_RPC_METHODS and method != "CreateFolder":
+            refuse("CD2 非条件写入")
         url = f"{self.origin}/clouddrive.CloudDriveFileSrv/{method}"
         frame = _make_grpc_frame(req_pb)
         headers = {
@@ -434,44 +437,14 @@ class CloudDrive2Client:
             raise
 
     async def move_file(self, source_path: str, target_parent_path: str, *, skip_existing: bool = False) -> dict[str, Any]:
-        """移动文件/目录到目标父目录。"""
-        norm_src = source_path.rstrip("/")
-        norm_dest = target_parent_path.rstrip("/") or "/"
-        req_pb = (
-            _encode_string_field(1, norm_src) +
-            _encode_string_field(2, norm_dest) +
-            _encode_int_field(3, 2 if skip_existing else 0) +    # Skip / Overwrite
-            _encode_bool_field(4, True)   # moveAcrossClouds
-        )
-        frames = await self._call_rpc("MoveFile", req_pb)
-        if not frames:
-            return {"success": True, "resultFilePaths": []}
-        return self._decode_file_op_result(frames[0])
+        # 现有 RPC 不能证明同存储、保留对象身份和原子拒绝覆盖。
+        refuse("CD2 路径移动")
 
     async def rename_file(self, file_path: str, new_name: str) -> dict[str, Any]:
-        """重命名文件/目录。"""
-        norm_path = file_path.rstrip("/")
-        clean_name = new_name.strip()
-        req_pb = _encode_string_field(1, norm_path) + _encode_string_field(2, clean_name)
-        frames = await self._call_rpc("RenameFile", req_pb)
-        if not frames:
-            return {"success": True}
-        res = self._decode_file_op_result(frames[0])
-        if not res.get("success", False):
-            raise RuntimeError(f"CloudDrive2 重命名失败: {res.get('errorMessage') or '未知错误'}")
-        return res
+        refuse("CD2 路径改名")
 
     async def delete_file(self, file_path: str) -> dict[str, Any]:
-        """删除文件/目录（移至回收站）。"""
-        norm_path = file_path.rstrip("/")
-        req_pb = _encode_string_field(1, norm_path)
-        frames = await self._call_rpc("DeleteFile", req_pb)
-        if not frames:
-            return {"success": True}
-        res = self._decode_file_op_result(frames[0])
-        if not res.get("success", False):
-            raise RuntimeError(f"CloudDrive2 删除失败: {res.get('errorMessage') or '未知错误'}")
-        return res
+        refuse("CD2 删除或回收")
 
     async def mkdir(self, dir_path: str) -> dict[str, Any]:
         """创建目录。"""

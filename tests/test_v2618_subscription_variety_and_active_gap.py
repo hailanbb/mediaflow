@@ -276,20 +276,11 @@ class TestV2618SubscriptionVarietyAndActiveGap(unittest.IsolatedAsyncioTestCase)
                 plan = await preview(db, mp, disk, 1862, True, f"cd2:{s7_dir}")
                 self.assertEqual(len(plan["files"]), 4)
                 out = await execute(db, mp, disk, plan["operation_id"])
-                self.assertTrue(out["ok"], out)
-                self.assertTrue(out["season_dir_deleted"])
-                self.assertTrue(out["show_dir_deleted"])
-                self.assertIn(s7_dir, deleted_log)
-                self.assertIn(f"{actors_dir}/guest.jpg", deleted_log)
-                self.assertIn(actors_dir, deleted_log)
-                self.assertIn(f"{show_dir}/tvshow.nfo", deleted_log)
-                self.assertIn(show_dir, deleted_log)
-                self.assertEqual(fs_tree[cat_dir], [])
-
-                # 快照中已删源路径同步清零
+                self.assertEqual(out["code"], "VIDEO_PROTECTED")
+                self.assertEqual(deleted_log, [])
+                self.assertIn(s7_dir, fs_tree)
                 snap_after = await load_cd2_snapshot(db)
-                self.assertEqual(snap_after["tv_by_key"]["109096:7"]["source_count"], 0)
-                self.assertEqual(snap_after["tv_by_key"]["109096:7"]["paths"], [])
+                self.assertIn(s7_dir, snap_after["tv_by_key"]["109096:7"]["paths"])
 
         # 多季并存保护验证：若同剧还有 Season 8，绝不删除剧根及 tvshow.nfo
         show2 = f"{cat_dir}/密室大逃脱 (2019) [tmdbid=89861]"
@@ -317,8 +308,8 @@ class TestV2618SubscriptionVarietyAndActiveGap(unittest.IsolatedAsyncioTestCase)
                     disk,
                     {"id": 1888, "name": "密室大逃脱", "type": "电视剧", "season": 7, "tmdbid": 89861},
                 )
-                self.assertEqual(c_res["status"], "cleaned")
-                self.assertTrue(c_res["season_dir_deleted"])
+                self.assertEqual(c_res["status"], "protected")
+                self.assertFalse(c_res["season_dir_deleted"])
                 self.assertFalse(c_res["show_dir_deleted"])
                 self.assertNotIn(show2, deleted_log)
                 self.assertNotIn(f"{show2}/tvshow.nfo", deleted_log)
@@ -470,9 +461,8 @@ class TestV2618SubscriptionVarietyAndActiveGap(unittest.IsolatedAsyncioTestCase)
         self.assertIn("auditSingleSubGapFill", html)
         self.assertIn("openActiveGapAuditModal", html)
         self.assertIn("筛查已播缺集资源", html)
-        self.assertIn("退订并清理源端", html)
-        # 保留全季完结与电影的单卡「仅退订，保留文件」安全提示契约
-        self.assertIn('title="仅取消此条订阅，保留所有本地媒体文件">仅退订，保留文件</button>', html)
+        self.assertNotIn("退订并清理源端</button>", html)
+        self.assertIn('title="取消此条订阅（绝不删除本地媒体文件）">取消订阅</button>', html)
 
 
 if __name__ == "__main__":

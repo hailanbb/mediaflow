@@ -674,7 +674,9 @@ async def _missing_metadata(cd2, files, show_path, check_path, season_num):
         return [f["name"].lower() for f in entries if not f["isDirectory"] and int(f.get("size") or 0) > 0]
 
     names = valid_names(files)
-    has_nfo = any(name.endswith(".nfo") for name in names)
+    expected = {posixpath.splitext(f["name"])[0].lower() + ".nfo"
+                for f in files if not f["isDirectory"] and is_video_file(f["name"])}
+    has_nfo = bool(expected) and expected.issubset(set(names))
     poster = re.compile(rf"(?:poster|folder|season0*{season_num}-poster|season-specials-poster)\.(?:jpg|jpeg|png|webp)$")
     has_poster = any(poster.fullmatch(name) for name in names)
     if not has_poster and show_path != check_path:
@@ -732,10 +734,20 @@ def _merge_restrictive_policy(live_pol: OpenIssuePolicy | None, snap_pol: OpenIs
             mp_storage=snap_pol.mp_storage,
             mp_path_prefix_map=snap_pol.mp_path_prefix_map,
         )
+    prefixes = {a for a in snap_pol.allowed_prefixes for b in live_pol.allowed_prefixes
+                if a == b or a.startswith(b + "/")}
+    prefixes.update(b for a in snap_pol.allowed_prefixes for b in live_pol.allowed_prefixes
+                    if b.startswith(a + "/"))
+    zones = tuple(z for z in snap_pol.allowed_zones if z in live_pol.allowed_zones)
+    if not live_pol.is_show_tree_enabled or not prefixes or not zones:
+        return OpenIssuePolicy(mode=snap_pol.mode, allowed_prefixes=(), allowed_zones=())
+    same_mapping = (snap_pol.mp_storage == live_pol.mp_storage and
+                    snap_pol.mp_path_prefix_map == live_pol.mp_path_prefix_map)
     return OpenIssuePolicy(
         mode=snap_pol.mode,
-        allowed_prefixes=live_pol.allowed_prefixes or snap_pol.allowed_prefixes,
-        allowed_zones=tuple(z for z in snap_pol.allowed_zones if z in live_pol.allowed_zones) or snap_pol.allowed_zones,
+        allowed_prefixes=tuple(sorted(prefixes)),
+        allowed_zones=zones,
+        auto_preserve_video=live_pol.auto_preserve_video and snap_pol.auto_preserve_video,
         rules_version=live_pol.rules_version or snap_pol.rules_version,
         allow_source_refresh=bool(snap_pol.allow_source_refresh and live_pol.allow_source_refresh),
         allow_source_scrape=bool(snap_pol.allow_source_scrape and live_pol.allow_source_scrape),
@@ -743,7 +755,7 @@ def _merge_restrictive_policy(live_pol: OpenIssuePolicy | None, snap_pol: OpenIs
         allow_root_nfo_scrape=bool(snap_pol.allow_root_nfo_scrape and live_pol.allow_root_nfo_scrape),
         allow_root_poster_scrape=bool(snap_pol.allow_root_poster_scrape and live_pol.allow_root_poster_scrape),
         allow_episode_nfo_scrape=bool(snap_pol.allow_episode_nfo_scrape and live_pol.allow_episode_nfo_scrape),
-        mp_path_mapping_verified=bool(snap_pol.mp_path_mapping_verified and live_pol.mp_path_mapping_verified),
+        mp_path_mapping_verified=bool(same_mapping and snap_pol.mp_path_mapping_verified and live_pol.mp_path_mapping_verified),
         mp_non_overwrite_verified=bool(snap_pol.mp_non_overwrite_verified and live_pol.mp_non_overwrite_verified),
         mp_storage=live_pol.mp_storage or snap_pol.mp_storage,
         mp_path_prefix_map=live_pol.mp_path_prefix_map or snap_pol.mp_path_prefix_map,
@@ -767,7 +779,7 @@ async def _verify_inflight_actions_readonly(issue_id: str, cd2: Any) -> bool:
         expected_files = _json_or(act.expected_files_json, [])
         pre_snap = _json_or(act.pre_snapshot_json, {})
         dir_path = act.target_path if act.action_type in ("mp_scrape_root_nfo", "mp_scrape_root_poster") else posixpath.dirname(act.target_path)
-        if not dir_path or not isinstance(pre_snap, dict) or not pre_snap.get("files"):
+        if not dir_path or not isinstance(pre_snap, dict) or not isinstance(pre_snap.get("files"), list):
             async with async_session() as db_u:
                 row = await db_u.get(ExternalIssueAction, act.id)
                 if row and row.status in ("dispatching", "pending_verify"):
@@ -779,20 +791,9 @@ async def _verify_inflight_actions_readonly(issue_id: str, cd2: Any) -> bool:
         try:
             post_entries = checked_listing(await cd2.list_files(dir_path, force_refresh=True), dir_path)
             post_snap = _video_and_sidecar_snapshot(post_entries)
-            pre_map = {it["name"].casefold(): it for it in pre_snap.get("files") or []}
-            post_map = {it["name"].casefold(): it for it in post_snap.get("files") or []}
-            mutated = False
-            for orig_cf, orig_item in pre_map.items():
-                cur = post_map.get(orig_cf)
-                if cur is None or cur["size"] != orig_item["size"] or cur["modified"] != orig_item["modified"]:
-                    mutated = True
-                    break
-            all_expected = bool(expected_files) and all(
-                (it := post_map.get(str(fn).casefold())) is not None
-                and it["size_state"] == "known"
-                and (it["size"] or 0) > 0
-                for fn in expected_files
-            )
+            from app.services.show_tree_inspector import compare_assets
+            mutated, _, matched = compare_assets(pre_snap, post_snap, expected_files)
+            all_expected = bool(expected_files) and len(matched) == len(expected_files)
             async with async_session() as db_u:
                 row = await db_u.get(ExternalIssueAction, act.id)
                 if row and row.status in ("dispatching", "pending_verify"):
@@ -806,7 +807,8 @@ async def _verify_inflight_actions_readonly(issue_id: str, cd2: Any) -> bool:
                         row.verified_at = datetime.now(timezone.utc)
                         row.error_message = ""
                     else:
-                        row.status = "failed"
+                        row.status = "pending_verify"
+                        still_uncertain = True
                         row.error_message = "重启后只读复验未发现预期配套文件，未重复调用 MP"
                     await db_u.commit()
         except Exception:
@@ -887,10 +889,17 @@ async def _process_show_tree_issue(
             storage_zone = issue.storage_zone
             show_path = issue.requested_show_path or issue.show_path
             caller_tmdb_id = issue.tmdb_id
-            expected_dir_id = issue.expected_directory_id
+            expected_dir_id = issue.expected_directory_id or issue.observed_directory_id
             api_key_id = issue.api_key_id
             snap_policy = parse_open_issue_policy(_json_or(issue.policy_snapshot_json, {}))
             prior_was_pending = is_reverify_run
+            from app.services.automation_queue import Work, allowed, enqueue, now
+            await enqueue(db_c, "cd2spect", show_path, issue_id=issue_id)
+            work = await db_c.get(Work, issue_id)
+            if work.status != "alert":
+                work.status = "running"
+                work.revision += 1
+                work.due = now()+900
             await db_c.commit()
 
         # ── 阶段 2：获取同剧互斥锁并读取只读基线快照 ─────────────
@@ -899,8 +908,11 @@ async def _process_show_tree_issue(
         if cur_zone != storage_zone:
             raise ValueError("工单等待期间受管根范围已变更")
 
-        live_key = get_Key_by_id(api_key_id) if api_key_id else None
-        eff_policy = _merge_restrictive_policy(live_key.issue_policy if live_key else None, snap_policy)
+        live_key = get_Key_by_id(api_key_id, check_expiry=True) if api_key_id else None
+        live_policy = live_key.issue_policy if live_key and "issue:submit" in live_key.scopes else None
+        eff_policy = _merge_restrictive_policy(live_policy, snap_policy)
+        if live_policy is None or not _check_policy_path_allowed(norm_show, storage_zone, eff_policy)[0]:
+            raise ValueError("受管范围已撤销")
         if read_only_recheck:
             eff_policy = OpenIssuePolicy(
                 mode=eff_policy.mode,
@@ -978,45 +990,26 @@ async def _process_show_tree_issue(
             "unexpected_mutation": False,
         }
         try:
-            # 先对重启遗留的在途写动作执行纯只读实盘后验（绝不重发 MP）
-            inflight_uncertain = await _verify_inflight_actions_readonly(issue_id, cd2)
-            report = await inspect_show_tree(
-                show_path=norm_show,
-                storage_zone=storage_zone,
-                caller_tmdb_id=caller_tmdb_id,
-                expected_directory_id=expected_dir_id,
-                policy=eff_policy,
-                cd2=cd2,
-                mp=mp,
-                tmdb=tmdb,
-                settings=settings,
-                run_source_inspection=run_inspection,
-                lookup_db=_InspectionLookup(),
-                existing_source_records=existing_source_records,
-                archive_linked_source_records=archive_linked_source_records,
-                pending_dir_groups=pending_dir_groups,
-            )
-            if inflight_uncertain:
-                action_summary["has_unverified_write"] = True
+            from app.services.automation_flow import run_flow
 
-            if not report.target_not_found and not report.invalid_target_reason and not report.fatal_read_error:
-                action_summary = await execute_controlled_show_tree_actions(
-                    issue_id=issue_id,
-                    storage_zone=storage_zone,
-                    policy=eff_policy,
-                    report=report,
-                    cd2=cd2,
-                    mp=mp,
-                    db_session_factory=async_session,
-                    ensure_managed_season_fn=_ensure_managed_season_record,
-                    refresh_task_summary_fn=refresh_task_summary,
-                    initial_source_snapshots=initial_source_snapshots,
-                    record_snapshot_fn=_record_snapshot,
-                    find_latest_season_fn=_find_latest_season_record_by_path,
-                    verify_delays=verify_delays if verify_delays is not None else DEFAULT_MP_VERIFY_DELAYS,
-                )
-                if inflight_uncertain:
-                    action_summary["has_unverified_write"] = True
+            async def current_policy(db):
+                current = await db.get(ExternalDirectoryIssue, issue_id)
+                key = get_Key_by_id(api_key_id, check_expiry=True)
+                return (current is not None and current.worker_generation == my_gen
+                        and current.status not in TERMINAL_ISSUE_STATUSES and key is not None
+                        and "issue:submit" in key.scopes
+                        and _merge_restrictive_policy(key.issue_policy, snap_policy) == eff_policy
+                        and _check_policy_path_allowed(norm_show, storage_zone, eff_policy)[0])
+
+            async def can_write():
+                return not read_only_recheck and await allowed(work, current_policy)
+
+            report, action_summary = await run_flow(
+                work, can_write, verify_delays if verify_delays is not None else DEFAULT_MP_VERIFY_DELAYS,
+                show_path=norm_show, storage_zone=storage_zone, caller_tmdb_id=caller_tmdb_id,
+                expected_directory_id=expected_dir_id, policy=eff_policy, cd2=cd2, mp=mp, tmdb=tmdb,
+                settings=settings, existing_source_records=existing_source_records,
+                archive_linked_source_records=archive_linked_source_records, pending_dir_groups=pending_dir_groups)
         finally:
             await cd2.close()
             if mp is not None:
@@ -1112,7 +1105,7 @@ async def _process_show_tree_issue(
                 issue_w.status = "pending_internal"
                 issue_w.resolution_code = None
                 issue_w.detected_problems_json = json.dumps(
-                    sorted(set(open_problem_codes) | {"unexpected_asset_mutation"}), ensure_ascii=False
+                    sorted(set(open_problem_codes) | ({"unexpected_asset_mutation"} if action_summary.get("unexpected_mutation") else {"pending_verification"})), ensure_ascii=False
                 )
                 issue_w.result_json = None
             # 2) 剧根不存在或明确非法目标 -> rejected / INVALID_TARGET
@@ -1138,7 +1131,7 @@ async def _process_show_tree_issue(
                 issue_w.finished_at = now_done
             # 3) 严重读取故障无法完成可信核查 -> failed / EXECUTION_ERROR（若此前已在待人工则保留待人工并留痕）
             elif report.fatal_read_error:
-                if prior_was_pending:
+                if prior_was_pending or eff_policy.auto_preserve_video:
                     issue_w.status = "pending_internal"
                     issue_w.resolution_code = None
                     issue_w.detected_problems_json = json.dumps(["metadata_unreadable"])
@@ -1164,14 +1157,14 @@ async def _process_show_tree_issue(
                     issue_w.result_json = json.dumps(res_obj.model_dump(mode="json"), ensure_ascii=False)
                     issue_w.finished_at = now_done
             # 4) 存在未覆盖分支或任意未解决问题明细 -> pending_internal
-            elif uncovered or open_findings:
+            elif uncovered or open_findings or action_summary.get("retry"):
                 probs = sorted(set(open_problem_codes) | ({"scan_incomplete"} if uncovered else set()))
                 issue_w.status = "pending_internal"
                 issue_w.resolution_code = None
                 issue_w.detected_problems_json = json.dumps(probs, ensure_ascii=False)
                 issue_w.result_json = None
             # 5) 复验或人工处理后全部解决 -> resolved / INTERNAL_HANDLED
-            elif prior_was_pending or any(f.finding_status == "waived_no_action" for f in report.findings):
+            elif prior_was_pending or action_summary.get("restored") or any(f.finding_status in ("verified_resolved", "waived_no_action") for f in report.findings):
                 res_obj = IssueResultOut(
                     resolution_code="INTERNAL_HANDLED",
                     detected_problems=all_problem_codes,
@@ -1257,6 +1250,14 @@ async def _process_show_tree_issue(
                 issue_w.result_json = json.dumps(res_obj.model_dump(mode="json"), ensure_ascii=False)
                 issue_w.finished_at = now_done
 
+            current_work = await db_w.get(Work, issue_id)
+            if issue_w.status == "pending_internal":
+                if current_work and current_work.status in ("done", "running"):
+                    current_work.status = "waiting"
+                    current_work.due = now() + 1800
+            elif current_work and current_work.status != "alert":
+                current_work.status = "done" if issue_w.status == "resolved" else "stopped"
+                current_work.due = 0
             if claimed_job_id:
                 job_w = await db_w.get(ExternalIssueJob, claimed_job_id)
                 if job_w is not None:
@@ -1285,6 +1286,13 @@ async def _process_show_tree_issue(
                 issue_e.worker_lease_owner = None
                 issue_e.worker_lease_until = None
                 issue_e.updated_at = now_err
+                from app.services.automation_queue import Work, now
+                interrupted = await db_err.get(Work, issue_id)
+                if interrupted and interrupted.status not in ("alert", "stopped"):
+                    interrupted.reason = "授权或服务异常，请核对来源和连接 (" + type(exc).__name__ + ")"
+                    interrupted.status = "waiting" if issue_e.status == "pending_internal" else "stopped"
+                    interrupted.due = now() + 1800
+                    interrupted.updated = now()
                 if issue_e.status != "pending_internal":
                     res_obj = IssueResultOut(
                         resolution_code="EXECUTION_ERROR",
@@ -1553,14 +1561,7 @@ async def _process_legacy_single_issue(issue_id: str) -> None:
 
                 if not problems and await _missing_metadata(cd2, files, show_path, check_path, season_num):
                     problems.append("missing_scrape_metadata")
-                    if mp is not None:
-                        scrape_res = await mp.scrape_media_path(check_path)
-                        if isinstance(scrape_res, dict) and scrape_res.get("success") is True:
-                            fresh = checked_listing(await cd2.list_files(check_path, force_refresh=True), check_path)
-                            if _video_signature(fresh) != _video_signature(files):
-                                problems.append("files_changed")
-                            else:
-                                auto_scraped = not await _missing_metadata(cd2, fresh, show_path, check_path, season_num)
+                    # 旧单季请求没有整剧范围及非覆盖证明，禁止隐式递归补刮。
         finally:
             await cd2.close()
             if mp is not None:
@@ -2045,6 +2046,8 @@ async def _register_resolved_issue_plan(
             state_version=1,
         )
         db.add(row)
+        from app.services.automation_queue import enqueue
+        await enqueue(db, "cd2spect", show, issue_id=row.id)
         try:
             await db.flush()
         except IntegrityError:

@@ -252,6 +252,7 @@ def _parse_and_validate_issue_policy(raw_policy: Any, *, scopes: list[str] | Non
         "allowed_prefixes": cleaned_prefixes,
         "allowed_zones": cleaned_zones,
         "rules_version": rules_version,
+        "auto_preserve_video": raw_policy.get("auto_preserve_video") is True,
         "allow_source_refresh": bool(raw_policy.get("allow_source_refresh") is True),
         "allow_source_scrape": bool(raw_policy.get("allow_source_scrape") is True),
         "allow_archive_scrape": bool(raw_policy.get("allow_archive_scrape") is True),

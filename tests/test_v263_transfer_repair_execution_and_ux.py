@@ -215,10 +215,13 @@ class TestV263TransferRepair(unittest.IsolatedAsyncioTestCase):
         client = MoviePilotClient()
         try:
             client._post = AsyncMock(return_value={"success": True})
-            await client.manual_transfer_v2({"preview": False, "background": True, "fileitem": {}})
+            client.require_preservation = AsyncMock()
+            safe = {"preview": False, "background": True, "fileitem": {},
+                    "transfer_type": "copy", "from_history": False, "reorganize": False}
+            await client.manual_transfer_v2(safe)
             client._post.assert_awaited_once_with(
                 "/api/v1/transfer/manual",
-                json={"preview": False, "background": True, "fileitem": {}},
+                json=safe,
                 params={"background": "true"},
             )
             client._post.reset_mock()

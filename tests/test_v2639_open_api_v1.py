@@ -613,7 +613,7 @@ class TestOpenApiV1Suite(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r_bad.status_code, 403, f"expected 403 for {bad_path}")
                 self.assertEqual(r_bad.json()["error"]["code"], "PATH_OUT_OF_SANDBOX")
 
-            # 2. 成品归档库缺刮削 .nfo -> 自动调用 MP 补刮削并同步返回 200 AUTO_SCRAPED（不删任何文件）
+            # 2. 已有逐集 NFO 与海报的归档季正常结案，旧单季请求不再隐式补刮。
             arc_season = "/qa/dst/电影剧集/测试剧 (2025) [tmdbid=50001]/Season 1"
             fake_cd2_scrape = FakeCD2({
                 arc_season: [
@@ -621,6 +621,9 @@ class TestOpenApiV1Suite(unittest.IsolatedAsyncioTestCase):
                     {"name": "Test.S01E02.1080p.mkv", "path": f"{arc_season}/Test.S01E02.1080p.mkv", "size": 500_000, "isDirectory": False},
                 ]
             })
+            for name in ("Test.S01E01.1080p.nfo", "Test.S01E02.1080p.nfo", "poster.jpg"):
+                fake_cd2_scrape.tree[arc_season].append(
+                    {"name": name, "path": f"{arc_season}/{name}", "size": 2048, "isDirectory": False})
             with (
                 patch("app.services.open_issue_service.CloudDrive2Client", return_value=fake_cd2_scrape),
                 patch("app.services.open_issue_service.MoviePilotClient") as MockMP,
@@ -652,8 +655,8 @@ class TestOpenApiV1Suite(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(d_sc["status"], "resolved")
                 self.assertTrue(d_sc["is_terminal"])
                 self.assertEqual(d_sc["storage_zone"], "archive_root")
-                self.assertEqual(d_sc["result"]["resolution_code"], "AUTO_SCRAPED")
-                mp_inst.scrape_media_path.assert_awaited_once_with(arc_season)
+                self.assertEqual(d_sc["result"]["resolution_code"], "NO_ISSUE_FOUND")
+                mp_inst.scrape_media_path.assert_not_awaited()
                 self.assertEqual(fake_cd2_scrape.deleted, [])
 
                 # 校验同 Idempotency-Key 异参请求返回 409 IDEMPOTENCY_CONFLICT

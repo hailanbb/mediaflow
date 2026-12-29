@@ -115,7 +115,7 @@ class OpenServiceHealthOut(_StrictWhiteListModel):
 
 class SystemOverviewOut(_StrictWhiteListModel):
     app_name: str = "MediaFlow"
-    version: str = Field(examples=["2.6.49"])
+    version: str = Field(examples=["2.6.50"])
     runtime_status: str = "running"
     services_configured: dict[str, bool] = Field(default_factory=dict)
     service_health: dict[str, OpenServiceHealthOut] = Field(

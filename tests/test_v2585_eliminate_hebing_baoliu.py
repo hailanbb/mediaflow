@@ -106,12 +106,16 @@ class TestV2585EliminateHebingBaoliu(unittest.TestCase):
         self.assertEqual(len(plan["redundant_scrape_to_clean"]), 5)
         self.assertEqual([j["file_name"] for j in plan["junk_files_to_clean"]], [".tvshow.nfo.6TlXQz"])
 
+        async def mkdir(path):
+            disk.tree.setdefault(path, [])
+        disk.mkdir = mkdir
         res = f.immediate(merge.execute_directory_merge(
             self.db, "t", "dg-127635", plan_id=plan["plan_id"], cd2_client=disk, skip_summary_refresh=True
         ))
         self.assertTrue(res["ok"], res)
         self.assertFalse(any("合并保留" in k for k in disk.tree), f"出现了合并保留目录: {list(disk.tree)}")
         self.assertNotIn(old_show, disk.tree)
+        self.assertEqual(sum(len(v) for k, v in disk.tree.items() if "/.mediaflow-retained/" in k), 6)
         self.assertTrue(any(x["name"] == "clearlogo.png" for x in disk.tree[main_show]))
 
     def test_batch_redundant_clean_discovers_and_removes_legacy_hebing_and_blocks_videos(self):

@@ -13,7 +13,7 @@ from typing import Any, Callable
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.6.49"
+VERSION = "2.6.50"
 
 _log = logging.getLogger("mediaflow.config")
 
@@ -87,6 +87,17 @@ class Settings(BaseSettings):
     source_root: str = ""       # 源目录根路径，如 /115/Library_incs/nas
     archive_root: str = ""      # 归档目录根路径，如 /115/Library_incs/nas.finish
     library_root: str = ""      # 媒体库根路径（Emby/Jellyfin 扫描根），如 /115/Library_incs/nas.finish
+
+    # 只声明已经过实测的后端能力。不会改变现有密钥、网盘或下载器设置。
+    automation_source_mount: str = ""
+    automation_archive_mount: str = ""
+    automation_mp_source: str = ""    # 已验证 MP 不覆盖的源端根映射
+    automation_daily_gib: int = 20
+    automation_daily_items: int = 10
+    automation_reserve_gib: int = 10
+    automation_download_root: str = ""  # 经验证保留原件的下载卷挂载点
+    automation_preserve_downloads: bool = False
+    automation_preserve_subscriptions: bool = False
 
     # ── 补缺选种与站点配置 ────────────────────────────────
     gap_fill_min_seeders: int = 2

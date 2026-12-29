@@ -180,8 +180,7 @@ class GovernanceTests(ManualActionsTest):
                     "app.core.inspector.run_inspection", new=AsyncMock(return_value=SimpleNamespace(seasons=[fresh]))):
                 await execute_gap_fill_download(["gap"], db)
         mp.submit_download.assert_awaited_once_with(right["media_info"], right["torrent_info"])
-        mp.clear_transfer_history_for_episodes.assert_awaited_once()
-        self.assertEqual(int(mp.clear_transfer_history_for_episodes.await_args.kwargs["tmdb_id"]), 42)
+        mp.clear_transfer_history_for_episodes.assert_not_awaited()
 
     def test_queue_episode_field_excludes_season_and_title_numbers(self):
         from app.services.download_service import parse_active_episodes
@@ -224,8 +223,7 @@ class GovernanceTests(ManualActionsTest):
                 result = await execute_gap_fill_download(["gap"], db)
                 self.assertTrue(result["ok"], result)
                 self.assertEqual({s["title"] for s in result["submitted"]}, {c["torrent_info"]["title"] for c in good})
-                mp.clear_transfer_history_for_episodes.assert_awaited_once()
-                self.assertEqual(mp.clear_transfer_history_for_episodes.await_args.kwargs["season"], 3)
+                mp.clear_transfer_history_for_episodes.assert_not_awaited()
                 mp.get_active_downloads.return_value = [{"tmdb_id":42,"season":3,"episode":"E02-E03","title":"Show"},
                                                        {"tmdb_id":42,"season":3,"title":"Show.S03E09.Part2"}]
                 mp.search_resources.reset_mock()
@@ -310,11 +308,11 @@ class GovernanceTests(ManualActionsTest):
             await db.commit()
             plan = await preview(db, mp, disk, 7, True)
             self.assertEqual({f["path"] for f in plan["files"]}, {self.file()["path"], self.file("season.nfo")["path"]})
-            result = await execute(db, mp, disk, plan["operation_id"])
-            self.assertTrue(result["ok"])
-            self.assertTrue((await execute(db, mp, disk, plan["operation_id"]))["ok"])
-        self.assertEqual([call.args[0] for call in disk.delete_file.await_args_list], [self.file()["path"], self.file("season.nfo")["path"], "/qa/src/Show/Season 2"])
-        mp.delete_subscription.assert_awaited_once_with(7)
+            for _ in range(2):
+                result = await execute(db, mp, disk, plan["operation_id"])
+                self.assertEqual(result["code"], "VIDEO_PROTECTED")
+        disk.delete_file.assert_not_awaited()
+        mp.delete_subscription.assert_not_awaited()
 
     async def test_failed_unsubscribe_never_deletes(self):
         mp, disk = self.clients()
@@ -322,7 +320,7 @@ class GovernanceTests(ManualActionsTest):
         async with async_session() as db:
             (await db.get(SeasonRecord, "gap")).tmdb_id = "1"
             await db.commit()
-            plan = await preview(db, mp, disk, 7, True)
+            plan = await preview(db, mp, disk, 7, False)
             mp.delete_subscription.side_effect = TimeoutError()
             self.assertFalse((await execute(db, mp, disk, plan["operation_id"]))["ok"])
         disk.delete_file.assert_not_awaited()
@@ -341,10 +339,10 @@ class GovernanceTests(ManualActionsTest):
             disk.delete_file.side_effect = lose_response
             self.assertFalse((await execute(db, mp, disk, plan["operation_id"]))["ok"])
             mp.list_subscriptions.return_value = []
-            self.assertEqual(set(files), {self.file("season.nfo")["path"]})
-            disk.delete_file.side_effect = remove
-            self.assertTrue((await execute(db, mp, disk, plan["operation_id"]))["ok"])
-            mp.delete_subscription.assert_awaited_once()
+            self.assertEqual(set(files), {self.file()["path"], self.file("season.nfo")["path"]})
+            self.assertFalse((await execute(db, mp, disk, plan["operation_id"]))["ok"])
+            disk.delete_file.assert_not_awaited()
+            mp.delete_subscription.assert_not_awaited()
 
     async def test_new_subtitle_prevents_season_directory_removal(self):
         from app.services.subscription_service import _finish_source_directories

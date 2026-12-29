@@ -68,6 +68,11 @@ class OpenIssuesTests(unittest.IsolatedAsyncioTestCase):
         file_handler.close()
         _TMP.cleanup()
 
+    async def asyncTearDown(self):
+        for task in [*service._BATCH_RUNNERS, *service._ISSUE_BG_TASKS.values()]:
+            await task
+        await engine.dispose()
+
     async def list_files(self, path, force_refresh=False):
         self.called.append((path, force_refresh))
         if path not in self.tree:
@@ -89,20 +94,20 @@ class OpenIssuesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((code, out.status, out.target.season_number), (200, "rejected", 0))
         self.assertEqual(out.storage_zone, "archive_root")
 
-    async def test_ack_without_visible_sidecars_requires_review(self):
+    async def test_legacy_no_implicit_directory_scrape(self):
         path = "/src/dst/Scrape/Season 1"
         self.tree[path] = entries(path, "Show.S01E01.mkv", "season.nfo")
         code, out, headers = await self.submit(path)
         self.assertEqual(code, 202)
         self.assertEqual(headers["Location"], "/api/open/v1/issues/" + out.issue_id)
         self.assertEqual(out.status, "pending_internal")
-        self.mp.scrape_media_path.assert_awaited_once_with(path)
-        self.assertEqual(self.called.count((path, True)), 2)
+        self.mp.scrape_media_path.assert_not_awaited()
+        self.assertEqual(self.called.count((path, True)), 1)
         async with async_session() as db:
             self.assertIsNone(await db.scalar(select(SeasonRecord).where(SeasonRecord.season_path == path)))
             self.assertEqual(await service.resolve_linked_external_issues(db, season_paths=[path]), 0)
         await service._process_single_issue(out.issue_id)
-        self.assertEqual(self.mp.scrape_media_path.await_count, 1)
+        self.mp.scrape_media_path.assert_not_awaited()
 
     async def test_archive_gap_and_show_scope_do_not_scrape(self):
         path = "/src/dst/Partial/S01"
@@ -149,7 +154,7 @@ class OpenIssuesTests(unittest.IsolatedAsyncioTestCase):
     async def test_source_exact_refresh_short_transactions(self):
         show = "/src/Fresh [tmdbid=302]"
         path = show + "/Season 1"
-        self.tree[path] = entries(path, "Fresh.S01E01.mkv", "season.nfo", "poster.jpg")
+        self.tree[path] = entries(path, "Fresh.S01E01.mkv", "Fresh.S01E01.nfo", "season.nfo", "poster.jpg")
         diag = SeasonDiagnosis(
             "Fresh", show, 1, path, tmdb_id="302", local_episode_count=1, recognized_episodes=[1],
             total_episodes=1, season_finished=True, status="archive_ready",

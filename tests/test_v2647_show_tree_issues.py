@@ -630,7 +630,14 @@ class ShowTreeIssuesTests(unittest.IsolatedAsyncioTestCase):
                 "PF.S02E01.mkv", "PF.S02E01.nfo", "PF.S02E03.mkv", "PF.S02E03.nfo",
             )
 
-        with patch.object(service, "run_inspection", new=AsyncMock(return_value=InspectionResult(task_id="t", source_path="", seasons=[]))):
+        async def inspect_source(**kw):
+            path = kw["only_season_path"]
+            num = int(path[-1])
+            diag = SeasonDiagnosis("PartialFix", src_show, num, path, tmdb_id="701",
+                                   total_episodes=1 if num == 1 else 3, status="archive_ready")
+            return InspectionResult(task_id="t", source_path=path, seasons=[diag])
+
+        with patch.object(service, "run_inspection", side_effect=inspect_source):
             r_src = await self.http.post(
                 f"{BASE}/issues", headers={"X-API-Key": "cd2s_compat"},
                 json={"target": {"show_path": src_show}, "wait_seconds": 8, "notify_webhook": False},
@@ -680,12 +687,10 @@ class ShowTreeIssuesTests(unittest.IsolatedAsyncioTestCase):
             )
             r_recheck = await self.http.post(f"/api/tasks/external-issues/{src_id}/recheck", headers=ADMIN_HDR)
             self.assertEqual(r_recheck.status_code, 200, r_recheck.text)
-            self.assertEqual(r_recheck.json()["issue"]["status"], "resolved")
-            self.assertEqual(r_recheck.json()["issue"]["resolution_code"], "INTERNAL_HANDLED")
+            # S02 已补齐，但 S01 的原件消失，不得按总数结案。
+            self.assertEqual(r_recheck.json()["issue"]["status"], "pending_internal")
             r_ext = await self.http.get(f"{BASE}/issues/{src_id}", headers={"X-API-Key": "cd2s_compat"})
-            res_body = r_ext.json()["data"]["result"]
-            self.assertIsNone(res_body["local_episode_count"])
-            self.assertEqual(res_body["missing_episodes"], [])
+            self.assertIsNone(r_ext.json()["data"]["result"])
 
     async def test_08_controlled_actions_gates_verification_and_mutation_guard(self):
         """T28 / T29 / T30 / T31：受控补齐七重门禁、只生成 season.nfo 不误判成功、超时回包靠复验、非预期变更立即停写。"""

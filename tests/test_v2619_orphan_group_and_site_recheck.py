@@ -162,9 +162,8 @@ class TestV2619OrphanGroupAndSiteRecheck(unittest.IsolatedAsyncioTestCase):
                 plan = await preview(db, mp, disk, 1862, True, f"cd2:{s7_dir}")
                 self.assertEqual(plan["path"], s7_dir)
                 out = await execute(db, mp, disk, plan["operation_id"])
-                self.assertTrue(out["ok"], out)
-                self.assertTrue(out["show_dir_deleted"])
-                self.assertIn(show_a, deleted)
+                self.assertEqual(out["code"], "VIDEO_PROTECTED")
+                self.assertEqual(deleted, [])
 
     async def test_02_active_task_resolved_on_cd2_allows_cleanup_while_real_conflict_blocks(self) -> None:
         """存活任务下：若网盘另一目录已合并消失（仅剩 1 个目录）自动放行；若网盘仍存 >=2 个冲突目录则严格 409 拦截。"""
@@ -190,9 +189,9 @@ class TestV2619OrphanGroupAndSiteRecheck(unittest.IsolatedAsyncioTestCase):
                     {"version": 1, "tv_scanned_ok": True, "tv_by_key": {"109096:7": {"season": 7, "paths": [s7_dir]}}},
                 )
                 c_res = await cleanup_subscription_source_season(db, disk, sub_1862)
-                self.assertEqual(c_res["status"], "cleaned")
-                self.assertTrue(c_res["show_dir_deleted"])
-                self.assertIn(show_a, deleted)
+                self.assertEqual(c_res["status"], "protected")
+                self.assertFalse(c_res["show_dir_deleted"])
+                self.assertEqual(deleted, [])
 
         # 2) 存活任务，且网盘上两个同 TMDB 目录均真实存在 -> 严格 409 拦截，0 删除
         s7_dir2, _, paths_json2, disk2, mp2, sub2, fake_settings2, deleted2 = self._build_mishi_fs_and_mocks(include_second_dir=True)

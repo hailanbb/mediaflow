@@ -174,7 +174,7 @@ console.log("===================================================================
   vm.runInContext('renderEpisodesList()', context);
   const downloadCard = getNode('episodeItemContainer').innerHTML;
   assert(!downloadCard.includes("promptDeleteSourceShow("), "缺集待补分类绝不应包含删除源端整剧删除按钮！");
-  assert(downloadCard.includes("openDeleteSourceSeasonModal("), "v2.5.52: 缺集待补提供单季主动放弃入口并要求预览确认");
+  assert(!downloadCard.includes("openDeleteSourceSeasonModal("), "缺集不能通过删源处理");
   assert(!downloadCard.includes('markSeasonHandled('));
 
   // 验证异常卡片移除整剧删除入口，并按问题提供人工确认
@@ -541,8 +541,8 @@ console.log("===================================================================
     assert(resolvedPanelHtml.includes('位置 / 物理路径'), '目录组详情展开必须包含对照表格表头「位置 / 物理路径」');
     assert(resolvedPanelHtml.includes('正片覆盖'), '目录组详情展开必须包含表头「正片覆盖」');
     assert(resolvedPanelHtml.includes('核验状态 / 操作'), '目录组详情展开必须包含表头「核验状态 / 操作」');
-    assert(resolvedPanelHtml.includes('confirmCleanDirectoryGroupSourceSeason'), '符合单独全季齐全且覆盖的源端必须挂载 confirmCleanDirectoryGroupSourceSeason');
-    assert(resolvedPanelHtml.includes('删除源端（本季）'), '可清理源端行必须展示「删除源端（本季）」操作按钮');
+    assert(!resolvedPanelHtml.includes('confirmCleanDirectoryGroupSourceSeason'), '已归档仍需保留源端');
+    assert(resolvedPanelHtml.includes('保留源端视频') && !resolvedPanelHtml.includes('删除源端（本季）'), '源端行只显示保留结论');
     assert(resolvedPanelHtml.includes('✓ 选定目标'), '已确认归档目标必须标明「✓ 选定目标」');
 
     // 7. 验证存在在途/待确认分集时「核对入库」按钮按需显示
@@ -1650,7 +1650,7 @@ console.log("===================================================================
 
     // 3. 验证单季待复核卡片展示外层残留结论与预览外层收尾入口，不重复渲染归档库路径行
     const epHtml = uxEls.episodeItemContainer.innerHTML;
-    assert(epHtml.includes('剧集外层还有附件') && epHtml.includes('预览外层收尾'), '外层待收尾单季卡片必须显示剧集外层提示与预览外层收尾入口');
+    assert(epHtml.includes('剧集外层还有附件') && epHtml.includes('查看保留记录'), '外层待收尾单季卡片必须显示剧集外层提示与保留记录入口');
     assert(!epHtml.includes('<b>归档库：</b>'), '单季列表卡片遵循 v2.5.88 减负规范，不重复渲染归档库路径行');
 
     // 4. 验证确认弹窗对默认勾选「归档库现有异名目录」给出诚实说明，不再误写“已默认勾选与 TMDB 页面一致”
@@ -1756,9 +1756,7 @@ console.log("===================================================================
     uxTask.directoryGroups.find(g => g.id === 'grp-338684').status = 'confirmed';
     uxCtx.renderEpisodesList();
     const unblockedEpHtml = uxEls.episodeItemContainer.innerHTML;
-    assert(!unblockedEpHtml.includes('查看拦截原因') && unblockedEpHtml.includes("cleanSourceRedundantSingle('rec-338684')"), '目录组确认后「预览清源」按钮应自动解锁');
-    const okResult = uxCtx.cleanSourceRedundantSingle('rec-338684');
-    assert(okResult === true && openedModals.includes('cleanRedundantModal'), '目录组确认后应允许正常打开清源确认弹窗');
-    console.log('✓ 未确认同 ID 异名目录组清源按钮前端门禁与解锁契约测试通过');
+    assert(!unblockedEpHtml.includes("cleanSourceRedundantSingle('rec-338684')"));
+    assert(unblockedEpHtml.includes("查看保留记录"), "目录确认后仍保留视频");
   }
 })().catch(error => {console.error(error); process.exitCode = 1;});

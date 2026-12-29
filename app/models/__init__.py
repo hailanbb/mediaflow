@@ -1,5 +1,6 @@
 """ORM 模型汇总导出 - 确保所有模型注册到 Base.metadata。"""
 
+from app.models.automation import ArchiveCopy, AutomationWork, AutomationEvent
 from app.models.directory_audit import DirectoryCleanupAudit, SourceDirectoryLedger
 from app.models.directory_group import DirectoryGroup
 from app.models.external_issue import (
@@ -26,6 +27,7 @@ from app.models.transfer_repair import (
 )
 
 __all__ = [
+    "AutomationWork", "AutomationEvent", "ArchiveCopy", "AutomationLease",
     "Task",
     "SeasonRecord",
     "OperationLog",

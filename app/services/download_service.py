@@ -2578,6 +2578,7 @@ async def execute_gap_fill_download(
     selected_episodes: list[int] | None = None,
     episodes_by_record: dict[str, list[int]] | None = None,
     confirmed_categories: dict[str, str] | None = None,
+    automation: tuple | None = None,
 ) -> dict[str, Any]:
     """对选中的季度记录执行补缺检索并推送 MoviePilot 下载（全链路持久化意图与脱敏回执）。"""
     settings = get_settings()
@@ -2631,7 +2632,7 @@ async def execute_gap_fill_download(
         is_mocked = isinstance(getattr(mp, "get_active_downloads", None), Mock)
         active_downloads: list[dict[str, Any]] = []
         try:
-            if not is_mocked and _active_downloads_cache is not None and (now - _active_downloads_cache_time < _ACTIVE_DOWNLOADS_TTL):
+            if not automation and not is_mocked and _active_downloads_cache is not None and (now - _active_downloads_cache_time < _ACTIVE_DOWNLOADS_TTL):
                 active_downloads = list(_active_downloads_cache)
             else:
                 fetched = await mp.get_active_downloads()
@@ -2640,6 +2641,8 @@ async def execute_gap_fill_download(
                     _active_downloads_cache_time = now
                     active_downloads = list(fetched)
         except Exception as q_err:
+            if automation:
+                raise
             log.warning("获取 MoviePilot 活跃下载队列失败，继续直连检索: %s", q_err)
             if _active_downloads_cache:
                 active_downloads = list(_active_downloads_cache)
@@ -2651,6 +2654,12 @@ async def execute_gap_fill_download(
             except Exception:
                 overwrite_policy = {}
 
+        if automation:
+            await mp.require_preservation()
+            from app.services.subscription_service import check_queues
+            for season in records:
+                await check_queues(mp, {"tmdbid": season.tmdb_id, "season": season.season_number,
+                                        "type": "电视剧", "name": season.show_name})
         from app.core.season_classifier import get_record_work_context, is_airing_protected, resolve_record_gap_category
 
         for rec in records:
@@ -2659,10 +2668,11 @@ async def execute_gap_fill_download(
                 skipped.append(f"{rec.show_name}：补缺后复核尚未完成，请先核对入库，暂不重新搜索或推送")
                 continue
             work_cat = work.get("main_category")
-            if work_cat == "airing" or rec.status == "airing" or work.get("airing_protected") or is_airing_protected(rec):
+            auto_airing = bool(automation and rec.status == "airing" and selected_episodes)
+            if not auto_airing and (work_cat == "airing" or rec.status == "airing" or work.get("airing_protected") or is_airing_protected(rec)):
                 skipped.append(f"{rec.show_name} S{rec.season_number:02d}：当前作品季处于「连载留源」或排期待更新保护状态，暂不开放补缺推送")
                 continue
-            if rec.status not in ("download_needed", "period_missing"):
+            if not auto_airing and rec.status not in ("download_needed", "period_missing"):
                 skipped.append(f"{rec.show_name}：当前清单没有已确认的补缺任务")
                 continue
 
@@ -2818,6 +2828,10 @@ async def execute_gap_fill_download(
                     pass
 
             missing_eps = sorted(set(missing_eps) & set(fresh.missing_episodes))
+            if automation:
+                from app.services.automation_flow import confirmed_gaps
+                authorized = set(confirmed_gaps(fresh))
+                missing_eps = sorted(authorized if auto_airing else authorized.intersection(missing_eps))
             user_eps_raw: list[int] | None = None
             if isinstance(episodes_by_record, dict) and rec.id in episodes_by_record:
                 user_eps_raw = episodes_by_record.get(rec.id)
@@ -3396,9 +3410,9 @@ async def execute_gap_fill_download(
             season_accepted_eps: list[int] = []
             season_unverified_eps: list[int] = []
             season_failed_eps: dict[str, Any] = {}
-            season_transfer_history_cleared = False
 
-            # 统一提交选定下载计划：严格遵循“先落盘意图 -> 提交 MP -> 清理 MP 转移记录 -> 回填脱敏回执”
+
+            # 逐集意图与受理回执。下载本身不构成清除历史的依据。
             for ev in selected_evals:
                 cand_t = ev.cand.get("torrent_info") or {}
                 cand_m = ev.cand.get("media_info") or {}
@@ -3427,6 +3441,16 @@ async def execute_gap_fill_download(
                     plan_desc = f"省容量精选(E{','.join(f'{ep:02d}' for ep in covered_eps)}/{size_display})"
 
                 # 先落盘推送前意图（防范提交中崩溃/超时造成状态丢失）
+                if automation:
+                    from app.services.automation_media import reserve_download
+                    work_id, can_write = automation
+                    factor = cand_t.get("downloadvolumefactor")
+                    if (not real_missing_covered or set(local_cov_all) != set(real_missing_covered)
+                            or not ev.site_id or ev.site_id not in (allowed_site_ids or set())
+                            or str(factor) not in ("0", "0.0") or not await can_write()
+                            or not await reserve_download(db, work_id, rec, real_missing_covered, ev.size_bytes, settings)):
+                        skipped.append("自动补缺受站点、费用、覆盖范围或额度保护")
+                        continue
                 intent_rows = await record_submit_intent(
                     db, rec, identity_key, real_missing_covered,
                     batch_run_id=batch_run_id,
@@ -3445,38 +3469,6 @@ async def execute_gap_fill_download(
 
                 cleared_info: dict[str, Any] = {"cleared_count": 0, "records": [], "protected_count": 0}
 
-                async def _clear_mp_transfer_after_submit() -> None:
-                    nonlocal cleared_info, season_transfer_history_cleared
-                    if season_transfer_history_cleared:
-                        return
-                    season_transfer_history_cleared = True
-                    try:
-                        aliases = [t for t in [primary_query_title, clean_name, str(cand_m.get("title") or "").strip()] if t]
-                        try:
-                            clean_res = await mp.clear_transfer_history_for_episodes(
-                                title=primary_query_title,
-                                season=search_season,
-                                episodes=None,
-                                explicit_only=False,
-                                tmdb_id=search_tmdb_id or tmdb_id_str or None,
-                                title_aliases=aliases,
-                            )
-                        except TypeError:
-                            clean_res = await mp.clear_transfer_history_for_episodes(
-                                title=primary_query_title,
-                                season=search_season,
-                                episodes=None,
-                            )
-                        if isinstance(clean_res, dict):
-                            cleared_info = clean_res
-                        if cleared_info.get("cleared_count", 0) > 0:
-                            log.info(
-                                "[%s S%02d] 推送下载后已清理 MoviePilot「媒体整理」中 %d 条转移记录（仅删记录，不删实体文件）",
-                                clean_name, season_num, cleared_info["cleared_count"],
-                            )
-                    except Exception as clean_err:
-                        log.warning("推送下载后清理 MoviePilot 转移历史记录异常（不阻断下载）: %s", clean_err)
-
                 log.info(
                     "向 MoviePilot 提交下载 [%s]: [%s] %s (做种:%d, 大小:%s, 同种来源:%s)",
                     plan_desc, site, title, seeds, size_display, ",".join(ev.site_sources) or site,
@@ -3493,6 +3485,10 @@ async def execute_gap_fill_download(
                             tmdb_id_num=search_tmdb_id or tmdb_id_num,
                             type_name="电视剧",
                         )
+                    if automation and not await can_write():
+                        await finalize_submit_outcome(db, intent_rows, outcome_state="rejected",
+                                                      outcome_code="paused", reason="派发前已暂停")
+                        continue
                     reply = await mp.submit_download(cand_m, cand_t)
                     is_ok = isinstance(reply, dict) and reply.get("success") is True
                     msg = sanitize_text_no_secrets(reply.get("message", "已提交") if isinstance(reply, dict) else "已提交")
@@ -3505,7 +3501,6 @@ async def execute_gap_fill_download(
                             reply=_sanitize_reply(reply),
                         )
                         season_accepted_eps.extend(real_missing_covered)
-                        await _clear_mp_transfer_after_submit()
                     else:
                         await finalize_submit_outcome(
                             db, intent_rows,
@@ -3517,7 +3512,7 @@ async def execute_gap_fill_download(
                         for ep_i in real_missing_covered:
                             season_failed_eps[str(ep_i)] = {"code": "mp_rejected", "reason": msg or "MP 拒绝提交"}
                 except Exception as de:
-                    is_timeout = "timeout" in type(de).__name__.lower() or "timed out" in str(de).lower()
+                    is_timeout = bool(automation) or "timeout" in type(de).__name__.lower() or "timed out" in str(de).lower()
                     queued_after_timeout = False
                     if is_timeout:
                         try:
@@ -3543,7 +3538,6 @@ async def execute_gap_fill_download(
                             reason=msg,
                         )
                         season_accepted_eps.extend(real_missing_covered)
-                        await _clear_mp_transfer_after_submit()
                     elif is_timeout:
                         is_unverified = True
                         msg = "提交请求超时且暂未在 MP 队列命中，已转为「已提交待核实」锁定防重，请点击核对入库确认"
@@ -3554,7 +3548,6 @@ async def execute_gap_fill_download(
                             reason=msg,
                         )
                         season_unverified_eps.extend(real_missing_covered)
-                        await _clear_mp_transfer_after_submit()
                         submitted_results.append({
                             "show_name": clean_name,
                             "season": season_num,

@@ -158,8 +158,12 @@ class TestCD2ClientRetryAndPoolReset(unittest.IsolatedAsyncioTestCase):
             raise httpx.ConnectError("All connection attempts failed")
 
         cd2._client = httpx.AsyncClient(transport=httpx.MockTransport(_handler_write))
-        with self.assertRaises(httpx.ConnectError):
+        from app.core.video_guard import VideoProtected
+        with self.assertRaises(VideoProtected):
             await cd2.delete_file("/src/a/ep1.mkv")
+        self.assertEqual(write_calls["n"], 0)
+        with self.assertRaises(httpx.ConnectError):
+            await cd2.mkdir("/src/a/new")
         self.assertEqual(write_calls["n"], 1)
         await cd2.close()
 

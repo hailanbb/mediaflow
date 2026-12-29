@@ -524,7 +524,7 @@ assertCardAndDetailConsistent({
     clean_reason: '归档已齐', is_protected: false, resource_status: 'unchecked', resource_reason: '尚未查询'
   }, 0);
   assert(subCardP.includes('待定') && !subCardP.includes('已暂停'));
-  assert(subCardP.includes('仅退订，保留文件'));
+  assert(subCardP.includes('取消此条订阅（绝不删除本地媒体文件）'));
   assert(subCardP.includes('本次只取消 S02 订阅，保留已有文件'));
 
   const modalSubHtml = ctx._buildModalCleanCardHtml({
@@ -535,7 +535,7 @@ assertCardAndDetailConsistent({
   }, 0);
   assert(modalSubHtml.includes('已暂停'), '弹窗与主卡必须一致将 S 映射为已暂停');
   assert(!modalSubHtml.includes('安全退订'), '规则置信度不得标为绝对「安全退订」');
-  assert(modalSubHtml.includes('仅退订，保留文件') && modalSubHtml.includes('退订并清理源端'));
+  assert(modalSubHtml.includes('仅退订，保留文件') && !modalSubHtml.includes('退订并清理源端'));
 
   // 整理修复：非连续 [1, 3] 必须渲染为 E01、E03，且 resolved 不把历史报错与待诊断混成当前报错
   ctx.currentTransferRepairTab = 'resolved';

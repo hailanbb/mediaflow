@@ -78,7 +78,7 @@ class TestV2648AdminAuth(unittest.IsolatedAsyncioTestCase):
 
     async def test_01_uninitialized_gate_public_assets_and_bypass_defenses(self) -> None:
         """首次未设密时：公开资源与图标可读，内部业务接口 401，版本接口脱敏 CD2 地址，静态后缀绕过拦截。"""
-        self.assertEqual(VERSION, "2.6.49")
+        self.assertEqual(VERSION, "2.6.50")
         async with self._client() as http:
             # 1. 首页、图标、就绪探针与认证状态均免登录可访问
             for pub_path in (
@@ -97,7 +97,7 @@ class TestV2648AdminAuth(unittest.IsolatedAsyncioTestCase):
             r_ver = await http.get("/api/system/version")
             self.assertEqual(r_ver.status_code, 200)
             ver_body = r_ver.json()
-            self.assertEqual(ver_body["version"], "2.6.49")
+            self.assertEqual(ver_body["version"], "2.6.50")
             self.assertEqual(ver_body["cd2_url"], "")
             self.assertEqual(ver_body["cd2_web_url"], "")
 
@@ -378,7 +378,7 @@ class TestV2648AdminAuth(unittest.IsolatedAsyncioTestCase):
                 headers={"Authorization": f"Bearer {open_secret}"},
             )
             self.assertEqual(r_open_ok.status_code, 200)
-            self.assertEqual(r_open_ok.json()["data"]["version"], "2.6.49")
+            self.assertEqual(r_open_ok.json()["data"]["version"], "2.6.50")
 
             r_open_to_internal = await ext_client.get(
                 "/api/tasks/",

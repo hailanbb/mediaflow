@@ -207,16 +207,9 @@ class V2622SubscriptionGovernanceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(prog_pending["total_files"], 30)
 
                 out = await execute(db, mp, disk, plan["operation_id"])
-                self.assertTrue(out["ok"], out)
-                self.assertTrue(out["season_dir_deleted"])
-                self.assertTrue(out["show_dir_deleted"])
-                disk.get_file_info.assert_not_awaited()
-
-                prog_done = get_single_operation_progress(plan["operation_id"])
-                self.assertIsNotNone(prog_done)
-                self.assertEqual(prog_done["status"], "completed")
-                self.assertEqual(prog_done["progress_pct"], 100)
-                self.assertEqual(prog_done["deleted_files"], 30)
+                self.assertEqual(out["code"], "VIDEO_PROTECTED")
+                self.assertEqual(len(fs_tree[s1_dir]), 30)
+                disk.delete_file.assert_not_awaited()
 
         # 验证批量删源共享快照与子进度回调
         fs_tree[cat_dir] = [{"name": "测试长剧 (2025) [tmdbid=600123]", "path": show_dir, "isDirectory": True}]
@@ -238,12 +231,11 @@ class V2622SubscriptionGovernanceTests(unittest.IsolatedAsyncioTestCase):
                     persist_cd2_snapshot=False,
                     progress_cb=lambda d, t, st: step_events.append((d, t, st)),
                 )
-                self.assertEqual(c_res["status"], "cleaned")
-                self.assertEqual(c_res["deleted_files"], 12)
-                self.assertTrue(c_res["snapshot_mutated"])
-                self.assertEqual(shared_snap["tv_by_key"]["600123:1"]["paths"], [])
-                self.assertTrue(any(st == "deleting_files" for _, _, st in step_events))
-                self.assertTrue(any(st == "finishing_dirs" for _, _, st in step_events))
+                self.assertEqual(c_res["status"], "protected")
+                self.assertEqual(c_res["deleted_files"], 0)
+                self.assertFalse(c_res["snapshot_mutated"])
+                self.assertEqual(shared_snap["tv_by_key"]["600123:1"]["paths"], [s1_dir])
+                self.assertEqual(step_events, [])
 
     async def test_03_gap_fill_push_rescues_false_failure_and_matches_btih_and_aliases(self) -> None:
         """补缺推送：识别双语标题/磁力 btih 已入队任务，且在 MP 误报『任务添加失败』但队列新增同词干 Hash 时自动订正为接收成功。"""
@@ -464,7 +456,7 @@ class V2622SubscriptionGovernanceTests(unittest.IsolatedAsyncioTestCase):
                 sub_ids=[9901, 9902, 9903, 9904, 9905, 9906, 9907],
                 titles=["剧集A", "剧集B", "剧集C", "剧集D", "多目录剧集", "幽灵剧集", "队列中剧集"],
                 force=False,
-                cleanup_source=True,
+                cleanup_source=False,
             )
             with (
                 patch("app.api.moviepilot._check_mp_configured"),
@@ -481,8 +473,7 @@ class V2622SubscriptionGovernanceTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("退订失败 1 项", resp.message)
             self.assertIn("退订失败明细：", resp.message)
             self.assertIn("《队列中剧集》：本剧该季尚在下载队列中处理，请先处理队列", resp.message)
-            self.assertIn("删源跳过明细（已成功退订）：", resp.message)
-            self.assertIn("《多目录剧集》：定位到 2 个源季候选目录", resp.message)
+            self.assertNotIn("删源跳过明细", resp.message)
             # 验证 6 条可核销项触发了分批增量落盘（>=2 次调用：第 5 项触发一次 + 末尾一次）
             self.assertGreaterEqual(len(flush_calls), 2)
             snap_after = await sgs.load_unified_snapshot(db)

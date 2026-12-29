@@ -111,6 +111,7 @@ class OpenIssuePolicy:
     allowed_prefixes: tuple[str, ...] = ()
     allowed_zones: tuple[str, ...] = ("source_root", "archive_root")
     rules_version: str = DEFAULT_ISSUE_RULES_VERSION
+    auto_preserve_video: bool = False
     allow_source_refresh: bool = False
     allow_source_scrape: bool = False
     allow_archive_scrape: bool = False
@@ -133,7 +134,8 @@ class OpenIssuePolicy:
     @property
     def is_read_only(self) -> bool:
         return not (
-            self.allow_source_refresh
+            self.auto_preserve_video
+            or self.allow_source_refresh
             or self.allow_source_scrape
             or self.allow_archive_scrape
         )
@@ -144,6 +146,7 @@ class OpenIssuePolicy:
             "allowed_prefixes": list(self.allowed_prefixes),
             "allowed_zones": list(self.allowed_zones),
             "rules_version": self.rules_version,
+            "auto_preserve_video": self.auto_preserve_video,
             "allow_source_refresh": self.allow_source_refresh,
             "allow_source_scrape": self.allow_source_scrape,
             "allow_archive_scrape": self.allow_archive_scrape,
@@ -218,6 +221,7 @@ def parse_open_issue_policy(raw_policy: Any) -> OpenIssuePolicy:
         allowed_prefixes=tuple(prefixes),
         allowed_zones=zones,
         rules_version=rules_version,
+        auto_preserve_video=raw_policy.get("auto_preserve_video") is True,
         allow_source_refresh=raw_policy.get("allow_source_refresh") is True,
         allow_source_scrape=raw_policy.get("allow_source_scrape") is True,
         allow_archive_scrape=raw_policy.get("allow_archive_scrape") is True,

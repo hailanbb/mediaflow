@@ -25,7 +25,7 @@ import logging
 import os
 import posixpath
 import re
-import shutil
+from app.core.video_guard import move_no_replace
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -461,7 +461,7 @@ async def move_and_rename_file_robust(
         os.makedirs(norm_target_dir, exist_ok=True)
         if os.path.exists(final_target_path) and os.path.normcase(norm_src) != os.path.normcase(final_target_path):
             raise FileExistsError(f"目标已存在，禁止覆盖: {final_target_path}")
-        shutil.move(norm_src, final_target_path)
+        move_no_replace(norm_src, final_target_path)
         return final_target_path
 
     # CloudDrive2 客户端调用
@@ -572,7 +572,7 @@ async def rename_dir_robust(
             return final_new, f"{stat.st_dev}:{stat.st_ino}"
         if os.path.exists(final_new) and os.path.normcase(norm_old) != os.path.normcase(final_new):
             raise FileExistsError(f"目标目录已存在，禁止覆盖: {final_new}")
-        os.rename(norm_old, final_new)
+        move_no_replace(norm_old, final_new)
         if not os.path.isdir(final_new):
             raise RuntimeError(f"本地目录重命名后未核验到目标目录: {final_new}")
         stat = os.stat(final_new)
@@ -1719,20 +1719,8 @@ async def execute_directory_merge(
     if errors:
         raise RuntimeError(f"文件合并中断，部分文件未就位: {'; '.join(errors)}")
 
-    # 1B. 同名碰撞中的已证实等价副本清理（不覆盖目标，安全回收源端冗余 · G09）
-    for c_item in collision_dedup_items:
-        src_path = c_item["source_path"]
-        try:
-            await verify_snapshot(src_path, c_item.get("source_snapshot"))
-            await verify_snapshot(c_item["replaced_by_path"], c_item.get("target_snapshot"))
-            if os.path.exists(src_path):
-                os.remove(src_path)
-                dedup_cleaned_files.append(c_item["source_filename"])
-            elif cd2 is not None:
-                await cd2.delete_file(src_path)
-                dedup_cleaned_files.append(c_item["source_filename"])
-        except Exception as e:
-            raise RuntimeError(f"同名副本尚未核实清理，已保留源端: {src_path}") from e
+    # 已有等价副本仍是独立原件。保留原位，不能把它计入清理回执。
+    retained_files = [it["source_path"] for it in collision_dedup_items]
 
     # 2. 保全剧根公共资产与附件 (M09)
     for asset in assets_to_preserve:
@@ -1772,39 +1760,16 @@ async def execute_directory_merge(
     # 3B. 安全清理已核验指纹的冗余同名刮削元数据与操作系统/刮削器隐藏垃圾文件（绝不创建合并保留）
     deleted_children_by_parent: dict[str, set[str]] = {}
     cleaned_junk_files: list[str] = []
-    for sc in redundant_scrape_to_clean:
-        sc_path = sc["source_path"]
-        sc_name = sc["file_name"]
-        try:
-            await verify_snapshot(sc_path, sc["source_snapshot"])
-            if os.path.exists(sc_path):
-                os.remove(sc_path)
-            elif cd2 is not None:
-                res_sc = await cd2.delete_file(sc_path)
-                if not (isinstance(res_sc, dict) and res_sc.get("success") is True):
-                    raise RuntimeError("云盘删除冗余刮削元数据未确认成功")
-            cleaned_junk_files.append(sc_name)
-            parent_key = normalize_dir_path(_path_dirname(sc_path))
-            deleted_children_by_parent.setdefault(parent_key, set()).add(sc_name.casefold())
-        except Exception as e:
-            raise RuntimeError(f"清理冗余刮削元数据失败，已暂停空目录收尾: {sc_path}") from e
-
-    for junk in junk_files_to_clean:
-        j_path = junk["source_path"]
-        j_name = junk["file_name"]
-        try:
-            await verify_snapshot(j_path, junk["source_snapshot"])
-            if os.path.exists(j_path):
-                os.remove(j_path)
-            elif cd2 is not None:
-                res_j = await cd2.delete_file(j_path)
-                if not (isinstance(res_j, dict) and res_j.get("success") is True):
-                    raise RuntimeError("云盘删除垃圾文件未确认成功")
-            cleaned_junk_files.append(j_name)
-            parent_key = normalize_dir_path(_path_dirname(j_path))
-            deleted_children_by_parent.setdefault(parent_key, set()).add(j_name.casefold())
-        except Exception as e:
-            raise RuntimeError(f"清理系统垃圾文件失败，已暂停空目录收尾: {j_path}") from e
+    # 仅有路径和历史指纹，无法对换件做原子条件删除。
+    for it in [*redundant_scrape_to_clean, *junk_files_to_clean]:
+        import hashlib
+        path = it["source_path"]
+        await verify_snapshot(path, it["source_snapshot"])
+        # 将已判冗余的配套移入目标目录的可恢复区，绝不删除或覆盖。
+        key = hashlib.sha256(path.encode()).hexdigest()[:20]
+        destination = f"{source_target_show}/.mediaflow-retained/{key}"
+        kept = await move_and_rename_file_robust(cd2, path, destination, it["file_name"], prepared_dirs)
+        retained_files.append({"source": path, "target": kept})
 
     # 4. 自底向上回收旧目录空壳，附带 115/CD2 一致性短退避重试与残留精准诊断 (M01, M10, M11)
     leftover_details: dict[str, list[str]] = {}
@@ -2124,6 +2089,7 @@ async def execute_directory_merge(
         "moved_files": moved_files,
         "renamed_files": renamed_files,
         "dedup_cleaned_files": dedup_cleaned_files,
+        "retained_files": retained_files,
         "preserved_assets": preserved_assets,
         "cleaned_dirs": cleaned_dirs,
         "renamed_archive_dir": renamed_archive_info,

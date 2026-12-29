@@ -92,7 +92,7 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(limit.headers["retry-after"], "1")
             self.assertEqual(limit.json()["meta"]["request_id"], h["X-Request-Id"])
         schema = first.json()
-        self.assertEqual(schema["info"]["version"], "2.6.49")
+        self.assertEqual(schema["info"]["version"], "2.6.50")
         self.assertEqual(len([op for path in schema["paths"].values() for op in path]), 18)
         self.assertEqual(schema["paths"]["/pt/sites"]["get"]["x-any-of-scopes"], ["pt:search", "read:all"])
         self.assertNotIn("external-issues", json.dumps(schema))

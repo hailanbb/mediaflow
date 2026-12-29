@@ -213,11 +213,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     import sys
 
     repair_scheduler_task = None
+    automation_task = None
     _cmd_str = " ".join(sys.argv).lower()
     _is_test = ("pytest" in sys.modules or "pytest" in _cmd_str or "unittest" in _cmd_str)
     import os
     if not _is_test and os.getenv("MEDIAFLOW_ISOLATED_TEST") != "1":
         try:
+            from app.services.automation_queue import worker
+            automation_task = asyncio.create_task(worker())
             from app.services.transfer_repair_service import transfer_repair_scheduler_loop
             repair_scheduler_task = asyncio.create_task(transfer_repair_scheduler_loop(poll_seconds=60))
         except Exception as e:
@@ -226,6 +229,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
+        if automation_task is not None:
+            automation_task.cancel()
+            await asyncio.gather(automation_task, return_exceptions=True)
         if show_tree_recovery_task is not None:
             show_tree_recovery_task.cancel()
             await asyncio.gather(show_tree_recovery_task, return_exceptions=True)
@@ -336,6 +342,15 @@ async def auth_middleware(request: Request, call_next):
                 },
                 headers={"Cache-Control": "no-store"},
             )
+    if request.method == "POST" and (norm_path.rstrip("/") in {
+        "/api/archive/clean", "/api/archive/clean-source-redundant", "/api/archive/delete-source-show",
+        "/api/archive/delete-source-season", "/api/archive/discard-source-season",
+        "/api/archive/discard-source-batch/execute", "/api/archive/show-root-cleanup/execute",
+    } or norm_path.rstrip("/").endswith("/clean-source-season")):
+        logging.getLogger("mediaflow.protection").warning("VIDEO_PROTECTED legacy action")
+        return JSONResponse(status_code=409, content={
+            "code": "VIDEO_PROTECTED", "ok": False, "message": "保留源端视频与附件",
+            "detail": "已取消删除源端入口。请在智能处理面板核对原件和归档副本。"})
     return await call_next(request)
 
 

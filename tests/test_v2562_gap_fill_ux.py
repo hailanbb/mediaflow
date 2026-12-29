@@ -134,8 +134,17 @@ class TestV2562GapFillUX(unittest.IsolatedAsyncioTestCase):
         )
         await mp.close()
 
-        self.assertEqual(res["cleared_count"], 2)
-        self.assertEqual(deleted, [(11, False, False), (12, False, False)])
+        self.assertEqual(res["cleared_count"], 0)
+        self.assertEqual(deleted, [])
+        mp.get_all_transfer_history_for_title = AsyncMock(return_value=[
+            {"id": 15, "tmdbid": 888, "seasons": "S01", "episodes": "E02", "status": False},
+            {"id": 16, "tmdbid": 888, "seasons": "S01", "episodes": "E01-E02", "status": False},
+            {"id": 17, "tmdbid": 888, "seasons": "S01", "episodes": "E02", "status": True},
+        ])
+        result = await mp.clear_transfer_history_for_episodes(title="English Title", season=1,
+                                                               episodes=[2], tmdb_id=888)
+        self.assertEqual(result["cleared_count"], 1)
+        self.assertEqual(deleted, [(15, False, False)])
 
     def test_03_frontend_ux_button_order_progress_and_rename(self) -> None:
         html = Path("frontend/index.html").read_text(encoding="utf-8")

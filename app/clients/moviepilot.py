@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.config import get_settings
+from app.core.video_guard import refuse
 
 log = logging.getLogger("mediaflow.moviepilot")
 
@@ -302,6 +303,8 @@ class MoviePilotClient:
         return self._read_list_response(res, "订阅")
 
     async def delete_subscription(self, sub_id: int) -> dict:
+        if not get_settings().automation_preserve_subscriptions:
+            refuse("未验证保留下载数据的退订")
         res = await self._delete(f"/api/v1/subscribe/{sub_id}")
         if isinstance(res, dict) and res.get("success") is False:
             raise RuntimeError(res.get("message") or "MoviePilot 退订业务处理失败")
@@ -552,7 +555,13 @@ class MoviePilotClient:
         非预览请求通过 URL Query 携带 `background=true` 投递至 MP 整理队列异步执行，
         避免大体积视频物理复制触发 60s HTTP 同步超时。
         """
-        is_preview = bool(payload.get("preview"))
+        is_preview = payload.get("preview") is True
+        if not is_preview:
+            if (payload.get("reorganize") is not False or payload.get("from_history") is not False
+                    or payload.get("transfer_type") not in ("copy", "link", "softlink")
+                    or any(payload.get(k) for k in ("force", "overwrite", "delete_src", "delete_dest", "logid"))):
+                refuse("整理可能移除原件")
+            await self.require_preservation()
         bg = False if is_preview else bool(payload.get("background", True))
         return await self._post(
             "/api/v1/transfer/manual",
@@ -621,9 +630,9 @@ class MoviePilotClient:
         self, record_id: int, delete_src: bool = False, delete_dest: bool = False
     ) -> bool:
         """从 MoviePilot 媒体整理历史中仅删除指定记录（严格默认不删源/目标文件）。"""
-        # 安全防御：强行限制 delete_src / delete_dest 必须为布尔，严防传错
-        del_src = bool(delete_src)
-        del_dst = bool(delete_dest)
+        if delete_src is not False or delete_dest is not False:
+            refuse("整理历史联动删除")
+        del_src = del_dst = False
         resp = await self._client.request(
             "DELETE",
             f"{self.origin}/api/v1/history/transfer",
@@ -723,7 +732,11 @@ class MoviePilotClient:
         Returns:
             {"cleared_count": int, "records": list[dict], "errors": list[str], "protected_count": int}
         """
-        target_eps = set(episodes) if episodes is not None else None
+        # 受保护的历史必须同时有唯一作品、季和明确集号。旧的整季调用不产生写入。
+        target_eps = set(episodes or [])
+        if not target_eps or not tmdb_id or not season:
+            return {"cleared_count": 0, "records": [], "errors": ["未确认作品、季或具体集号"], "protected_count": 0}
+        explicit_only = True
         conflicting = await self.find_transfer_history(
             title=title,
             season=season,
@@ -749,6 +762,11 @@ class MoviePilotClient:
         errors: list[str] = []
 
         for item in conflicting:
+            if (str(item.get("tmdbid") or item.get("tmdb_id")) != str(tmdb_id)
+                    or parse_season_str(item.get("seasons")) != {season}
+                    or item.get("status") is not False):
+                protected_count += 1
+                continue
             rec_id = item.get("id")
             if not rec_id:
                 continue
@@ -781,18 +799,28 @@ class MoviePilotClient:
         }
 
     async def manual_transfer(self, source_path: str, target_path: str | None = None, preview: bool = False) -> dict:
+        if preview is not True:
+            refuse("旧版非预览整理")
         payload: dict[str, Any] = {"in_path": source_path, "preview": preview}
         if target_path:
             payload["target"] = target_path
         return await self._post("/api/v1/transfer/manual", json=payload)
 
     # ── 下载 ──────────────────────────────────────────────
+    async def require_preservation(self) -> None:
+        if not get_settings().automation_preserve_downloads:
+            refuse("未验证下载卷保留能力")
+        policy = await self.get_transfer_overwrite_policy()
+        if policy.get("all_preserve") is not True:
+            refuse("未验证下载保留及整理不覆盖")
+
     async def submit_download(self, media_info: dict, torrent_info: dict) -> dict:
         if not has_valid_media_info(media_info):
             raise ValueError("候选资源缺少有效的影视元数据 (media_info 为空)，已拦截提交以防 MoviePilot 返回 500")
         if not has_valid_torrent_info(torrent_info):
             raise ValueError("候选资源缺少有效的种子信息 (torrent_info 为空)")
         body = {"media_in": media_info, "torrent_in": torrent_info, "downloader": None, "save_path": None}
+        await self.require_preservation()
         res = await self._post("/api/v1/download/", json=body)
         if isinstance(res, dict) and res.get("success") is False:
             raise RuntimeError(res.get("message") or "MoviePilot 下载提交失败")
@@ -826,6 +854,7 @@ class MoviePilotClient:
             body["media_source"] = str(media_source).strip()
         if media_id:
             body["media_id"] = str(media_id).strip()
+        await self.require_preservation()
         res = await self._post("/api/v1/download/add", json=body)
         if isinstance(res, dict) and res.get("success") is False:
             raise RuntimeError(res.get("message") or "MoviePilot 下载提交失败")
@@ -950,6 +979,11 @@ class MoviePilotClient:
             return {
                 "ok": True,
                 "tv_modes": unique_modes,
+                "all_preserve": bool(dirs) and all(
+                    isinstance(d, dict) and d.get("overwrite_mode") == "never"
+                    and d.get("transfer_type") in ("copy", "link", "softlink")
+                    for d in dirs
+                ),
                 "protects_existing": protects_existing,
                 "details": details,
                 "summary": f"TV目录覆盖策略={','.join(unique_modes) or '未知'}",

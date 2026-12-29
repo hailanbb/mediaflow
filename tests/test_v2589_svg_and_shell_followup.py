@@ -269,10 +269,10 @@ class TestV2589SvgScrapeAndShellFollowup(unittest.IsolatedAsyncioTestCase):
                     json={"season_record_ids": ["rec_unk"]},
                 )
             ).json()
-            self.assertTrue(clean_res["ok"], clean_res)
-            self.assertNotIn(src_show, disk.entries)
-            dst_root_names = {x["name"] for x in disk.entries[dst_show]}
-            self.assertIn("logo.svg", dst_root_names)
+            self.assertFalse(clean_res["ok"])
+            self.assertEqual(clean_res["code"], "VIDEO_PROTECTED")
+            self.assertIn(src_show, disk.entries)
+            self.assertIn("logo.svg", {x["name"] for x in disk.entries[src_show]})
 
 
 if __name__ == "__main__":

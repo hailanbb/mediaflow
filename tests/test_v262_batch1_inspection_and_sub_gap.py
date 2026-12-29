@@ -266,7 +266,7 @@ class TestV262Batch1InspectionAndSubGap(unittest.IsolatedAsyncioTestCase):
             {"id": 1, "title": "测试剧集", "tmdbid": 5566, "seasons": "S01", "episodes": "E01-E07", "dest": "/dst/1-7"},
             {"id": 2, "title": "测试剧集", "tmdbid": 5566, "seasons": "S01", "episodes": "E01", "dest": "/dst/1"},
             {"id": 3, "title": "测试剧集", "tmdbid": 5566, "seasons": "S01", "episodes": "", "dest": "/dst/season"},
-            {"id": 8, "title": "测试剧集", "tmdbid": 5566, "seasons": "S01", "episodes": "E08", "dest": "/dst/8"},
+            {"id": 8, "title": "测试剧集", "tmdbid": 5566, "seasons": "S01", "episodes": "E08", "status": False, "dest": "/dst/8"},
             {"id": 9, "title": "测试剧集", "tmdbid": 5566, "seasons": "S01", "episodes": "E09", "dest": "/dst/9"},
             {"id": 10, "title": "测试剧集", "tmdbid": 5566, "seasons": "S01", "episodes": "E10", "dest": "/dst/10"},
         ]

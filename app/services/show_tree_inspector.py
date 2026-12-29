@@ -69,7 +69,7 @@ MAX_ILLEGAL_SCAN_DEPTH = 3
 MAX_ILLEGAL_SCAN_ITEMS = 500
 MAX_SEASONS_PER_SHOW = 200
 SHOW_READ_CONCURRENCY = 2
-DEFAULT_MP_VERIFY_DELAYS: tuple[float, ...] = (5.0, 20.0, 60.0, 180.0)
+DEFAULT_MP_VERIFY_DELAYS: tuple[float, ...] = (0.0, 2.0, 5.0)
 
 # §8.1.1 两端对照用的 35 条规则标识
 RULE_TO_CD2SPECT: dict[str, str] = {
@@ -441,12 +441,11 @@ def _video_and_sidecar_snapshot(entries: list[dict[str, Any]]) -> dict[str, Any]
     """动作前/后严格比对快照：涵盖视频、字幕与所有已有配套文件。"""
     items = []
     for f in entries:
-        if f.get("isDirectory"):
-            continue
         state, sz = _entry_size_state(f)
         items.append({
             "name": str(f.get("name") or ""),
             "id": str(f.get("id") or ""),
+            "directory": bool(f.get("isDirectory")),
             "size_state": state,
             "size": sz,
             "modified": str(f.get("modified") or ""),
@@ -506,6 +505,8 @@ class ShowTreeInspectionReport:
     linked_source_path: str = ""
     linked_archive_path: str = ""
     source_refresh_candidates: list[dict[str, Any]] = field(default_factory=list)
+    inventories: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    diagnoses: dict[str, Any] = field(default_factory=dict)
     scrape_candidates: list[dict[str, Any]] = field(default_factory=list)
     inspected_at: str = field(default_factory=_fmt_utc)
 
@@ -761,6 +762,7 @@ async def inspect_show_tree(
 
     # 3. 有限父容器检查（仅直接子目录名称：获取稳定目录 ID + R-02 同容器重复 TMDB）
     sibling_dup_checked = False
+    self_entry = None
     parent_dir = posixpath.dirname(norm_show)
     if _is_within_managed_or_allowed(parent_dir, storage_zone, policy, settings):
         try:
@@ -831,6 +833,11 @@ async def inspect_show_tree(
         return report
 
     report.root_entries_hash = _entries_hash(root_entries)
+    report.inventories[norm_show] = root_entries
+    if root_tmdb_id and (not sibling_dup_checked or self_entry is None):
+        uncovered.append({"relative_path": ".", "reason": "parent_unverified"})
+    if expected_directory_id and not report.observed_directory_id:
+        uncovered.append({"relative_path": ".", "reason": "directory_id_unverified"})
 
     root_files = [e for e in root_entries if not e["isDirectory"]]
     root_dirs = [e for e in root_entries if e["isDirectory"]]
@@ -1216,6 +1223,7 @@ async def inspect_show_tree(
             })
             continue
 
+        report.inventories[s_path] = s_entries
         seasons_checked += 1
         s_files = [e for e in s_entries if not e["isDirectory"]]
         s_dirs = [e for e in s_entries if e["isDirectory"]]
@@ -1801,12 +1809,15 @@ async def inspect_show_tree(
                     diag = None
                     log.debug("整剧源端单季跨源富化跳过 [%s]: %s", s_path, type(exc).__name__)
 
-                if diag is not None:
+                if diag is None or getattr(insp_res, "root_read_failed", False) or getattr(insp_res, "failed_directories", None):
+                    uncovered.append({"relative_path": s_rel, "reason": "source_probe_incomplete"})
+                else:
+                    report.diagnoses[s_path] = diag
                     if diag.archive_target_path and not season_linked_archive:
                         season_linked_archive = normalize_dir_path(diag.archive_target_path)
                         if not report.linked_archive_path:
                             report.linked_archive_path = posixpath.dirname(season_linked_archive)
-                    if diag.tmdb_id and caller_tmdb_id and str(diag.tmdb_id) != str(caller_tmdb_id):
+                    if diag.tmdb_id and (caller_tmdb_id or root_tmdb_id) and str(diag.tmdb_id) != str(caller_tmdb_id or root_tmdb_id):
                         report.findings.append(FindingDraft(
                             scope_type=s_scope,
                             season_number=s_num,
@@ -1857,7 +1868,7 @@ async def inspect_show_tree(
                             object_key=s_rel,
                             evidence={"status": diag.status, "detail": diag.status_detail or "源端与归档库覆盖关系待核对"},
                         ))
-                    elif diag.status not in ("archive_ready", "airing"):
+                    elif diag.status not in ("archive_ready", "period_ready", "airing"):
                         if not any(f.target_path == s_path or f.relative_path == s_rel for f in report.findings[s_findings_start:]):
                             report.findings.append(FindingDraft(
                                 scope_type=s_scope,
@@ -1927,6 +1938,44 @@ async def inspect_show_tree(
     return report
 
 
+def compare_assets(pre, post, expected):
+    """即时和恢复验证使用相同证据。返回 发生替换、额外变化、匹配文件。"""
+    old = {it["name"].casefold(): it for it in pre["files"]}
+    cur = {it["name"].casefold(): it for it in post["files"]}
+    if len(old) != len(pre["files"]) or len(cur) != len(post["files"]):
+        return True, False, []
+    for name, item in old.items():
+        now = cur.get(name)
+        if not now or any(now.get(k) != v for k, v in item.items()
+                          if k in {"size_state", "size", "name", "modified", "directory", "id"}
+                          and not (k == "modified" and item.get("directory"))):
+            return True, False, []
+
+    def valid(cf):
+        entry = cur.get(cf) or {}
+        return not entry.get("directory") and entry.get("size_state") == "known" and (entry.get("size") or 0) > 0
+
+    added = set(cur) - set(old)
+    matched = []
+    allowed = set()
+    for filename in expected:
+        name = filename.casefold()
+        if name == "poster.jpg":
+            choices = sorted(x for x in added if _ROOT_POSTER_RE.fullmatch(x) and valid(x))
+            if choices:
+                matched.append(cur[choices[0]]["name"])
+                allowed.update(choices)
+        elif name in added and valid(name):
+            if name.endswith(".nfo") and name != "tvshow.nfo":
+                thumbs = {name[:-4] + "-thumb" + ext for ext in SHOW_TREE_IMAGE_EXTS}
+                allowed.update(thumbs)
+                if cur[name]["size"] < 1024 and not any(valid(x) for x in thumbs):
+                    continue
+            matched.append(cur[name]["name"])
+            allowed.add(name)
+    return False, bool(added - allowed), matched
+
+
 async def execute_controlled_show_tree_actions(
     *,
     issue_id: str,
@@ -1941,6 +1990,7 @@ async def execute_controlled_show_tree_actions(
     initial_source_snapshots: dict[str, Any],
     record_snapshot_fn: Any,
     find_latest_season_fn: Any,
+    can_write: Any = None,
     verify_delays: tuple[float, ...] = DEFAULT_MP_VERIFY_DELAYS,
 ) -> dict[str, Any]:
     """按 §8.2 / §8.3 门禁执行受控自动动作（默认全关直接返回零动作）。
@@ -1982,6 +2032,7 @@ async def execute_controlled_show_tree_actions(
     if (
         storage_zone == "source_root"
         and policy.allow_source_refresh
+        and not policy.auto_preserve_video
         and not report.findings
         and report.source_refresh_candidates
     ):
@@ -2008,6 +2059,8 @@ async def execute_controlled_show_tree_actions(
             return summary
 
         for cand in report.source_refresh_candidates:
+            if can_write and not await can_write():
+                break
             s_path = cand["season_path"]
             diag = cand["diag"]
             act_key = hashlib.sha256(
@@ -2108,238 +2161,129 @@ async def execute_controlled_show_tree_actions(
     if not zone_scrape_allowed or not report.scrape_candidates:
         return summary
 
-    # 门禁 2：只有除纯缺配套（R-17/R-18/R-20）外零其他问题时才允许补齐
-    pure_missing_codes = {"missing_root_nfo", "missing_root_poster", "missing_episode_nfo"}
-    blocking_other = [f for f in report.findings if f.problem_code not in pure_missing_codes]
-    if blocking_other:
-        summary["blocked_reasons"].append("存在非缺配套问题（如缺集/结构/冲突/疑似小NFO），暂缓自动补齐")
+    pure = {"missing_root_nfo", "missing_root_poster", "missing_episode_nfo"}
+    independent = {"missing_aired_episodes", "missing_leading_episodes", "duplicate_episode_versions"}
+    other = [f for f in report.findings if f.problem_code not in pure]
+    if mp is None or not policy.mp_path_mapping_verified or not policy.mp_non_overwrite_verified:
+        summary["blocked_reasons"].append("需验证 MoviePilot 路径映射与不覆盖能力")
         return summary
 
-    # 门禁 3 & 4：必须配置 MP 且已验证路径映射与非覆盖能力
-    if mp is None:
-        summary["blocked_reasons"].append("MoviePilot 未配置，无法执行元数据补齐")
-        return summary
-    if not policy.mp_path_mapping_verified or not policy.mp_non_overwrite_verified:
-        summary["blocked_reasons"].append("尚未完成 MP 路径映射验证与不覆盖既有资产确认，保持只读转工作台")
-        return summary
-
-    # 筛选按资产类别获授权的候选
-    asset_flags = {
-        "root_nfo": policy.allow_root_nfo_scrape,
-        "root_poster": policy.allow_root_poster_scrape,
-        "episode_nfo": policy.allow_episode_nfo_scrape,
-    }
-    eligible_cands = [c for c in report.scrape_candidates if asset_flags.get(c["asset_kind"], False)]
-    if not eligible_cands:
-        summary["blocked_reasons"].append("对应资产类别（剧根NFO/海报/单集NFO）未单独开启补齐授权")
-        return summary
-
-    # 逐项执行并做写前快照 + 写后只读复验（永不重复调用 MP）
-    for cand in eligible_cands:
-        dir_path = cand["dir_path"]
-        target_path = cand["target_path"]
-        mapped_mp_path = _map_cd2_to_mp_path(target_path, policy)
-        if not mapped_mp_path:
-            summary["blocked_reasons"].append(f"无法映射到已验证的 MP 路径: {target_path}")
+    flags = {"root_nfo": policy.allow_root_nfo_scrape, "root_poster": policy.allow_root_poster_scrape,
+             "episode_nfo": policy.allow_episode_nfo_scrape}
+    groups = {}
+    for cand in report.scrape_candidates:
+        groups.setdefault(cand["target_path"], []).append(cand)
+    # 单文件与其他季的独立缺集解耦。目录调用必须能覆盖整组授权。
+    for target, group in groups.items():
+        cand = group[0]
+        folder = cand["dir_path"]
+        is_root = folder == report.show_path
+        if not all(flags[c["asset_kind"]] for c in group):
+            summary["blocked_reasons"].append("补齐范围超出已授权的配套类型")
             continue
-
-        # 写前重读目录与剧根快照
-        try:
-            fresh_root = checked_listing(await cd2.list_files(report.show_path, force_refresh=True), report.show_path)
-            if _entries_hash(fresh_root) != report.root_entries_hash:
-                summary["blocked_reasons"].append("剧根成员已变化，中止补齐")
-                break
-            pre_entries = checked_listing(await cd2.list_files(dir_path, force_refresh=True), dir_path)
-        except Exception:
-            summary["blocked_reasons"].append(f"写前重读目录失败: {dir_path}")
+        if any(is_root or f.problem_code not in independent for f in other):
+            summary["blocked_reasons"].append("结构、身份或目录级影响仍待核实")
+            continue
+        mapped = _map_cd2_to_mp_path(target, policy)
+        if not mapped or not report.observed_directory_id:
+            summary["blocked_reasons"].append("未取得稳定目录身份或路径映射")
+            continue
+        if can_write and not await can_write():
+            summary["blocked_reasons"].append("任务或授权已变化，停止新写入")
             break
-
-        pre_snap = _video_and_sidecar_snapshot(pre_entries)
-        expected_files: list[str] = list(cand["expected_files"])
-        act_type = f"mp_scrape_{cand['asset_kind']}"
-        act_key = hashlib.sha256(
-            f"{issue_id}|{act_type}|{target_path}|{pre_snap['hash']}".encode("utf-8")
-        ).hexdigest()[:48]
-
-        async with db_session_factory() as db_a:
-            existing_act = await db_a.scalar(
-                select(ExternalIssueAction).where(ExternalIssueAction.action_key == act_key)
-            )
-            if existing_act is not None:
-                if existing_act.status in ("dispatching", "pending_verify", "uncertain"):
-                    summary["has_unverified_write"] = True
-                continue
-            act = ExternalIssueAction(
-                id=new_issue_action_id(),
-                issue_id=issue_id,
-                action_key=act_key,
-                action_type=act_type,
-                target_path=target_path,
-                status="dispatching",
-                expected_files_json=json.dumps(expected_files, ensure_ascii=False),
-                pre_snapshot_json=json.dumps(pre_snap, ensure_ascii=False),
-            )
-            db_a.add(act)
-            await db_a.commit()
-            act_id = act.id
-
-        # 仅调用 MP 一次；即使回包丢失或异常，仍进入只读复验而不重复调用 MP（T31）
-        mp_receipt: dict[str, Any] = {}
-        dispatch_err = ""
         try:
-            res = await mp.scrape_media_path(
-                mapped_mp_path,
-                storage=policy.mp_storage,
-                item_type=cand["item_type"],
-            )
-            mp_receipt = res if isinstance(res, dict) else {"raw_type": type(res).__name__}
-        except Exception as exc:
-            dispatch_err = f"{type(exc).__name__}"
-
-        async with db_session_factory() as db_u:
-            act_u = await db_u.get(ExternalIssueAction, act_id)
-            if act_u is not None:
-                act_u.status = "pending_verify"
-                act_u.receipt_json = json.dumps(mp_receipt, ensure_ascii=False)
-                if dispatch_err:
-                    act_u.error_message = f"MP 回包异常 ({dispatch_err})，已转实盘只读复验"
-                await db_u.commit()
-
-        # 只读复验：按计划间隔仅重读目录，校验预期新文件到位且既有文件 0 变更
-        verified_ok = False
-        mutation_detected = False
-        post_snap: dict[str, Any] = {}
-        delays_to_use = verify_delays if verify_delays else (0.0,)
-        pre_map = {it["name"].casefold(): it for it in pre_snap["files"]}
-        expected_cf = {fn.casefold() for fn in expected_files}
-
-        for idx, wait_s in enumerate(delays_to_use):
-            if idx > 0 and wait_s > 0:
-                await asyncio.sleep(wait_s)
+            parent = posixpath.dirname(report.show_path)
+            parents = checked_listing(await cd2.list_files(parent, force_refresh=True), parent)
+            ids = [str(e.get("id") or "") for e in parents if e["path"] == report.show_path and e["isDirectory"]]
+            if ids != [report.observed_directory_id]:
+                raise ValueError("directory_changed")
+            for path in dict.fromkeys([report.show_path, folder]):
+                entries = checked_listing(await cd2.list_files(path, force_refresh=True), path)
+                if _entries_hash(entries) != _entries_hash(report.inventories[path]):
+                    raise ValueError("inventory_changed")
+            pre = _video_and_sidecar_snapshot(entries)
+            if any(not it["id"] for it in pre["files"]):
+                raise ValueError("object_id_unknown")
+        except Exception:
+            summary["blocked_reasons"].append("写前清单或目录身份变化，等待重新核查")
+            break
+        expected = [name for c in group for name in c["expected_files"]]
+        action_type = "mp_scrape_" + cand["asset_kind"]
+        key = hashlib.sha256(f"{target}|{pre['hash']}|{expected}".encode()).hexdigest()
+        async with db_session_factory() as db:
+            from sqlalchemy.exc import IntegrityError
+            previous = await db.scalar(select(ExternalIssueAction).where(
+                ExternalIssueAction.target_path == target,
+                ExternalIssueAction.status.in_(("dispatching", "pending_verify", "uncertain"))))
+            if previous or await db.scalar(select(ExternalIssueAction).where(ExternalIssueAction.action_key == key)):
+                summary["blocked_reasons"].append("其他来源已有同一动作，等待核对")
+                summary["has_unverified_write"] = True
+                break
+            action_id = new_issue_action_id()
+            db.add(ExternalIssueAction(
+                id=action_id, issue_id=issue_id, action_key=key, action_type=action_type, target_path=target,
+                status="dispatching", expected_files_json=json.dumps(expected, ensure_ascii=False),
+                pre_snapshot_json=json.dumps(pre, ensure_ascii=False)))
             try:
-                post_entries = checked_listing(await cd2.list_files(dir_path, force_refresh=True), dir_path)
+                await db.commit()
+            except IntegrityError:
+                summary["has_unverified_write"] = True
+                break
+
+        failure = ""
+        if can_write and not await can_write():
+            async with db_session_factory() as db:
+                row = await db.get(ExternalIssueAction, action_id)
+                row.status, row.action_key = "blocked", action_id
+                await db.commit()
+            summary["blocked_reasons"].append("派发前任务已暂停或授权已变更")
+            break
+        try:
+            await mp.scrape_media_path(mapped, storage=policy.mp_storage, item_type=cand["item_type"])
+        except Exception as exc:
+            failure = type(exc).__name__
+        matched, post = [], {}
+        mutated = extra = False
+        for delay in verify_delays or (0,):
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                after = checked_listing(await cd2.list_files(folder, force_refresh=True), folder)
             except Exception:
                 continue
-            post_snap = _video_and_sidecar_snapshot(post_entries)
-            post_map = {it["name"].casefold(): it for it in post_snap["files"]}
-
-            # 严查既有视频、字幕和已有配套是否出现任何非预期篡改或删除（T31）
-            for orig_cf, orig_item in pre_map.items():
-                cur_item = post_map.get(orig_cf)
-                if cur_item is None:
-                    mutation_detected = True
-                    break
-                if (
-                    cur_item["size_state"] != orig_item["size_state"]
-                    or cur_item["size"] != orig_item["size"]
-                    or cur_item["modified"] != orig_item["modified"]
-                    or (orig_item["id"] and cur_item["id"] and cur_item["id"] != orig_item["id"])
-                ):
-                    mutation_detected = True
-                    break
-            if mutation_detected:
+            post = _video_and_sidecar_snapshot(after)
+            mutated, extra, matched = compare_assets(pre, post, expected)
+            if mutated or extra or len(matched) == len(expected):
                 break
-
-            # 检查预期缺失配套是否已全部真实出现且非零
-            if cand["asset_kind"] == "root_poster":
-                new_posters = [
-                    it for cf, it in post_map.items()
-                    if cf not in pre_map and _ROOT_POSTER_RE.match(it["name"])
-                    and it["size_state"] == "known" and (it["size"] or 0) > 0
-                ]
-                all_expected_ready = bool(new_posters)
-            else:
-                all_expected_ready = all(
-                    (it := post_map.get(cf)) is not None
-                    and it["size_state"] == "known"
-                    and (it["size"] or 0) > 0
-                    for cf in expected_cf
-                )
-            if all_expected_ready:
-                if cand["asset_kind"] == "episode_nfo":
-                    # 复算 R-34：若补齐产物为空壳小 NFO (<1024B 且无缩略图)，不得判自动补齐成功
-                    r34_suspect = False
-                    for cf in expected_cf:
-                        new_nfo = post_map.get(cf)
-                        if new_nfo and (new_nfo["size"] or 0) < 1024:
-                            nstem = posixpath.splitext(new_nfo["name"])[0]
-                            has_thumb = any(
-                                f"{nstem}-thumb{iext}".casefold() in post_map
-                                for iext in SHOW_TREE_IMAGE_EXTS
-                            )
-                            if not has_thumb:
-                                r34_suspect = True
-                                break
-                    if r34_suspect:
-                        continue
-                verified_ok = True
-                break
-
-        async with db_session_factory() as db_f:
-            act_f = await db_f.get(ExternalIssueAction, act_id)
-            if act_f is not None:
-                act_f.post_snapshot_json = json.dumps(post_snap, ensure_ascii=False)
-                if mutation_detected:
-                    act_f.status = "uncertain"
-                    act_f.error_message = "补齐后检测到既有视频或配套文件发生非预期变化，已停写并保留证据"
-                elif verified_ok:
-                    act_f.status = "verified"
-                    act_f.verified_at = datetime.now(timezone.utc)
-                else:
-                    act_f.status = "failed"
-                    act_f.error_message = "实盘复验未观察到预期缺失配套到位，未判成功"
-                await db_f.commit()
-
-        if mutation_detected:
-            summary["unexpected_mutation"] = True
+        ok = not mutated and len(matched) == len(expected)
+        status = "uncertain" if mutated else "verified" if ok else "pending_verify"
+        async with db_session_factory() as db:
+            row = await db.get(ExternalIssueAction, action_id)
+            if row.status == "dispatching":
+                row.status = status
+                row.post_snapshot_json = json.dumps(post, ensure_ascii=False)
+                row.error_message = failure
+                if ok:
+                    row.verified_at = datetime.now(timezone.utc)
+                await db.commit()
+        summary["actions_executed"].append(dict(action_id=action_id, action_type=action_type,
+                                               target_path=target, status=status, files=matched))
+        if not ok:
             summary["has_unverified_write"] = True
-            report.findings.append(FindingDraft(
-                scope_type="root" if cand["relative_path"] == "." else "season",
-                season_number=None,
-                relative_path=cand["relative_path"],
-                target_path=dir_path,
-                rule_code="R-31",
-                problem_code="unexpected_asset_mutation",
-                object_key=cand.get("object_key") or cand["relative_path"],
-                evidence={"action_id": act_id, "detail": "补刮后既有视频或已有配套发生变化，已停写并转人工核查"},
-            ))
-            summary["actions_executed"].append({
-                "action_id": act_id,
-                "action_type": act_type,
-                "target_path": target_path,
-                "status": "uncertain",
-            })
+            summary["blocked_reasons"].append("既有对象变化，已停写" if mutated else "未见有效配套，仅复验不重发")
+            if mutated:
+                summary["unexpected_mutation"] = True
+                report.findings.append(FindingDraft(
+                    scope_type="root" if is_root else "season", season_number=None,
+                    relative_path=cand["relative_path"], target_path=folder, rule_code="R-31",
+                    problem_code="unexpected_asset_mutation", object_key=cand.get("object_key", "."),
+                    evidence={"action_id": action_id, "detail": "已有文件身份或属性改变，已停写"}))
             break
-
-        if verified_ok:
-            summary["scraped_files"].extend(expected_files)
-            summary["actions_executed"].append({
-                "action_id": act_id,
-                "action_type": act_type,
-                "target_path": target_path,
-                "status": "verified",
-                "files": expected_files,
-            })
-            # 对应缺失明细标记为已验证解决
-            for fd in report.findings:
-                if (
-                    fd.rule_code == cand["rule_code"]
-                    and fd.relative_path == cand["relative_path"]
-                    and (
-                        cand["asset_kind"] != "episode_nfo"
-                        or fd.object_key == cand.get("object_key")
-                    )
-                ):
-                    fd.finding_status = "verified_resolved"
-        else:
-            summary["blocked_reasons"].append(f"复验未见预期文件到位: {', '.join(expected_files)}")
-            summary["actions_executed"].append({
-                "action_id": act_id,
-                "action_type": act_type,
-                "target_path": target_path,
-                "status": "failed",
-            })
-
+        report.inventories[folder] = after
+        summary["scraped_files"].extend(matched)
+        if extra:
+            summary["extra"] = True
+            break
     return summary
 
 

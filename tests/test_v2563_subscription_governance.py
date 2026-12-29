@@ -920,9 +920,11 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(plan["path"], src_season)
 
                 out = await execute(db, mp, disk, plan["operation_id"])
-                self.assertTrue(out["ok"])
+                self.assertEqual(out["code"], "VIDEO_PROTECTED")
+                disk.delete_file.assert_not_awaited()
+                safe_plan = await preview(db, mp, disk, 2558, False)
+                self.assertTrue((await execute(db, mp, disk, safe_plan["operation_id"]))["ok"])
                 mp.delete_subscription.assert_awaited_once_with(2558)
-                self.assertIn(vid_file["path"], [c.args[0] for c in disk.delete_file.await_args_list])
 
                 # 执行后快照立即移除 2558，list_subscriptions(cached_only=True) 不再返回它
                 after = await list_subscriptions(cached_only=True, db=db)
@@ -1033,14 +1035,9 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("彻底删除", plan["notice"])
 
                 out = await execute(db, mp, disk, plan["operation_id"])
-                self.assertTrue(out["ok"])
-                self.assertTrue(out.get("show_dir_deleted"))
-                self.assertIn("一并清理剧集空目录并刷新 CD2", out["message"])
-                # 校验删除序列：删文件 -> 删季目录 -> 删剧目录
-                self.assertIn(vid_file["path"], deleted_paths)
-                self.assertIn(nfo_file["path"], deleted_paths)
-                self.assertIn(src_season, deleted_paths)
-                self.assertIn(show_dir, deleted_paths)
+                self.assertEqual(out["code"], "VIDEO_PROTECTED")
+                self.assertEqual(deleted_paths, [])
+                mp.delete_subscription.assert_not_awaited()
 
     def test_15_frontend_tab_switch_performance_guards(self):
         html = (Path(__file__).resolve().parent.parent / "frontend" / "index.html").read_text(encoding="utf-8")
@@ -1096,6 +1093,8 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
         # 场景 A: 全季完结 cleanup_source=False -> 仅退订，绝不删源
         mp_safe = AsyncMock()
         mp_safe.list_subscriptions = AsyncMock(return_value=[sub_completed])
+        mp_safe.get_active_downloads.return_value = []
+        mp_safe.get_transfer_queue.return_value = []
         mp_safe.delete_subscription = AsyncMock(return_value={})
         mp_safe.close = AsyncMock()
         disk_safe = AsyncMock()
@@ -1169,15 +1168,9 @@ class TestV2563SubscriptionGovernance(unittest.IsolatedAsyncioTestCase):
                     ),
                     db=db,
                 )
-                self.assertTrue(res_clean.ok)
-                self.assertIn("批量退订+删源完成：成功退订 2 项", res_clean.message)
-                self.assertIn("彻底清理 1 个源季目录", res_clean.message)
-                self.assertIn("移除 1 个空剧集目录", res_clean.message)
-                self.assertIn("1 项源端原本无文件，已安全仅退订", res_clean.message)
-                self.assertIn(vid_file["path"], deleted_paths)
-                self.assertIn(nfo_file["path"], deleted_paths)
-                self.assertIn(src_season, deleted_paths)
-                self.assertIn(show_dir, deleted_paths)
+                self.assertFalse(res_clean.ok)
+                self.assertIn("视频保护", res_clean.message)
+                self.assertEqual(deleted_paths, [])
 
     async def test_17_cd2_zero_episode_label_and_path_display(self):
         from datetime import datetime

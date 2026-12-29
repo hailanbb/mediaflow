@@ -20,6 +20,7 @@ _TMP_DATA_DIR = tempfile.mkdtemp(prefix="identity-map-")
 atexit.register(lambda: shutil.rmtree(_TMP_DATA_DIR, ignore_errors=True))
 os.environ.update(
     MF_DATA_DIR=_TMP_DATA_DIR,
+    MF_NEODB_ENABLED="false",  # 此组验证 TMDB 单源 TBA，隔离其他元数据源
     MF_SOURCE_ROOT="/qa/src",
     MF_ARCHIVE_ROOT="/qa/dst",
     MF_AUTH_TOKEN="fixture",
@@ -447,7 +448,7 @@ class IdentityAndMappingAcceptanceTests(unittest.IsolatedAsyncioTestCase):
         # 已阻断的季不分配计划；直接执行不得发生任何归档或清理。
         for route in ("execute", "clean"):
             result = await self.http.post("/api/archive/" + route, json={"season_record_ids":["rec_k_s6"]})
-            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.status_code, 409 if route == "clean" else 200, result.text)
             self.assertFalse(result.json()["ok"])
         r_dl = await self.http.post("/api/moviepilot/download-gap-fill", json={"season_record_ids": ["rec_k_s6"]})
         self.assertEqual(r_dl.status_code, 200, r_dl.text)

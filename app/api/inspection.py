@@ -28,7 +28,7 @@ _RUN_TASK_LOCK = TASK_CONFIG_CRITICAL_LOCK
 
 
 @router.post("/{task_id}/run", response_model=StatusResponse)
-async def run_inspection(task_id: str, db: AsyncSession = Depends(get_db)) -> StatusResponse:
+async def run_inspection(task_id: str, db: AsyncSession = Depends(get_db), inspect_only: bool = False) -> StatusResponse:
     """提交初检任务到后台执行（多子任务并发加速，实时反馈进度）。"""
     task = await db.get(Task, task_id)
     if not task:
@@ -49,6 +49,8 @@ async def run_inspection(task_id: str, db: AsyncSession = Depends(get_db)) -> St
         if task.status in ("running", "stopping") or prog.get("status") in ("running", "stopping"):
             return StatusResponse(ok=False, message="任务正在执行或保存中，请等待完成")
 
+        from app.services.automation_queue import disable_task
+        await disable_task(db, task_id)
         task.status = "running"
         await db.commit()
         TASK_CANCELLED.discard(task_id)
@@ -64,7 +66,7 @@ async def run_inspection(task_id: str, db: AsyncSession = Depends(get_db)) -> St
             "error": None,
         }
 
-        TASK_RUNNING_WORKERS[task_id] = asyncio.create_task(start_background_inspection(task_id))
+        TASK_RUNNING_WORKERS[task_id] = asyncio.create_task(start_background_inspection(task_id, inspect_only=True) if inspect_only else start_background_inspection(task_id))
     return StatusResponse(
         ok=True,
         message="初检任务已在后台启动，多协程并发加速分析中..."

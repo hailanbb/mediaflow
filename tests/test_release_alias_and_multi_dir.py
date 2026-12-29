@@ -657,7 +657,7 @@ class ReleaseAliasAndMultiDirTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(cd2.move_calls, [])
 
                 r_red = await client.post("/api/archive/clean-source-redundant", json={"season_record_ids": [rec_700004_id]}, headers=headers)
-                self.assertEqual(r_red.status_code, 200)
+                self.assertEqual(r_red.status_code, 409)
                 self.assertFalse(r_red.json()["ok"])
                 self.assertEqual(cd2.delete_calls, [])
 
@@ -677,16 +677,12 @@ class ReleaseAliasAndMultiDirTests(unittest.IsolatedAsyncioTestCase):
                 # 场景 6a: 网盘突然出现第 3 个同 ID 目录 -> 执行清理时实时检测到漂移并自动失效原确认，安全拦截！
                 tree[dst_cat].append(_dir("第三别名B2 [tmdbid=700004]", dst_cat))
                 r_red2 = await client.post("/api/archive/clean-source-redundant", json={"season_record_ids": [rec_700004_id]}, headers=headers)
-                self.assertEqual(r_red2.status_code, 200)
+                self.assertEqual(r_red2.status_code, 409)
                 self.assertFalse(r_red2.json()["ok"])
                 self.assertEqual(cd2.delete_calls, [])
 
-                async with async_session() as db:
-                    g_reloaded = await db.get(DirectoryGroup, grp_700004_id)
-                    self.assertEqual(g_reloaded.status, "pending_confirm")
-                    self.assertTrue(g_reloaded.invalidated_reason)
-
-                # 恢复双目录并再次确认后，真实清理冗余即可放行并仍执行文件级覆盖核查
+                self.assertEqual(r_red2.json()["code"], "VIDEO_PROTECTED")
+                # 已确认的目录也没有物理删源例外。
                 tree[dst_cat] = [d for d in tree[dst_cat] if "第三别名" not in d["name"]]
                 r_conf2 = await client.post(
                     f"/api/tasks/t-mdir/directory-groups/{grp_700004_id}/confirm",
@@ -695,10 +691,9 @@ class ReleaseAliasAndMultiDirTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r_conf2.status_code, 200)
                 r_red3 = await client.post("/api/archive/clean-source-redundant", json={"season_record_ids": [rec_700004_id]}, headers=headers)
-                self.assertEqual(r_red3.status_code, 200)
-                self.assertTrue(r_red3.json()["ok"], r_red3.json())
-                expected_root = f"{src_cat}/旧名目录A (2025) [tmdbid=700004]"
-                self.assertEqual(cd2.delete_calls, [expected_root + "/Season 1", expected_root])
+                self.assertEqual(r_red3.status_code, 409)
+                self.assertEqual(r_red3.json()["code"], "VIDEO_PROTECTED")
+                self.assertEqual(cd2.delete_calls, [])
 
     async def test_zero_video_shell_checks_emby_and_promotes_to_download_needed(self):
         """0 视频仅剩 NFO 且归档无片时：Emby 无集直接进 download_needed；Emby 已有或查询失败则留 archive_check。"""
@@ -952,8 +947,8 @@ class ReleaseAliasAndMultiDirTests(unittest.IsolatedAsyncioTestCase):
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
                 # 1) 未确认目标 -> 400
                 r1 = await client.post(f"/api/tasks/t-clean-season/directory-groups/{grp_id}/clean-source-season", json={"season_record_id": rec_id}, headers=headers)
-                self.assertEqual(r1.status_code, 400)
-                self.assertIn("尚未确认", r1.text)
+                self.assertEqual(r1.status_code, 409)
+                self.assertEqual(r1.json()["code"], "VIDEO_PROTECTED")
 
                 # 用户确认归档目标为 show_dst
                 r_conf = await client.post(
@@ -963,23 +958,15 @@ class ReleaseAliasAndMultiDirTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertEqual(r_conf.status_code, 200)
 
-                # 2) 归档目标单独全季齐全 (E01, E02 共 2 集 == total 2 集) 且完全覆盖源端 (E01 in target) -> 成功执行清理与字幕迁移
+                # 归档覆盖不能成为清源理由，字幕与视频均保留。
                 r2 = await client.post(f"/api/tasks/t-clean-season/directory-groups/{grp_id}/clean-source-season", json={"season_record_id": rec_id}, headers=headers)
-                self.assertEqual(r2.status_code, 200, r2.text)
-                self.assertTrue(r2.json()["success"])
-                # 独有字幕应被迁移至目标目录
-                self.assertEqual(len(cd2.move_calls), 1)
-                self.assertEqual(cd2.move_calls[0][1], s1_dst)
-                # 源端单季目录被安全删除
-                self.assertEqual(cd2.delete_calls, [s1_src1, show_src1])
-                self.assertIn(s1_dst, cd2.tree)
-                self.assertIn(s1_src2, cd2.tree)
-
-                # 验证记录状态变为 cleaned_redundant
+                self.assertEqual(r2.status_code, 409, r2.text)
+                self.assertEqual(cd2.move_calls, [])
+                self.assertEqual(cd2.delete_calls, [])
+                self.assertIn(s1_src1, cd2.tree)
                 async with async_session() as db:
                     rec_after = await db.get(SeasonRecord, rec_id)
-                    self.assertEqual(rec_after.status, "cleaned_redundant")
-                    self.assertTrue(json.loads(rec_after.evidence_json)["source_season_cleanup"]["verified"])
+                    self.assertNotEqual(rec_after.status, "cleaned_redundant")
 
     async def test_stop_returns_while_inspection_holds_database_writer(self):
         import asyncio

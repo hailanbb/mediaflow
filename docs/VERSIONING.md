@@ -1,5 +1,12 @@
 # MediaFlow 版本管理
 
+## v2.6.50 智能处理与视频保护（2026-12-30）
+
+- 手动初检和 cd2spect 整剧工单共用核查、受控执行和复验。新增智能处理面板、持久队列、逐对象清单、暂停恢复和原件变化告警。
+- 保留全部视频版本。禁用 CD2 路径删除、无法证明安全的移动与改名、退订联动删源和整理历史联动删文件。旧版清理操作可能直接返回保护提示。
+- 支持同版配套恢复、合并剧根补刮、已播集补缺、逐集预算与在途对账、受保护的复制归档。补缺提交不清空整季历史。
+- 升级前请看[智能处理指南](AUTOMATION.md)，尤其是下载器保留、整理策略、挂载和原有只读 Key 的适用边界。
+
 ## v2.6.49 反向代理与非标准端口同源 CSRF 兼容修复及 CORS 收紧（2026-12-29）
 
 - **修复经 HTTPS/HTTP 反向代理与非标准端口访问时首次设密/登录/写接口误报「跨站请求来源校验失败」（`app/services/admin_auth_service.py`、`app/api/auth.py`、`app/config.py`、`.env.example`）**　重构 `check_request_csrf_origin()` 校验逻辑：优先采用浏览器内核强制发送、不可由脚本伪造的 Fetch Metadata `Sec-Fetch-Site` 头（`same-origin` / `none` 直接放行，`cross-site` / `same-site` 与 `Origin: null` 严格拦截），彻底兼容各类反向代理（Nginx / Lucky / NPM / 群晖 / 飞牛 / Caddy）改写上游 `Host` 或丢失非标准端口（如 `:8920`）的访问场景；无 `Sec-Fetch-Site` 的明文 HTTP 场景按规范化纯主机名比对 `Host`、`X-Forwarded-Host`、`X-Original-Host`、`X-Host` 及 RFC 7239 `Forwarded` (`host=...`)，支持端口映射与 IPv6；同步扩展 HTTPS 判定（`X-Forwarded-Proto` / `Forwarded: proto=https` / `X-Forwarded-Ssl` / `X-Url-Scheme`）确保 `Secure` Cookie 正确下发，新增可选兜底白名单 `MF_TRUSTED_ORIGINS` 与脱敏诊断日志。

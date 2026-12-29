@@ -3907,7 +3907,11 @@ async def _run_season_recheck_job(job_id: str, *, session_factory=None) -> None:
                     rec.status_detail = diag.status_detail
                     rec.archive_target_path = diag.archive_target_path
                     rec.season_finished = diag.season_finished
-                    rec.evidence_json = json.dumps(diag.evidence or {}, ensure_ascii=False)
+                    previous_hold = _safe_json(rec.evidence_json, {}).get("hold_for_task")
+                    evidence = dict(diag.evidence or {})
+                    if previous_hold:
+                        evidence["hold_for_task"] = previous_hold
+                    rec.evidence_json = json.dumps(evidence, ensure_ascii=False)
                     rec.conflict_json = json.dumps(diag.conflict or {}, ensure_ascii=False)
                     rec.mapping_json = json.dumps(diag.mapping or {}, ensure_ascii=False)
                     rec.last_checked_at = now_dt
@@ -3915,6 +3919,11 @@ async def _run_season_recheck_job(job_id: str, *, session_factory=None) -> None:
                     await supersede_changed_identity_records(db_write, rec.task_id, rec.season_path, active_key, rec.id)
 
             summary = await refresh_task_summary(task_id, db_write)
+            from app.services.automation_queue import Work, local_id, enqueue
+            for rec in fresh_rows:
+                work = await db_write.get(Work, local_id(task_id, rec.show_path))
+                if rec.id in diags_by_id and work and work.status != "stopped":
+                    await enqueue(db_write, task_id, rec.show_path, wake=True)
             await db_write.commit()
             job["timings_ms"]["db_commit_ms"] = round((time.monotonic() - t0_commit) * 1000, 1)
 
