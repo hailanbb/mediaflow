@@ -1,5 +1,10 @@
 # MediaFlow 版本管理
 
+## v2.6.49 反向代理与非标准端口同源 CSRF 兼容修复及 CORS 收紧（2026-12-29）
+
+- **修复经 HTTPS/HTTP 反向代理与非标准端口访问时首次设密/登录/写接口误报「跨站请求来源校验失败」（`app/services/admin_auth_service.py`、`app/api/auth.py`、`app/config.py`、`.env.example`）**　重构 `check_request_csrf_origin()` 校验逻辑：优先采用浏览器内核强制发送、不可由脚本伪造的 Fetch Metadata `Sec-Fetch-Site` 头（`same-origin` / `none` 直接放行，`cross-site` / `same-site` 与 `Origin: null` 严格拦截），彻底兼容各类反向代理（Nginx / Lucky / NPM / 群晖 / 飞牛 / Caddy）改写上游 `Host` 或丢失非标准端口（如 `:8920`）的访问场景；无 `Sec-Fetch-Site` 的明文 HTTP 场景按规范化纯主机名比对 `Host`、`X-Forwarded-Host`、`X-Original-Host`、`X-Host` 及 RFC 7239 `Forwarded` (`host=...`)，支持端口映射与 IPv6；同步扩展 HTTPS 判定（`X-Forwarded-Proto` / `Forwarded: proto=https` / `X-Forwarded-Ssl` / `X-Url-Scheme`）确保 `Secure` Cookie 正确下发，新增可选兜底白名单 `MF_TRUSTED_ORIGINS` 与脱敏诊断日志。
+- **收紧根应用 CORS 边界并补充全场景离线验收（`app/main.py`、`tests/test_v2648_admin_auth.py`）**　移除根应用对任意外部域开放的通配 `CORSMiddleware(*)`（仅在显式配置 `MF_TRUSTED_ORIGINS` 时限域放行），消除跨站预检探测及伪造代理头隐患；新增 `test_06_reverse_proxy_nonstandard_port_csrf_and_cors_hardening` 专项用例并通过全量 110 套离线回归测试。
+
 ## v2.6.48 单管理员 (admin) 登录改密与 Open API I02 批量工单结构化校验全量汇总（2026-12-29）
 
 - **Open API v1 · I02 批量工单方案 B：向后兼容扩展 `error.details[]` 与只读预校验全量收集（`app/schemas/open_v1.py`、`app/core/open_api_auth.py`、`app/api/open_v1.py`、`app/services/open_issue_service.py`、`tests/test_v2648_i02_batch_validation.py`）**　在 `OpenApiErrorDetail` 保留原有 `field`/`reason` 基础上向后兼容新增可选字段 `index`（items 原始 0 起始下标）、`code`（条目级机器错误码）与 `external_issue_id`（仅原始输入存在且合法有效时脱敏返回，未设置时省略）。同步升级 `422 RequestValidationError` 处理器与业务受理三段式架构（**只读预校验 → 统一错误汇总 → `BEGIN IMMEDIATE` 并发复验与原子登记**）：单次请求一次性收集全部可独立判断的业务坏项（覆盖 400/403/404/409、单条目多字段错误、整剧模式已落库及同批内重复 `external_issue_id` 异参冲突），顶层 HTTP 状态与 `error.code` 沿用数组顺序首个业务错误；批次级幂等冲突、空白 `Idempotency-Key`、401/403 鉴权与 `items` 空数组等全局错误绝不伪造下标；全程保留整批原子回滚（存在坏项时零工单/零别名/零任务/零回执落盘）。同步交付 [开放 API 需求与交互方案（v2.6.48）](requirements/MediaFlow外部系统开放API需求与交互方案-v2.6.48.md)。

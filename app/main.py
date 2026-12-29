@@ -248,14 +248,20 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# ── CORS（同源 Web 会话使用 Cookie，禁止向任意跨站域反射 Allow-Credentials）────
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# ── CORS（同源 Web 会话使用 Cookie，默认不向任意跨站域反射通配 CORS；仅当显式配置 MF_TRUSTED_ORIGINS 时限域放行）────
+_cors_origins = [
+    item.strip().rstrip("/")
+    for item in str(getattr(settings, "trusted_origins", "") or "").split(",")
+    if item.strip().startswith(("http://", "https://")) and item.strip() != "*"
+]
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "Authorization"],
+    )
 
 
 # ── 内部管理员鉴权中间件与开放 API 边界隔离 ─────────────────────

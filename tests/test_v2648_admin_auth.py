@@ -66,6 +66,7 @@ class TestV2648AdminAuth(unittest.IsolatedAsyncioTestCase):
             keys_file.unlink()
         os.environ["MF_WEB_AUTH_ENABLED"] = "true"
         os.environ["MF_AUTH_TOKEN"] = ""
+        os.environ["MF_TRUSTED_ORIGINS"] = ""
         get_settings.cache_clear()
         invalidate_admin_auth_cache()
         reset_login_rate_limits()
@@ -77,7 +78,7 @@ class TestV2648AdminAuth(unittest.IsolatedAsyncioTestCase):
 
     async def test_01_uninitialized_gate_public_assets_and_bypass_defenses(self) -> None:
         """首次未设密时：公开资源与图标可读，内部业务接口 401，版本接口脱敏 CD2 地址，静态后缀绕过拦截。"""
-        self.assertEqual(VERSION, "2.6.48")
+        self.assertEqual(VERSION, "2.6.49")
         async with self._client() as http:
             # 1. 首页、图标、就绪探针与认证状态均免登录可访问
             for pub_path in (
@@ -96,7 +97,7 @@ class TestV2648AdminAuth(unittest.IsolatedAsyncioTestCase):
             r_ver = await http.get("/api/system/version")
             self.assertEqual(r_ver.status_code, 200)
             ver_body = r_ver.json()
-            self.assertEqual(ver_body["version"], "2.6.48")
+            self.assertEqual(ver_body["version"], "2.6.49")
             self.assertEqual(ver_body["cd2_url"], "")
             self.assertEqual(ver_body["cd2_web_url"], "")
 
@@ -377,7 +378,7 @@ class TestV2648AdminAuth(unittest.IsolatedAsyncioTestCase):
                 headers={"Authorization": f"Bearer {open_secret}"},
             )
             self.assertEqual(r_open_ok.status_code, 200)
-            self.assertEqual(r_open_ok.json()["data"]["version"], "2.6.48")
+            self.assertEqual(r_open_ok.json()["data"]["version"], "2.6.49")
 
             r_open_to_internal = await ext_client.get(
                 "/api/tasks/",
@@ -431,6 +432,164 @@ class TestV2648AdminAuth(unittest.IsolatedAsyncioTestCase):
                 headers={"Authorization": "Bearer script-bearer-token-2648"},
             )
             self.assertEqual(r_bearer.status_code, 200)
+
+    async def test_06_reverse_proxy_nonstandard_port_csrf_and_cors_hardening(self) -> None:
+        """覆盖 HTTPS/HTTP 反向代理非标准端口、Host 改写、Forwarded 头、MF_TRUSTED_ORIGINS 与跨站防御边界。"""
+        # 1. HTTPS 非标准端口反代 + Host 被改写为内网地址（无 X-Forwarded-Host），浏览器发送 Sec-Fetch-Site: same-origin
+        async with self._client(ip="10.0.0.60") as https_proxy_setup:
+            r_setup = await https_proxy_setup.post(
+                "/api/auth/setup",
+                headers={
+                    "Host": "127.0.0.1:5216",
+                    "Origin": "https://mf.77582020.xyz:8920",
+                    "Referer": "https://mf.77582020.xyz:8920/",
+                    "Sec-Fetch-Site": "same-origin",
+                    "X-Forwarded-Proto": "https",
+                },
+                json={
+                    "username": "admin",
+                    "password": "ProxyAdmin#2026",
+                    "confirm_password": "ProxyAdmin#2026",
+                    "remember_me": False,
+                },
+            )
+            self.assertEqual(r_setup.status_code, 200, r_setup.text)
+            set_cookie_hdr = r_setup.headers.get("set-cookie", "")
+            self.assertIn("Secure", set_cookie_hdr)
+            session_cookie_val = r_setup.cookies.get(MF_SESSION_COOKIE)
+            self.assertTrue(session_cookie_val)
+
+            # 登录后继续经反代执行写操作（SSL 卸载后回源 HTTP，且 Host 丢弃 :8920 端口）
+            r_create_key = await https_proxy_setup.post(
+                "/api/system/settings/open-keys",
+                headers={
+                    "Host": "mf.77582020.xyz",
+                    "Origin": "https://mf.77582020.xyz:8920",
+                    "Sec-Fetch-Site": "same-origin",
+                    "Cookie": f"{MF_SESSION_COOKIE}={session_cookie_val}",
+                },
+                json={"name": "proxy-test-key", "scopes": ["read:all"]},
+            )
+            self.assertEqual(r_create_key.status_code, 201, r_create_key.text)
+
+        # 2. 明文 HTTP 非标准端口反代（无 Sec-Fetch-Site）：Nginx 丢端口 Host: $host 或端口映射 Host: domain:5216
+        async with self._client(ip="10.0.0.61") as http_proxy_client:
+            r_http_strip_port = await http_proxy_client.post(
+                "/api/auth/login",
+                headers={
+                    "Host": "mf.77582020.xyz",
+                    "Origin": "http://mf.77582020.xyz:8920",
+                },
+                json={"username": "admin", "password": "ProxyAdmin#2026"},
+            )
+            self.assertEqual(r_http_strip_port.status_code, 200, r_http_strip_port.text)
+
+            r_http_mapped_port = await http_proxy_client.post(
+                "/api/auth/logout",
+                headers={
+                    "Host": "mf.77582020.xyz:5216",
+                    "Origin": "http://mf.77582020.xyz:8920",
+                },
+                json={},
+            )
+            self.assertEqual(r_http_mapped_port.status_code, 200, r_http_mapped_port.text)
+
+        # 3. RFC 7239 Forwarded 头（含 proto=https 与引号包裹的 host:port）与 X-Original-Host / IPv6
+        async with self._client(ip="10.0.0.62") as fwd_client:
+            r_fwd = await fwd_client.post(
+                "/api/auth/login",
+                headers={
+                    "Host": "127.0.0.1:5216",
+                    "Forwarded": 'for=192.0.2.60;proto=https;host="mf.77582020.xyz:8920"',
+                    "Origin": "https://mf.77582020.xyz:8920",
+                },
+                json={"username": "admin", "password": "ProxyAdmin#2026"},
+            )
+            self.assertEqual(r_fwd.status_code, 200, r_fwd.text)
+            self.assertIn("Secure", r_fwd.headers.get("set-cookie", ""))
+
+            r_orig_host = await fwd_client.post(
+                "/api/auth/logout",
+                headers={
+                    "Host": "127.0.0.1:5216",
+                    "X-Original-Host": "proxy-alt.example.com",
+                    "Origin": "http://proxy-alt.example.com:8920",
+                },
+                json={},
+            )
+            self.assertEqual(r_orig_host.status_code, 200, r_orig_host.text)
+
+            r_ipv6 = await fwd_client.post(
+                "/api/auth/login",
+                headers={
+                    "Host": "[::1]:5216",
+                    "Origin": "http://[::1]:8920",
+                },
+                json={"username": "admin", "password": "ProxyAdmin#2026"},
+            )
+            self.assertEqual(r_ipv6.status_code, 200, r_ipv6.text)
+
+        # 4. 极端明文 HTTP（无 Sec-Fetch-Site，Host 被改写为 127.0.0.1 且无任何代理头）：默认拦截，配置 MF_TRUSTED_ORIGINS 后放行
+        async with self._client(ip="10.0.0.63") as strict_client:
+            r_blocked = await strict_client.post(
+                "/api/auth/login",
+                headers={
+                    "Host": "127.0.0.1:5216",
+                    "Origin": "http://mf.77582020.xyz:8920",
+                },
+                json={"username": "admin", "password": "ProxyAdmin#2026"},
+            )
+            self.assertEqual(r_blocked.status_code, 403)
+
+            os.environ["MF_TRUSTED_ORIGINS"] = "http://mf.77582020.xyz:8920"
+            get_settings.cache_clear()
+            r_allowed = await strict_client.post(
+                "/api/auth/login",
+                headers={
+                    "Host": "127.0.0.1:5216",
+                    "Origin": "http://mf.77582020.xyz:8920",
+                },
+                json={"username": "admin", "password": "ProxyAdmin#2026"},
+            )
+            self.assertEqual(r_allowed.status_code, 200, r_allowed.text)
+
+            # 精确 Origin 白名单不放行同域其他端口
+            r_wrong_port = await strict_client.post(
+                "/api/auth/logout",
+                headers={
+                    "Host": "127.0.0.1:5216",
+                    "Origin": "http://mf.77582020.xyz:9999",
+                },
+                json={},
+            )
+            self.assertEqual(r_wrong_port.status_code, 403)
+
+        os.environ["MF_TRUSTED_ORIGINS"] = ""
+        get_settings.cache_clear()
+
+        # 5. 跨站攻击与伪装全拦截（same-site / cross-site / null origin / 子域伪装 / 后缀拼接 / userinfo / 无通配 CORS）
+        async with self._client(ip="10.0.0.64") as attack_client:
+            for hdrs in (
+                {"Host": "mf.77582020.xyz", "Origin": "https://mf.77582020.xyz:8920", "Sec-Fetch-Site": "cross-site"},
+                {"Host": "mf.77582020.xyz", "Origin": "https://other.77582020.xyz", "Sec-Fetch-Site": "same-site"},
+                {"Host": "mf.77582020.xyz", "Origin": "null", "Sec-Fetch-Site": "same-origin"},
+                {"Host": "mf.77582020.xyz", "Origin": "https://evil.77582020.xyz"},
+                {"Host": "mf.77582020.xyz", "Origin": "https://mf.77582020.xyz.evil.com"},
+                {"Host": "mf.77582020.xyz", "Origin": "http://mf.77582020.xyz@evil.com"},
+            ):
+                r_atk = await attack_client.post(
+                    "/api/auth/login",
+                    headers=hdrs,
+                    json={"username": "admin", "password": "ProxyAdmin#2026"},
+                )
+                self.assertEqual(r_atk.status_code, 403, f"恶意来源必须 403 拦截: {hdrs}")
+
+            # 确认默认不向任意外部 Origin 返回通配 Access-Control-Allow-Origin
+            r_cors = await attack_client.get(
+                "/api/auth/status",
+                headers={"Origin": "https://evil-attacker.example"},
+            )
+            self.assertNotIn("access-control-allow-origin", {k.lower() for k in r_cors.headers.keys()})
 
 
 if __name__ == "__main__":

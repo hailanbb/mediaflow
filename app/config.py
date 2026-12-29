@@ -13,7 +13,7 @@ from typing import Any, Callable
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.6.48"
+VERSION = "2.6.49"
 
 _log = logging.getLogger("mediaflow.config")
 
@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     auth_token: str | None = None
     # Web 管理员 (admin) 登录门禁开关；None 时生产环境默认开启，隔离离线单测 (MEDIAFLOW_ISOLATED_TEST=1) 默认关闭
     web_auth_enabled: bool | None = None
+    # 可选：额外受信任的反向代理访问来源（逗号分隔，支持完整 Origin 如 https://mf.example.com:8920 或域名 mf.example.com）
+    trusted_origins: str = ""
 
     # ── CloudDrive2 连接 ──────────────────────────────────
     # 使用 gRPC-Web + Token 认证（与现有 tv-workflow 一致）

@@ -114,7 +114,7 @@ class I02BatchValidationPlanBTests(unittest.IsolatedAsyncioTestCase):
         r = await self.http.get(f"{BASE}/openapi.json", headers={"X-API-Key": "readonly_key"})
         self.assertEqual(r.status_code, 200, r.text)
         schema = r.json()
-        self.assertEqual(schema["info"]["version"], "2.6.48")
+        self.assertEqual(schema["info"]["version"], "2.6.49")
         detail_schema = schema["components"]["schemas"]["OpenApiErrorDetail"]
         self.assertEqual(set(detail_schema.get("required") or []), {"field", "reason"})
         props = detail_schema["properties"]

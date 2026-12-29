@@ -662,45 +662,213 @@ async def revoke_session_token(
     return True
 
 
-def check_request_csrf_origin(request: Request) -> bool:
-    """对写操作校验同源请求头（防御跨站表单/脚本携带 Cookie 发起 CSRF）。"""
+def _extract_url_hostname(url_value: str) -> str:
+    """从完整 HTTP(S) URL 提取规范化纯主机名（小写、去末尾点号、IPv6 去方括号、忽略端口）。"""
+    raw = str(url_value or "").strip()
+    if not raw or raw.lower() == "null":
+        return ""
+    try:
+        parsed = urlparse(raw)
+        if (parsed.scheme or "").lower() not in ("http", "https"):
+            return ""
+        _ = parsed.port
+        return (parsed.hostname or "").strip().lower().rstrip(".")
+    except Exception:
+        return ""
+
+
+def _normalize_origin_key(url_value: str) -> str:
+    """将完整 HTTP(S) URL 规范化为 `scheme://host[:non_default_port]` 形式。"""
+    raw = str(url_value or "").strip()
+    if not raw or raw.lower() == "null":
+        return ""
+    try:
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in ("http", "https"):
+            return ""
+        hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+        if not hostname:
+            return ""
+        port = parsed.port
+    except Exception:
+        return ""
+    default_port = 443 if scheme == "https" else 80
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    if port is None or port == default_port:
+        return f"{scheme}://{host_part}"
+    return f"{scheme}://{host_part}:{port}"
+
+
+def _extract_host_header_hostname(raw_value: str) -> str:
+    """从 Host / X-Forwarded-Host / Forwarded host 等代理头提取规范化纯主机名。"""
+    val = str(raw_value or "").strip()
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        val = val[1:-1].strip()
+    if not val:
+        return ""
+    if "://" in val:
+        return _extract_url_hostname(val)
+    if any(ch.isspace() or ch in "/?#@\\" for ch in val):
+        return ""
+    try:
+        parsed = urlparse(f"http://{val}")
+        _ = parsed.port
+        return (parsed.hostname or "").strip().lower().rstrip(".")
+    except Exception:
+        return ""
+
+
+def _extract_forwarded_param(header_val: str, param_name: str) -> list[str]:
+    """解析 RFC 7239 `Forwarded` 请求头中的指定参数值列表（如 `host` / `proto`）。"""
+    target = param_name.strip().lower()
+    results: list[str] = []
+    if not header_val or not target:
+        return results
+    for segment in str(header_val).split(","):
+        for part in segment.split(";"):
+            if "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            if k.strip().lower() != target:
+                continue
+            val = v.strip()
+            if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+                val = val[1:-1].replace('\\"', '"').replace("\\\\", "\\").strip()
+            if val:
+                results.append(val)
+    return results
+
+
+def is_https_request(request: Request) -> bool:
+    """判定当前请求是否经由 HTTPS 访问（兼容直连与反代 X-Forwarded-Proto / Forwarded / X-Forwarded-Ssl / X-Url-Scheme）。"""
+    if (request.url.scheme or "").lower() == "https":
+        return True
+    xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if xf_proto == "https":
+        return True
+    if (request.headers.get("x-forwarded-ssl") or "").strip().lower() in ("on", "true", "1"):
+        return True
+    if (request.headers.get("x-url-scheme") or "").strip().lower() == "https":
+        return True
+    fwd_protos = _extract_forwarded_param(request.headers.get("forwarded") or "", "proto")
+    if fwd_protos and fwd_protos[0].lower() == "https":
+        return True
+    return False
+
+
+def _parse_trusted_origins(raw_trusted: str) -> tuple[set[str], set[str]]:
+    """解析 `MF_TRUSTED_ORIGINS`（逗号分隔），返回 `(精确 Origin 集合, 纯主机名集合)`。"""
+    exact_origins: set[str] = set()
+    hostnames: set[str] = set()
+    for item in str(raw_trusted or "").split(","):
+        entry = item.strip()
+        if not entry or entry == "*":
+            continue
+        if "://" in entry:
+            norm = _normalize_origin_key(entry)
+            if norm:
+                exact_origins.add(norm)
+        else:
+            h = _extract_host_header_hostname(entry)
+            if h:
+                hostnames.add(h)
+    return exact_origins, hostnames
+
+
+def _collect_allowed_csrf_hostnames(request: Request) -> set[str]:
+    """收集后端直连及标准反向代理头中声明的合法主机名集合。"""
+    allowed: set[str] = set()
+    for hdr_name in ("host", "x-forwarded-host", "x-original-host", "x-host"):
+        raw_hdr = request.headers.get(hdr_name) or ""
+        for part in raw_hdr.split(","):
+            h = _extract_host_header_hostname(part)
+            if h:
+                allowed.add(h)
+    for fwd_host in _extract_forwarded_param(request.headers.get("forwarded") or "", "host"):
+        h = _extract_host_header_hostname(fwd_host)
+        if h:
+            allowed.add(h)
+    url_host = (request.url.hostname or "").strip().lower().rstrip(".")
+    if url_host:
+        allowed.add(url_host)
+    return allowed
+
+
+def _log_csrf_reject(
+    request: Request,
+    *,
+    reason: str,
+    origin_hostname: str = "",
+    allowed_hostnames: set[str] | None = None,
+) -> None:
+    _log.warning(
+        "CSRF 来源校验未通过: reason=%s method=%s path=%s sec_fetch_site=%r origin=%r host=%r x_forwarded_host=%r forwarded=%r origin_host=%r allowed_hosts=%s",
+        reason,
+        request.method,
+        request.url.path,
+        request.headers.get("sec-fetch-site"),
+        request.headers.get("origin"),
+        request.headers.get("host"),
+        request.headers.get("x-forwarded-host"),
+        request.headers.get("forwarded"),
+        origin_hostname,
+        sorted(allowed_hostnames) if allowed_hostnames else [],
+    )
+
+
+def check_request_csrf_origin(request: Request, settings: Settings | None = None) -> bool:
+    """对写操作校验同源请求头（防御跨站表单/脚本携带 Cookie 发起 CSRF，兼容反代与非标准端口）。"""
     if request.method.upper() in ("GET", "HEAD", "OPTIONS"):
         return True
 
+    origin_raw = (request.headers.get("origin") or "").strip()
+    referer_raw = (request.headers.get("referer") or "").strip()
+    if origin_raw.lower() == "null":
+        _log_csrf_reject(request, reason="null_origin")
+        return False
+
+    cfg = settings or get_settings()
+    trusted_exact, trusted_hosts = _parse_trusted_origins(getattr(cfg, "trusted_origins", ""))
+    source_url = origin_raw or referer_raw
+    origin_key = _normalize_origin_key(source_url) if source_url else ""
+
     sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
-    if sec_fetch_site == "cross-site":
-        return False
-
-    origin = (request.headers.get("origin") or "").strip()
-    if not origin:
-        referer = (request.headers.get("referer") or "").strip()
-        if referer:
-            origin = referer
-    if not origin:
+    if sec_fetch_site in ("same-origin", "none"):
+        # Fetch Metadata 由浏览器内核强制生成（Forbidden Header），跨站网页与脚本无法伪造；
+        # 在 HTTPS 反向代理改写 Host 或丢弃非标准端口时，以浏览器原生同源声明为准。
         return True
-    if origin.lower() == "null":
+    if sec_fetch_site in ("cross-site", "same-site"):
+        if origin_key and origin_key in trusted_exact:
+            return True
+        _log_csrf_reject(request, reason=f"sec_fetch_site={sec_fetch_site}")
         return False
 
-    try:
-        parsed = urlparse(origin)
-        origin_host = (parsed.netloc or "").strip().lower()
-    except Exception:
-        return False
-    if not origin_host:
+    # 无 Sec-Fetch-Site 场景（明文 HTTP 局域网/DDNS、老旧浏览器或剥离该头的代理）：
+    if not source_url:
+        return True
+
+    origin_hostname = _extract_url_hostname(source_url)
+    if not origin_hostname:
+        _log_csrf_reject(request, reason="invalid_origin_url")
         return False
 
-    allowed_hosts: set[str] = set()
-    xf_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip().lower()
-    if xf_host:
-        allowed_hosts.add(xf_host)
-    raw_host = (request.headers.get("host") or "").strip().lower()
-    if raw_host:
-        allowed_hosts.add(raw_host)
-    url_netloc = (request.url.netloc or "").strip().lower()
-    if url_netloc:
-        allowed_hosts.add(url_netloc)
+    if origin_key and origin_key in trusted_exact:
+        return True
+    if origin_hostname in trusted_hosts:
+        return True
 
-    return origin_host in allowed_hosts
+    allowed_hostnames = _collect_allowed_csrf_hostnames(request)
+    if origin_hostname in allowed_hostnames:
+        return True
+
+    _log_csrf_reject(
+        request,
+        reason="origin_host_mismatch",
+        origin_hostname=origin_hostname,
+        allowed_hostnames=allowed_hostnames,
+    )
+    return False
 
 
 def resolve_request_admin_auth(
@@ -733,7 +901,7 @@ def resolve_request_admin_auth(
     if cookie_token:
         sess = verify_session_token(cookie_token, data_dir=cfg.data_dir)
         if sess is not None:
-            if not check_request_csrf_origin(request):
+            if not check_request_csrf_origin(request, cfg):
                 return {
                     "authenticated": False,
                     "method": "cookie_csrf_blocked",

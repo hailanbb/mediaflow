@@ -20,6 +20,7 @@ from app.services.admin_auth_service import (
     change_admin_password,
     check_request_csrf_origin,
     get_public_auth_metadata,
+    is_https_request,
     revoke_session_token,
     resolve_request_admin_auth,
     setup_initial_password,
@@ -64,13 +65,6 @@ def _client_ip(request: Request) -> str:
     return "unknown"
 
 
-def _is_https_request(request: Request) -> bool:
-    if request.url.scheme.lower() == "https":
-        return True
-    xf_proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    return xf_proto == "https"
-
-
 def _apply_session_cookie(
     response: JSONResponse,
     request: Request,
@@ -83,7 +77,7 @@ def _apply_session_cookie(
         max_age=max_age,
         httponly=True,
         samesite="lax",
-        secure=_is_https_request(request),
+        secure=is_https_request(request),
         path="/",
     )
 
@@ -93,7 +87,7 @@ def _clear_session_cookie(response: JSONResponse, request: Request) -> None:
         key=MF_SESSION_COOKIE,
         httponly=True,
         samesite="lax",
-        secure=_is_https_request(request),
+        secure=is_https_request(request),
         path="/",
     )
 
@@ -124,12 +118,12 @@ async def auth_status(request: Request) -> JSONResponse:
 @router.post("/setup")
 async def auth_setup(body: SetupPasswordRequest, request: Request) -> JSONResponse:
     """首次访问初始化 `admin` 登录密码（仅未初始化状态可执行一次，完成后自动登录）。"""
-    if not check_request_csrf_origin(request):
+    settings = get_settings()
+    if not check_request_csrf_origin(request, settings):
         raise HTTPException(status_code=403, detail="跨站请求来源校验失败")
     if str(body.username or "").strip() != ADMIN_USERNAME:
         raise HTTPException(status_code=400, detail="管理员用户名固定为 admin")
 
-    settings = get_settings()
     try:
         token, max_age, sess_meta = await setup_initial_password(
             body.password,
@@ -164,10 +158,10 @@ async def auth_setup(body: SetupPasswordRequest, request: Request) -> JSONRespon
 @router.post("/login")
 async def auth_login(body: LoginRequest, request: Request) -> JSONResponse:
     """`admin` 账号密码登录（默认保持 24 小时，勾选“记住我”保持 30 天）。"""
-    if not check_request_csrf_origin(request):
+    settings = get_settings()
+    if not check_request_csrf_origin(request, settings):
         raise HTTPException(status_code=403, detail="跨站请求来源校验失败")
 
-    settings = get_settings()
     client_ip = _client_ip(request)
     try:
         token, max_age, sess_meta = await authenticate_admin(
@@ -210,10 +204,10 @@ async def auth_login(body: LoginRequest, request: Request) -> JSONResponse:
 @router.post("/logout")
 async def auth_logout(request: Request) -> JSONResponse:
     """退出当前登录会话并吊销当前 Cookie 令牌。"""
-    if not check_request_csrf_origin(request):
+    settings = get_settings()
+    if not check_request_csrf_origin(request, settings):
         raise HTTPException(status_code=403, detail="跨站请求来源校验失败")
 
-    settings = get_settings()
     cookie_token = request.cookies.get(MF_SESSION_COOKIE)
     if cookie_token:
         await revoke_session_token(cookie_token, data_dir=settings.data_dir)
@@ -228,7 +222,7 @@ async def auth_change_password(body: ChangePasswordRequest, request: Request) ->
     """已登录管理员修改密码（验证当前密码，修改后所有其他设备会话立即失效，本机自动续期新会话）。"""
     settings = get_settings()
     auth_res = resolve_request_admin_auth(request, settings)
-    if auth_res.get("method") == "cookie_csrf_blocked" or not check_request_csrf_origin(request):
+    if auth_res.get("method") == "cookie_csrf_blocked" or not check_request_csrf_origin(request, settings):
         raise HTTPException(status_code=403, detail="跨站请求来源校验失败")
     if not auth_res.get("authenticated"):
         raise HTTPException(status_code=401, detail="未登录或会话已过期，请重新登录")

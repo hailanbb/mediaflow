@@ -11,6 +11,7 @@
 
 | 版本 | 取回依据 | 主仓定位 | 源码位置 | Docker 文件 |
 |---|---|---|---|---|
+| v2.6.49 | 标签 | [v2.6.49](https://github.com/hailanbb/mediaflow/tree/v2.6.49) | 根目录 | 有 |
 | v2.6.48 | 标签 | [v2.6.48](https://github.com/hailanbb/mediaflow/tree/v2.6.48) | 根目录 | 有 |
 | v2.6.47 | 标签 | [v2.6.47](https://github.com/hailanbb/mediaflow/tree/v2.6.47) | 根目录 | 有 |
 | v2.6.46 | 标签 | [v2.6.46](https://github.com/hailanbb/mediaflow/tree/v2.6.46) | 根目录 | 有 |
