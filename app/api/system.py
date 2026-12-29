@@ -95,14 +95,20 @@ async def readiness():
 
 
 @router.get("/version")
-async def app_version():
-    """不依赖外部健康探测的运行版本；首页与本接口共用唯一版本源（附带脱敏 CD2 接口与网页直达根地址）。"""
+async def app_version(request: Request):
+    """不依赖外部健康探测的运行版本；首页与本接口共用唯一版本源（已授权时附带脱敏 CD2 接口与网页直达根地址）。"""
+    from app.services.admin_auth_service import is_web_auth_enabled, resolve_request_admin_auth
+
     settings = get_settings()
+    auth_required = is_web_auth_enabled(settings) or bool(getattr(settings, "auth_token", None))
+    expose_urls = True
+    if auth_required:
+        expose_urls = bool(resolve_request_admin_auth(request, settings).get("authenticated"))
     return JSONResponse(
         {
             "version": VERSION,
-            "cd2_url": (getattr(settings, "cd2_url", "") or "").strip().rstrip("/"),
-            "cd2_web_url": (getattr(settings, "cd2_web_url", "") or "").strip().rstrip("/"),
+            "cd2_url": ((getattr(settings, "cd2_url", "") or "").strip().rstrip("/")) if expose_urls else "",
+            "cd2_web_url": ((getattr(settings, "cd2_web_url", "") or "").strip().rstrip("/")) if expose_urls else "",
         },
         headers={"Cache-Control": "no-store"},
     )

@@ -122,6 +122,16 @@ def _request_id_from(request: Request) -> str | None:
     return safe if safe.isascii() else None
 
 
+def _extract_valid_external_issue_id(raw_val: Any) -> str | None:
+    """仅当原始 external_issue_id 为合法非空字符串（长度 <= 128 且无控制字符）时返回脱敏值。"""
+    if not isinstance(raw_val, str) or len(raw_val) > 128:
+        return None
+    cleaned = raw_val.strip()
+    if not cleaned or any(ord(c) < 32 for c in cleaned):
+        return None
+    return scrub_sensitive_text(cleaned)
+
+
 def _dump_jsonable(val: Any) -> Any:
     if hasattr(val, "model_dump"):
         return val.model_dump(mode="json")
@@ -217,16 +227,45 @@ def create_open_v1_app() -> FastAPI:
     @open_app.exception_handler(RequestValidationError)
     async def _handle_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
         meta = build_open_meta(_request_id_from(request))
+        route_obj = request.scope.get("route")
+        route_path = getattr(route_obj, "path", None) if route_obj is not None else None
+        is_issue_batch = route_path == "/issues/batch" or request.url.path.rstrip("/").endswith("/issues/batch")
+        raw_items = exc.body.get("items") if (is_issue_batch and isinstance(exc.body, dict)) else None
+
         details: list[OpenApiErrorDetail] = []
         for err in exc.errors():
-            loc_parts = [str(p) for p in (err.get("loc") or ()) if p not in ("body", "query", "path", "header")]
+            raw_loc = tuple(err.get("loc") or ())
+            loc_parts = [str(p) for p in raw_loc if p not in ("body", "query", "path", "header")]
             if err.get("type") == "extra_forbidden":
                 loc_parts[-1:] = ["unknown_field"]
             field_name = scrub_sensitive_text(".".join(loc_parts)) or "request"
+
+            item_index: int | None = None
+            detail_code: str | None = None
+            ext_id: str | None = None
+            if (
+                is_issue_batch
+                and len(raw_loc) >= 3
+                and raw_loc[0] == "body"
+                and raw_loc[1] == "items"
+                and isinstance(raw_loc[2], int)
+                and not isinstance(raw_loc[2], bool)
+                and raw_loc[2] >= 0
+            ):
+                item_index = raw_loc[2]
+                detail_code = "VALIDATION_ERROR"
+                if isinstance(raw_items, list) and item_index < len(raw_items):
+                    raw_item = raw_items[item_index]
+                    if isinstance(raw_item, dict):
+                        ext_id = _extract_valid_external_issue_id(raw_item.get("external_issue_id"))
+
             details.append(
                 OpenApiErrorDetail(
                     field=field_name,
                     reason=scrub_sensitive_text(str(err.get("msg") or "invalid value")),
+                    index=item_index,
+                    code=detail_code,
+                    external_issue_id=ext_id,
                 )
             )
         env = ErrorEnvelope(
@@ -441,13 +480,13 @@ def create_open_v1_app() -> FastAPI:
         operation_id="createIssueBatch",
         tags=["Issues"],
         status_code=202,
-        summary="批量提交剧集目录异常工单（单批 1-20 条，异步串行处理）",
+        summary="批量提交剧集目录异常工单（单批 1-20 条，整批原子受理、一次性汇总条目级错误并异步串行处理）",
         response_model=DataEnvelope[IssueBatchAcceptedOut],
         responses={
-            404: {"model": ErrorEnvelope, "description": "目标未找到"},
+            404: {"model": ErrorEnvelope, "description": "存在未找到目标的条目（error.details 按下标汇总全部坏项）"},
             202: {"model": DataEnvelope[IssueBatchAcceptedOut], "description": "批量工单已受理入队"},
             **_COMMON_ERROR_RESPONSES,
-            409: {"model": ErrorEnvelope, "description": "目标多目录歧义或幂等键参数冲突"},
+            409: {"model": ErrorEnvelope, "description": "存在多目录歧义、外部单号冲突或批次幂等键参数冲突"},
         },
     )
     async def i02_create_issue_batch(

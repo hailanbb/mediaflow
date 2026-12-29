@@ -2,10 +2,11 @@
 
 from fastapi import APIRouter
 
-from app.api import archive, inspection, moviepilot, system, tasks
+from app.api import archive, auth, inspection, moviepilot, system, tasks
 
 api_router = APIRouter(prefix="/api")
 
+api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
 api_router.include_router(tasks.router, prefix="/tasks", tags=["tasks"])
 api_router.include_router(inspection.router, prefix="/inspect", tags=["inspection"])
 api_router.include_router(archive.router, prefix="/archive", tags=["archive"])

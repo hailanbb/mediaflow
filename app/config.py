@@ -13,7 +13,7 @@ from typing import Any, Callable
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-VERSION = "2.6.47"
+VERSION = "2.6.48"
 
 _log = logging.getLogger("mediaflow.config")
 
@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     port: int = 18080
     data_dir: str = "/app/data"
     auth_token: str | None = None
+    # Web 管理员 (admin) 登录门禁开关；None 时生产环境默认开启，隔离离线单测 (MEDIAFLOW_ISOLATED_TEST=1) 默认关闭
+    web_auth_enabled: bool | None = None
 
     # ── CloudDrive2 连接 ──────────────────────────────────
     # 使用 gRPC-Web + Token 认证（与现有 tv-workflow 一致）

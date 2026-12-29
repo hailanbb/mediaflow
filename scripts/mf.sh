@@ -288,7 +288,7 @@ MF_DATA_DIR=/app/data
 EOF
 
     if ! printf "%s\n" "$extra_lines" | grep -q '^MF_AUTH_TOKEN='; then
-        echo '# MF_AUTH_TOKEN=  # 注意：网页端无登录框，浏览器直接访问请保持注释留空；公网建议在 Nginx/Lucky 反代层加密码' >> "$ENV_FILE"
+        echo '# MF_AUTH_TOKEN=  # 可选：供脚本调用内部接口的 Bearer 令牌；网页端已内置 admin 登录，日常无需填写' >> "$ENV_FILE"
     fi
 
     cat >> "$ENV_FILE" << EOF
@@ -617,6 +617,82 @@ action_rollback() {
     docker compose up -d && wait_and_verify
 }
 
+# 在运行中或已停止的容器环境执行 admin_auth_service 运维命令
+run_admin_auth_cli() {
+    [ -f "$COMPOSE_FILE" ] || { err "尚未安装 MediaFlow，请先执行 [1]。"; return 1; }
+    cd "$BASE_DIR" || return 1
+    if docker compose ps --status running 2>/dev/null | grep -q mediaflow; then
+        docker compose exec -T mediaflow python -m app.services.admin_auth_service "$@"
+    else
+        docker compose run --rm --no-deps -T mediaflow python -m app.services.admin_auth_service "$@"
+    fi
+}
+
+action_reset_password() {
+    [ -f "$COMPOSE_FILE" ] || { err "尚未安装，请先执行 [1]。"; return 1; }
+    echo ""
+    echo -e "${BOLD}========== 管理员 (admin) 登录密码管理 ==========${NC}"
+    local st_json
+    st_json="$(run_admin_auth_cli status 2>/dev/null || true)"
+    if echo "$st_json" | grep -q '"initialized":[[:space:]]*true'; then
+        echo -e "  当前状态: ${GREEN}已设置登录密码${NC}（用户名固定为 ${BOLD}admin${NC}）"
+    elif [ -n "$st_json" ]; then
+        echo -e "  当前状态: ${YELLOW}待首次访问网页设置初始密码${NC}（用户名固定为 ${BOLD}admin${NC}）"
+    fi
+    echo ""
+    echo "  1. 直接设置新的 admin 登录密码（推荐，无需重启容器即刻生效，所有已登录设备自动下线）"
+    echo "  2. 重置回「首次打开网页引导设密」状态"
+    echo "  0. 取消并返回主菜单"
+    echo ""
+    local mode
+    read -r -p "请选择操作 [0-2，默认 1]: " mode
+    mode="${mode:-1}"
+    case "$mode" in
+        1)
+            local pwd1="" pwd2=""
+            read -r -s -p "请输入新的 admin 密码（6~128 位，输入时不回显）: " pwd1
+            echo ""
+            if [ "${#pwd1}" -lt 6 ] || [ "${#pwd1}" -gt 128 ]; then
+                err "密码长度需在 6~128 位之间，本次未修改。"
+                return 1
+            fi
+            read -r -s -p "请再次输入新的 admin 密码进行确认: " pwd2
+            echo ""
+            if [ "$pwd1" != "$pwd2" ]; then
+                err "两次输入的密码不一致，本次未修改。"
+                return 1
+            fi
+            if printf '%s\n' "$pwd1" | run_admin_auth_cli set-password --stdin >/dev/null; then
+                ok "admin 登录密码已更新并立即生效（所有旧浏览器会话已自动失效）！"
+            else
+                err "重置密码失败，请确认当前版本支持 admin 登录功能（v2.6.48+）。"
+                return 1
+            fi
+            ;;
+        2)
+            warn "重置后，下次打开 MediaFlow 网页将进入「设置管理员初始密码」引导页。"
+            local cfm
+            read -r -p "确认重置为首次设密状态？[y/N]: " cfm
+            if [[ "${cfm:-N}" =~ ^[Yy]$ ]]; then
+                if run_admin_auth_cli reset-to-setup >/dev/null; then
+                    ok "已重置为首次访问设密状态，请尽快打开网页设置新密码。"
+                else
+                    err "重置失败，请检查容器镜像版本。"
+                    return 1
+                fi
+            else
+                info "已取消重置。"
+            fi
+            ;;
+        0)
+            info "已取消。"
+            ;;
+        *)
+            warn "无效选项。"
+            ;;
+    esac
+}
+
 action_status() {
     local port lan_ip
     port="$(get_port)"
@@ -639,13 +715,23 @@ action_status() {
         echo -e "  接口状态: ${GREEN}🟢 正常${NC}"
         echo -e "  运行版本: ${GREEN}${ver_json}${NC}"
         echo -e "  访问地址: ${CYAN}http://${lan_ip}:${port}${NC}"
-        info "正在检测外部通道（CD2 / MP / TMDB / 豆瓣 / NeoDB，最多等 8 秒）..."
-        local health_json
-        health_json="$(curl -sf --connect-timeout 2 --max-time 8 "http://127.0.0.1:${port}/api/system/health" 2>/dev/null || true)"
-        if [ -n "$health_json" ]; then
-            echo "  外部通道: ${health_json}"
+        local auth_st_json
+        auth_st_json="$(curl -sf --connect-timeout 1 --max-time 2 "http://127.0.0.1:${port}/api/auth/status" 2>/dev/null || true)"
+        if echo "$auth_st_json" | grep -q '"initialized":[[:space:]]*true'; then
+            echo -e "  登录保护: ${GREEN}🔒 已启用（账号 admin · 已设密）${NC}"
+        elif echo "$auth_st_json" | grep -q '"initialized":[[:space:]]*false'; then
+            echo -e "  登录保护: ${YELLOW}🔑 待首次打开网页设置 admin 初始密码${NC}"
+        fi
+        local health_code
+        health_code="$(curl -s -o /dev/null -w "%{http_code}" --connect-timeout 2 --max-time 4 "http://127.0.0.1:${port}/api/system/health" 2>/dev/null || echo "000")"
+        if [ "$health_code" = "200" ]; then
+            local health_json
+            health_json="$(curl -sf --connect-timeout 2 --max-time 8 "http://127.0.0.1:${port}/api/system/health" 2>/dev/null || true)"
+            [ -n "$health_json" ] && echo "  外部通道: ${health_json}"
+        elif [ "$health_code" = "401" ]; then
+            echo "  外部通道: 已受 admin 登录保护，请登录网页后在顶栏或「系统配置」查看连通状态"
         else
-            warn "外部通道探测超时（可能是 CD2/MP 地址不可达或较慢，不影响打开网页）"
+            warn "外部通道探测不可用 (HTTP ${health_code})"
         fi
     else
         echo -e "  接口状态: ${RED}🔴 未运行或异常${NC}"
@@ -688,6 +774,7 @@ render_banner() {
     echo "   7. 💾 手动备份数据库"
     echo "   8. ⏪ 回滚到历史备份版本"
     echo "   9. 🔍 查看详细状态与访问地址"
+    echo "  10. 🔑 重置 admin 登录密码"
     echo "   0. 🚪 退出"
     echo -e "${CYAN}========================================================${NC}"
 }
@@ -699,7 +786,7 @@ main() {
     fi
     while true; do
         render_banner
-        read -r -p "请输入选项数字 [0-9]: " choice
+        read -r -p "请输入选项数字 [0-10]: " choice
         case "$choice" in
             1) action_install; pause_key ;;
             2) action_upgrade; pause_key ;;
@@ -710,8 +797,9 @@ main() {
             7) action_manual_backup; pause_key ;;
             8) action_rollback; pause_key ;;
             9) action_status; pause_key ;;
+            10) action_reset_password; pause_key ;;
             0) echo "再见！随时输入 mf 可再次打开面板。"; exit 0 ;;
-            *) warn "无效选项，请输入 0~9 之间的数字。"; sleep 1 ;;
+            *) warn "无效选项，请输入 0~10 之间的数字。"; sleep 1 ;;
         esac
     done
 }

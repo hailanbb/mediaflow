@@ -21,6 +21,9 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.48 Open API v1 I02 批量工单方案 B 结构化错误明细与只读预校验全量收集验收", "cmd": [sys.executable, "tests/test_v2648_i02_batch_validation.py"], "type": "python"},
+    {"name": "v2.6.48 单管理员(admin)登录、首次设密、24h/30d会话、改密与CLI热重置后端验收", "cmd": [sys.executable, "tests/test_v2648_admin_auth.py"], "type": "python"},
+    {"name": "v2.6.48 单管理员登录页、记住我、修改密码弹窗与会话过期拦截前端验收", "cmd": ["node", "tests/test_v2648_admin_auth_ui.js"], "type": "node"},
     {"name": "v2.6.47 整剧异常工单、cd2spect 兼容只读模式、逐文件 NFO、受控复验与重启恢复", "cmd": [sys.executable, "tests/test_v2647_show_tree_issues.py"], "type": "python"},
     {"name": "v2.6.47 整剧工单工作台、只读重查与开放 Key 工单策略前端验收", "cmd": ["node", "tests/test_v2647_show_tree_ui.js"], "type": "node"},
     {"name": "v2.6.46 网关契约、工单并发幂等、批次原子性与回调恢复", "cmd": [sys.executable, "tests/test_v2646_open_gateway.py"], "type": "python"},

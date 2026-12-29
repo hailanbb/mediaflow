@@ -248,25 +248,30 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# ── CORS（开发/外部访问需要）────────────────────────────
+# ── CORS（同源 Web 会话使用 Cookie，禁止向任意跨站域反射 Allow-Credentials）────
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-# ── 简易鉴权中间件与开放 API 边界隔离 ─────────────────────
+# ── 内部管理员鉴权中间件与开放 API 边界隔离 ─────────────────────
 @app.middleware("http")
 async def auth_middleware(request: Request, call_next):
     """内部路由鉴权与开放 API 边界隔离：
     1. /api/open/v1/* 交由独立挂载子应用执行路由级 Fail-Closed 多 Key + Scope 鉴权；
-    2. 内部路由若配置了 auth_token 则要求 Authorization: Bearer <auth_token>（开放 API Key 不可访问内部接口）；
-    3. 未配置 auth_token 时，内部管理路由不按来源 IP 拦截，支持局域网/容器/反代直接操作与签发开放 Key。
+    2. 内部路由默认启用单管理员 (admin) Web 会话 Cookie 鉴权（同时兼容 Authorization: Bearer <MF_AUTH_TOKEN>）；
+    3. 开放 API Key 不可访问内部接口，Web 会话 Cookie 不可访问开放 API 子应用。
     """
     import posixpath
+    from app.services.admin_auth_service import (
+        is_admin_initialized,
+        is_web_auth_enabled,
+        resolve_request_admin_auth,
+    )
 
     raw_path = request.url.path or "/"
     has_dotdot = ".." in raw_path.split("/")
@@ -275,8 +280,11 @@ async def auth_middleware(request: Request, call_next):
         return await call_next(request)
 
     cur_settings = get_settings()
-    is_public = (
-        raw_path in (
+    web_auth_on = is_web_auth_enabled(cur_settings)
+    auth_required = web_auth_on or bool(cur_settings.auth_token)
+
+    is_public = (not has_dotdot) and (
+        norm_path in (
             "/",
             "/index.html",
             "/favicon.ico",
@@ -290,17 +298,38 @@ async def auth_middleware(request: Request, call_next):
             "/manifest.json",
             "/api/system/version",
             "/api/system/ready",
+            "/api/auth/status",
+            "/api/auth/setup",
+            "/api/auth/login",
+            "/api/auth/logout",
         )
-        or raw_path.startswith(("/static/", "/docs", "/openapi.json", "/api/system/health"))
+        or norm_path.startswith("/static/")
+        or (not web_auth_on and norm_path.startswith(("/docs", "/openapi.json", "/api/system/health")))
         or (
-            not raw_path.startswith("/api/")
-            and raw_path.endswith((".html", ".css", ".js", ".ico", ".png", ".svg", ".woff", ".woff2", ".webmanifest"))
+            not norm_path.startswith("/api/")
+            and not norm_path.startswith("/docs")
+            and norm_path != "/openapi.json"
+            and norm_path.endswith((".html", ".css", ".js", ".ico", ".png", ".svg", ".woff", ".woff2", ".webmanifest"))
         )
     )
-    if not is_public and cur_settings.auth_token:
-        auth_header = request.headers.get("Authorization", "")
-        if auth_header != f"Bearer {cur_settings.auth_token}":
-            return JSONResponse(status_code=401, content={"detail": "未授权"})
+    if not is_public and auth_required:
+        auth_res = resolve_request_admin_auth(request, cur_settings)
+        if auth_res.get("method") == "cookie_csrf_blocked":
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "跨站请求来源校验失败"},
+                headers={"Cache-Control": "no-store"},
+            )
+        if not auth_res.get("authenticated"):
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "detail": "未授权，请先登录",
+                    "auth_required": True,
+                    "initialized": is_admin_initialized(cur_settings),
+                },
+                headers={"Cache-Control": "no-store"},
+            )
     return await call_next(request)
 
 

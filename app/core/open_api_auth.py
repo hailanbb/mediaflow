@@ -92,7 +92,7 @@ class OpenApiError(Exception):
         code: str,
         message: str,
         *,
-        details: list[dict[str, str]] | None = None,
+        details: list[dict[str, Any]] | None = None,
         headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)

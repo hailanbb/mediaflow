@@ -1437,12 +1437,365 @@
       outline: 2px solid #6366f1;
       outline-offset: 1px;
     }
+
+    /* ── v2.6.48 单管理员 (admin) 登录、首次设密与修改密码样式（Modern Web Guidance 规范） ── */
+    .visually-hidden:where(:not(:focus-within, :active)) {
+      position: absolute !important;
+      clip-path: inset(50%) !important;
+      overflow: hidden !important;
+      width: 1px !important;
+      height: 1px !important;
+      margin: -1px !important;
+      padding: 0 !important;
+      border: 0 !important;
+      white-space: nowrap !important;
+    }
+    dialog:modal {
+      overscroll-behavior: contain;
+    }
+    dialog::backdrop {
+      overflow: hidden;
+      overscroll-behavior: contain;
+    }
+    body.mf-auth-checking > header,
+    body.mf-auth-checking > #sidebarBackdrop,
+    body.mf-auth-checking > #mfWorkspaceRoot {
+      visibility: hidden;
+    }
+    body.mf-auth-locked > header,
+    body.mf-auth-locked > #sidebarBackdrop,
+    body.mf-auth-locked > #mfWorkspaceRoot {
+      display: none !important;
+    }
+    .mf-auth-screen {
+      min-height: 100dvh;
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 1.25rem;
+      box-sizing: border-box;
+      background:
+        radial-gradient(circle at 18% 18%, rgba(99, 102, 241, 0.10), transparent 45%),
+        radial-gradient(circle at 82% 82%, rgba(56, 189, 248, 0.08), transparent 45%);
+    }
+    .dark .mf-auth-screen {
+      background:
+        radial-gradient(circle at 18% 18%, rgba(99, 102, 241, 0.16), transparent 48%),
+        radial-gradient(circle at 82% 82%, rgba(14, 165, 233, 0.10), transparent 48%);
+    }
+    .mf-auth-screen[hidden] {
+      display: none !important;
+    }
+    .mf-auth-card {
+      width: min(26.5rem, 100%);
+      border-radius: 1.25rem;
+      padding: 1.75rem;
+      box-sizing: border-box;
+      position: relative;
+      overflow: hidden;
+    }
+    .mf-auth-card::before {
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 3px;
+      background: linear-gradient(90deg, #4f46e5, #6366f1, #0ea5e9);
+    }
+    .mf-auth-field {
+      display: flex;
+      flex-direction: column;
+      gap: 0.35rem;
+      margin-block-end: 1.05rem;
+    }
+    .mf-auth-label {
+      font-size: 0.8125rem;
+      font-weight: 600;
+      line-height: 1.4;
+      color: #1e293b;
+    }
+    .dark .mf-auth-label {
+      color: #e2e8f0;
+    }
+    .mf-auth-hint {
+      font-size: 0.75rem;
+      line-height: 1.45;
+      color: #64748b;
+    }
+    .dark .mf-auth-hint {
+      color: #94a3b8;
+    }
+    .mf-auth-input-wrap {
+      position: relative;
+      display: flex;
+      align-items: center;
+      width: 100%;
+    }
+    .mf-auth-input {
+      width: 100%;
+      min-height: 48px;
+      box-sizing: border-box;
+      font: inherit;
+      font-size: max(1rem, 0.9375rem);
+      line-height: 1.5;
+      padding: 0.625rem 2.75rem 0.625rem 0.875rem;
+      border-radius: 0.75rem;
+      border: 1px solid #cbd5e1;
+      background-color: #ffffff;
+      color: #0f172a;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+    .dark .mf-auth-input {
+      border-color: #334155;
+      background-color: #020617;
+      color: #f8fafc;
+    }
+    .mf-auth-input[readonly] {
+      background-color: #f1f5f9;
+      color: #475569;
+      font-weight: 600;
+    }
+    .dark .mf-auth-input[readonly] {
+      background-color: #1e293b;
+      color: #cbd5e1;
+    }
+    .mf-auth-input:focus-visible {
+      outline: 2px solid #4f46e5;
+      outline-offset: 1px;
+      border-color: #4f46e5;
+    }
+    .dark .mf-auth-input:focus-visible {
+      outline-color: #818cf8;
+      border-color: #818cf8;
+    }
+    .mf-auth-pwd-toggle {
+      position: absolute;
+      inset-inline-end: 0.375rem;
+      width: 2.25rem;
+      height: 2.25rem;
+      border-radius: 0.5rem;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: #64748b;
+      background: transparent;
+      border: 0;
+      cursor: pointer;
+      transition: color 0.15s ease, background-color 0.15s ease;
+    }
+    .mf-auth-pwd-toggle:hover {
+      color: #4f46e5;
+      background-color: rgba(99, 102, 241, 0.08);
+    }
+    .dark .mf-auth-pwd-toggle {
+      color: #94a3b8;
+    }
+    .dark .mf-auth-pwd-toggle:hover {
+      color: #a5b4fc;
+      background-color: rgba(129, 140, 248, 0.14);
+    }
+    .mf-auth-pwd-toggle:focus-visible {
+      outline: 2px solid #4f46e5;
+      outline-offset: 1px;
+    }
+    .mf-auth-field-error {
+      display: none;
+      font-size: 0.75rem;
+      line-height: 1.45;
+      color: #dc2626;
+      font-weight: 500;
+    }
+    .dark .mf-auth-field-error {
+      color: #fda4af;
+    }
+    .mf-auth-input:is(:user-invalid, .user-invalid-fallback) {
+      border-color: #dc2626;
+      background-color: #fef2f2;
+    }
+    .dark .mf-auth-input:is(:user-invalid, .user-invalid-fallback) {
+      border-color: #f43f5e;
+      background-color: rgba(136, 19, 55, 0.24);
+    }
+    .mf-auth-input-wrap:has(.mf-auth-input:is(:user-invalid, .user-invalid-fallback)) + .mf-auth-field-error,
+    .mf-auth-field-error.mf-auth-field-error--active {
+      display: block;
+    }
+    .mf-auth-checkbox-row {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+      min-height: 2.5rem;
+      margin-block-end: 0.875rem;
+      font-size: 0.8125rem;
+      color: #334155;
+    }
+    .dark .mf-auth-checkbox-row {
+      color: #cbd5e1;
+    }
+    .mf-auth-checkbox-row input[type="checkbox"] {
+      width: 1.05rem;
+      height: 1.05rem;
+      accent-color: #4f46e5;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .mf-auth-checkbox-row label {
+      cursor: pointer;
+      user-select: none;
+      line-height: 1.4;
+    }
+    .mf-auth-submit-btn {
+      width: 100%;
+      min-height: 48px;
+      border-radius: 0.75rem;
+      border: 0;
+      background-color: #4f46e5;
+      color: #ffffff;
+      font-size: 0.9375rem;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 0.5rem;
+      cursor: pointer;
+      box-shadow: 0 4px 12px rgba(79, 70, 229, 0.25);
+      transition: background-color 0.15s ease, opacity 0.15s ease;
+    }
+    .mf-auth-submit-btn:hover:not(:disabled) {
+      background-color: #4338ca;
+    }
+    .mf-auth-submit-btn:focus-visible {
+      outline: 2px solid #4f46e5;
+      outline-offset: 2px;
+    }
+    .mf-auth-submit-btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
   </style>
 </head>
 <body class="bg-slate-50 text-slate-800 dark:bg-[#0b0f19] dark:text-slate-100 min-h-screen flex flex-col antialiased selection:bg-indigo-500 selection:text-white">
 
+  <!-- ================= 单管理员 (admin) 首次初始化设密 / 登录门禁页 ================= -->
+  <main id="mfAuthScreen" class="mf-auth-screen" hidden>
+    <div class="app-card mf-auth-card">
+      <div class="flex items-start justify-between gap-3 mb-4">
+        <div class="flex items-center gap-3 min-w-0">
+          <img src="/static/assets/icon.svg?v=__MEDIAFLOW_VERSION__" alt="MediaFlow" width="42" height="42" class="w-10 h-10 rounded-xl shadow-md shadow-indigo-500/20 shrink-0">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="text-base font-bold tracking-tight text-slate-900 dark:text-white">MediaFlow</span>
+              <span class="text-[11px] px-2 py-0.5 rounded-full font-medium bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-800/60">v__MEDIAFLOW_VERSION__</span>
+            </div>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">智能媒体库整理与归档工作台</p>
+          </div>
+        </div>
+        <button type="button" onclick="toggleTheme()" class="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 flex items-center justify-center transition shadow-sm shrink-0 cursor-pointer" aria-label="切换浅色或暗黑主题" title="切换浅色 / 暗黑主题">
+          <i id="mfAuthThemeIcon" class="fa-solid fa-moon text-sm" aria-hidden="true"></i>
+        </button>
+      </div>
+
+      <div class="mb-4 space-y-1">
+        <div id="mfAuthModeBadge" class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 text-[11px] font-semibold">
+          <i class="fa-solid fa-shield-halved text-[10px]" aria-hidden="true"></i>
+          <span>管理员安全验证</span>
+        </div>
+        <h1 id="mfAuthTitle" class="text-lg font-bold text-slate-900 dark:text-white tracking-tight">登录 MediaFlow</h1>
+        <p id="mfAuthSubtitle" class="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">请输入管理员密码进入工作台。</p>
+      </div>
+
+      <div id="mfAuthNoticeBanner" role="status" aria-live="polite" class="hidden mb-4 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-800 dark:text-amber-200 leading-relaxed"></div>
+
+      <!-- 模式 A：首次访问初始化 admin 密码表单 -->
+      <form id="mfAuthSetupForm" action="/api/auth/setup" method="POST" aria-labelledby="mfAuthTitle" onsubmit="submitAdminSetupForm(event)" class="hidden" novalidate>
+        <div class="mf-auth-field">
+          <label for="mfSetupUsername" class="mf-auth-label">管理员用户名（固定）</label>
+          <div class="mf-auth-input-wrap">
+            <input id="mfSetupUsername" name="username" type="text" value="admin" readonly autocomplete="username" spellcheck="false" autocapitalize="none" autocorrect="off" class="mf-auth-input">
+            <span class="absolute right-3 text-slate-400 text-xs pointer-events-none" aria-hidden="true"><i class="fa-solid fa-lock"></i></span>
+          </div>
+        </div>
+
+        <div class="mf-auth-field">
+          <label for="mfSetupPassword" class="mf-auth-label">设置初始登录密码 <span class="text-rose-500" aria-hidden="true">*</span></label>
+          <span id="mfSetupPasswordHint" class="mf-auth-hint">长度 6–128 位，支持密码管理器自动生成与粘贴。</span>
+          <div class="mf-auth-input-wrap">
+            <input id="mfSetupPassword" name="password" type="password" autocomplete="new-password" minlength="6" maxlength="128" enterkeyhint="next" required aria-invalid="false" aria-describedby="mfSetupPasswordHint" data-error="mfSetupPasswordErr" class="mf-auth-input">
+            <button type="button" id="mfSetupTogglePwdBtn" onclick="toggleAuthPasswordVisibility('mfSetupPassword', 'mfSetupTogglePwdBtn')" aria-pressed="false" aria-label="显示密码" class="mf-auth-pwd-toggle">
+              <i class="fa-solid fa-eye text-xs" aria-hidden="true"></i>
+            </button>
+          </div>
+          <div id="mfSetupPasswordErr" class="mf-auth-field-error">错误：请输入不少于 6 位的非空白登录密码。</div>
+        </div>
+
+        <div class="mf-auth-field">
+          <label for="mfSetupConfirmPassword" class="mf-auth-label">确认登录密码 <span class="text-rose-500" aria-hidden="true">*</span></label>
+          <div class="mf-auth-input-wrap">
+            <input id="mfSetupConfirmPassword" name="confirm_password" type="password" autocomplete="new-password" minlength="6" maxlength="128" enterkeyhint="done" required aria-invalid="false" data-error="mfSetupConfirmErr" class="mf-auth-input">
+            <button type="button" id="mfSetupToggleConfirmBtn" onclick="toggleAuthPasswordVisibility('mfSetupConfirmPassword', 'mfSetupToggleConfirmBtn')" aria-pressed="false" aria-label="显示确认密码" class="mf-auth-pwd-toggle">
+              <i class="fa-solid fa-eye text-xs" aria-hidden="true"></i>
+            </button>
+          </div>
+          <div id="mfSetupConfirmErr" class="mf-auth-field-error">错误：两次输入的登录密码不一致，请核对后重填。</div>
+        </div>
+
+        <div class="mf-auth-checkbox-row">
+          <input type="checkbox" id="mfSetupRememberMe" name="remember_me">
+          <label for="mfSetupRememberMe">记住我（保持登录 30 天，不勾选保持 24 小时）</label>
+        </div>
+
+        <div id="mfAuthSetupError" role="alert" class="hidden mb-3 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 font-medium"></div>
+
+        <button type="submit" id="mfSetupSubmitBtn" class="mf-auth-submit-btn">
+          <i class="fa-solid fa-shield-halved text-xs" aria-hidden="true"></i>
+          <span>保存密码并进入系统</span>
+        </button>
+      </form>
+
+      <!-- 模式 B：常规 admin 登录表单 -->
+      <form id="mfAuthLoginForm" action="/api/auth/login" method="POST" aria-labelledby="mfAuthTitle" onsubmit="submitAdminLoginForm(event)">
+        <div class="mf-auth-field">
+          <label for="mfLoginUsername" class="mf-auth-label">用户名 <span class="text-rose-500" aria-hidden="true">*</span></label>
+          <div class="mf-auth-input-wrap">
+            <input id="mfLoginUsername" name="username" type="text" value="admin" autocomplete="username" spellcheck="false" autocapitalize="none" autocorrect="off" enterkeyhint="next" required class="mf-auth-input">
+          </div>
+        </div>
+
+        <div class="mf-auth-field">
+          <label for="mfLoginPassword" class="mf-auth-label">密码 <span class="text-rose-500" aria-hidden="true">*</span></label>
+          <div class="mf-auth-input-wrap">
+            <input id="mfLoginPassword" name="password" type="password" autocomplete="current-password" enterkeyhint="done" required class="mf-auth-input">
+            <button type="button" id="mfLoginTogglePwdBtn" onclick="toggleAuthPasswordVisibility('mfLoginPassword', 'mfLoginTogglePwdBtn')" aria-pressed="false" aria-label="显示密码" class="mf-auth-pwd-toggle">
+              <i class="fa-solid fa-eye text-xs" aria-hidden="true"></i>
+            </button>
+          </div>
+        </div>
+
+        <div class="mf-auth-checkbox-row">
+          <input type="checkbox" id="mfLoginRememberMe" name="remember_me">
+          <label for="mfLoginRememberMe">记住我（保持登录 30 天，不勾选保持 24 小时）</label>
+        </div>
+
+        <div id="mfAuthLoginError" role="alert" class="hidden mb-3 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 font-medium"></div>
+
+        <button type="submit" id="mfLoginSubmitBtn" class="mf-auth-submit-btn">
+          <i class="fa-solid fa-right-to-bracket text-xs" aria-hidden="true"></i>
+          <span>登录系统</span>
+        </button>
+
+        <details class="mt-4 text-xs text-slate-500 dark:text-slate-400">
+          <summary class="cursor-pointer hover:text-indigo-600 dark:hover:text-indigo-400 select-none font-medium">忘记登录密码？</summary>
+          <p class="mt-1.5 p-2.5 rounded-lg bg-slate-100/80 dark:bg-slate-800/70 text-[11px] leading-relaxed">
+            请通过 SSH 登录服务器并运行 <code class="font-mono px-1 py-0.5 rounded bg-white dark:bg-slate-900">mf</code> 打开管理面板，选择 <b>10. 重置 admin 登录密码</b> 即可立即重置（无需重启容器）。
+          </p>
+        </details>
+      </form>
+    </div>
+  </main>
+
   <!-- ================= 顶部全局导航栏 ================= -->
-  <header class="sticky top-0 z-40 w-full bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 transition-colors">
+  <header id="mfMainHeader" class="sticky top-0 z-40 w-full bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 transition-colors">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
 
       <!-- 系统Logo与优化后的系统名称 -->
@@ -1505,6 +1858,17 @@
         <button id="themeToggle" onclick="toggleTheme()" class="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 flex items-center justify-center transition shadow-sm" title="切换浅色 / 暗黑主题">
           <i id="themeIcon" class="fa-solid fa-moon text-sm"></i>
         </button>
+
+        <div id="headerAdminAccountBar" class="hidden items-center gap-1.5 sm:gap-2">
+          <button type="button" id="openChangePasswordBtn" onclick="openAdminPasswordDialog()" class="h-9 px-2.5 sm:px-3 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400 flex items-center gap-1.5 text-xs font-semibold transition shadow-sm cursor-pointer" title="管理员 admin · 点击修改登录密码">
+            <i class="fa-solid fa-user-shield text-indigo-600 dark:text-indigo-400 text-xs" aria-hidden="true"></i>
+            <span id="headerAdminUsernameLabel" class="hidden sm:inline">admin</span>
+            <i class="fa-solid fa-key text-[10px] text-slate-400" aria-hidden="true"></i>
+          </button>
+          <button type="button" id="adminLogoutBtn" onclick="handleAdminLogout()" class="w-9 h-9 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-rose-600 dark:hover:text-rose-400 flex items-center justify-center transition shadow-sm cursor-pointer" aria-label="退出登录" title="退出登录 (admin)">
+            <i class="fa-solid fa-right-from-bracket text-xs" aria-hidden="true"></i>
+          </button>
+        </div>
       </div>
 
     </div>
@@ -1514,7 +1878,7 @@
   <div id="sidebarBackdrop" onclick="closeSidebarDrawer()" class="hidden fixed inset-0 z-40 bg-slate-900/60 backdrop-blur-sm md:hidden transition-opacity"></div>
 
   <!-- ================= 主内容布局 (左侧栏 + 右侧主工作区) ================= -->
-  <div class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 flex flex-col md:flex-row gap-6">
+  <div id="mfWorkspaceRoot" class="flex-1 max-w-7xl w-full mx-auto px-3 sm:px-6 lg:px-8 py-4 sm:py-6 flex flex-col md:flex-row gap-6">
 
     <!-- ================= 左侧导航侧边栏 (桌面端常驻 / 移动端滑动抽屉) ================= -->
     <aside id="appSidebar" class="fixed md:static inset-y-0 left-0 z-50 md:z-auto w-[85vw] max-w-xs md:w-80 bg-white dark:bg-slate-900 md:bg-transparent md:dark:bg-transparent shadow-2xl md:shadow-none p-5 md:p-0 transform -translate-x-full md:translate-x-0 transition-transform duration-300 ease-in-out overflow-y-auto flex-shrink-0 space-y-6">
@@ -2100,6 +2464,10 @@
               <p class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">统一管理五大外部服务连接、补缺站点优先级、开放 API Key 与接口运行状态；保存后热生效，无需重启。</p>
             </div>
             <div class="flex items-center gap-2 shrink-0">
+              <button type="button" id="sysCfgChangePwdBtn" onclick="openAdminPasswordDialog()" class="hidden px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 text-xs font-semibold transition items-center gap-1.5 cursor-pointer">
+                <i class="fa-solid fa-key text-[11px]" aria-hidden="true"></i>
+                <span>修改登录密码</span>
+              </button>
               <button type="button" id="sysCfgReturnBtn" onclick="returnFromSystemSettings()" class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold transition flex items-center gap-1.5 cursor-pointer">
                 <i class="fa-solid fa-arrow-left text-[11px]" aria-hidden="true"></i>
                 <span id="sysCfgReturnBtnLabel">返回原任务</span>
@@ -3595,11 +3963,20 @@
         : {};
       try {
         const resp = await fetch(path, {
+          credentials: 'same-origin',
           headers: { 'Content-Type': 'application/json', ...authHdr, ...(opts.headers || {}) },
           ...opts,
         });
         if (!resp.ok) {
           const err = await resp.json().catch(() => ({ detail: resp.statusText }));
+          if (
+            resp.status === 401
+            && !String(path || '').startsWith('/api/auth/')
+            && typeof handleAdminSessionExpired === 'function'
+            && ((err && err.auth_required) || (typeof _mfAuthState !== 'undefined' && _mfAuthState.authEnabled))
+          ) {
+            handleAdminSessionExpired(err);
+          }
           const errMsg = fmtDetail(
             err && err.detail !== undefined ? err.detail : (err && err.message),
             `HTTP ${resp.status}`,
@@ -3632,13 +4009,16 @@
     function toggleTheme() {
       const html = document.documentElement;
       const icon = document.getElementById('themeIcon');
+      const authIcon = document.getElementById('mfAuthThemeIcon');
       if (html.classList.contains('dark')) {
         html.classList.remove('dark'); html.classList.add('light');
-        icon.classList.replace('fa-sun', 'fa-moon');
+        icon?.classList.replace('fa-sun', 'fa-moon');
+        authIcon?.classList.replace('fa-sun', 'fa-moon');
         localStorage.setItem('mediaflow_theme', 'light');
       } else {
         html.classList.remove('light'); html.classList.add('dark');
-        icon.classList.replace('fa-moon', 'fa-sun');
+        icon?.classList.replace('fa-moon', 'fa-sun');
+        authIcon?.classList.replace('fa-moon', 'fa-sun');
         localStorage.setItem('mediaflow_theme', 'dark');
       }
     }
@@ -3646,6 +4026,7 @@
       document.documentElement.classList.add('dark');
       document.documentElement.classList.remove('light');
       document.getElementById('themeIcon')?.classList.replace('fa-moon', 'fa-sun');
+      document.getElementById('mfAuthThemeIcon')?.classList.replace('fa-moon', 'fa-sun');
     }
 
     // ── 2. 全局状态 ─────────────────────────────────────────
@@ -20721,8 +21102,252 @@
         }
       }
     }
-    // ── 13. 页面初始化 ───────────────────────────────────────
-    (async function init() {
+    // ── 12.9 单管理员 (admin) 登录、首次设密、退出与修改密码控制器 ──────────
+    const _mfAuthState = {
+      authEnabled: false,
+      initialized: true,
+      corrupted: false,
+      authenticated: false,
+      username: 'admin',
+      rememberMe: false,
+      expiresAt: null,
+      passwordUpdatedAt: null,
+      mode: 'login',
+      touchedFields: new WeakSet(),
+    };
+
+    function _linkAuthFieldError(inputEl, shown) {
+      if (!inputEl || !inputEl.getAttribute) return;
+      const errId = inputEl.getAttribute('data-error') || '';
+      if (!errId) return;
+      const curDesc = (inputEl.getAttribute('aria-describedby') || '').split(/\s+/).filter(id => id && id !== errId);
+      if (shown) curDesc.push(errId);
+      if (curDesc.length) inputEl.setAttribute('aria-describedby', curDesc.join(' '));
+      else inputEl.removeAttribute('aria-describedby');
+      const errEl = document.getElementById(errId);
+      if (errEl) errEl.classList.toggle('mf-auth-field-error--active', Boolean(shown));
+    }
+
+    function _setAuthFieldInvalidState(inputEl, errorMessage, showNow) {
+      if (!inputEl) return true;
+      const hasErr = Boolean(errorMessage);
+      if (typeof inputEl.setCustomValidity === 'function') {
+        inputEl.setCustomValidity(hasErr ? errorMessage : '');
+      }
+      const errId = inputEl.getAttribute && inputEl.getAttribute('data-error');
+      if (errId && hasErr) {
+        const errEl = document.getElementById(errId);
+        if (errEl) errEl.textContent = `错误：${errorMessage}`;
+      }
+      const visibleErr = Boolean(hasErr && showNow);
+      inputEl.classList?.toggle('user-invalid-fallback', visibleErr);
+      inputEl.setAttribute?.('aria-invalid', visibleErr ? 'true' : 'false');
+      _linkAuthFieldError(inputEl, visibleErr);
+      return !hasErr;
+    }
+
+    function _validatePasswordValue(val, label = '密码') {
+      const s = String(val || '');
+      if (!s || !s.trim()) return `${label}不能为空或纯空白字符`;
+      if (s.length < 6) return `${label}长度不能少于 6 位`;
+      if (s.length > 128) return `${label}长度不能超过 128 位`;
+      return '';
+    }
+
+    function _validateSetupFields(forceShow = false) {
+      const pwdEl = document.getElementById('mfSetupPassword');
+      const cfmEl = document.getElementById('mfSetupConfirmPassword');
+      const pwdMsg = _validatePasswordValue(pwdEl ? pwdEl.value : '', '初始登录密码');
+      const showPwd = forceShow || (pwdEl && _mfAuthState.touchedFields.has(pwdEl));
+      const okPwd = _setAuthFieldInvalidState(pwdEl, pwdMsg, showPwd);
+
+      let cfmMsg = '';
+      const cfmVal = cfmEl ? String(cfmEl.value || '') : '';
+      if (!cfmVal) cfmMsg = '请再次输入登录密码进行确认';
+      else if (pwdEl && cfmVal !== String(pwdEl.value || '')) cfmMsg = '两次输入的登录密码不一致，请核对后重填';
+      const showCfm = forceShow || (cfmEl && _mfAuthState.touchedFields.has(cfmEl));
+      const okCfm = _setAuthFieldInvalidState(cfmEl, cfmMsg, showCfm);
+      return okPwd && okCfm;
+    }
+
+    function _validateChangePasswordFields(forceShow = false) {
+      const curEl = document.getElementById('mfCurrentPasswordInput');
+      const newEl = document.getElementById('mfNewPasswordInput');
+      const cfmEl = document.getElementById('mfConfirmNewPasswordInput');
+
+      let newMsg = _validatePasswordValue(newEl ? newEl.value : '', '新密码');
+      if (!newMsg && curEl && newEl && curEl.value && newEl.value === curEl.value) {
+        newMsg = '新密码不能与当前密码相同';
+      }
+      const showNew = forceShow || (newEl && _mfAuthState.touchedFields.has(newEl));
+      const okNew = _setAuthFieldInvalidState(newEl, newMsg, showNew);
+
+      let cfmMsg = '';
+      const cfmVal = cfmEl ? String(cfmEl.value || '') : '';
+      if (!cfmVal) cfmMsg = '请再次输入新密码进行确认';
+      else if (newEl && cfmVal !== String(newEl.value || '')) cfmMsg = '两次输入的新密码不一致';
+      const showCfm = forceShow || (cfmEl && _mfAuthState.touchedFields.has(cfmEl));
+      const okCfm = _setAuthFieldInvalidState(cfmEl, cfmMsg, showCfm);
+      return okNew && okCfm;
+    }
+
+    function _resetPasswordVisibilityToggle(inputId, btnId) {
+      const inp = document.getElementById(inputId);
+      const btn = document.getElementById(btnId);
+      if (inp) inp.type = 'password';
+      if (btn) {
+        btn.setAttribute('aria-pressed', 'false');
+        btn.setAttribute('aria-label', '显示密码');
+        btn.innerHTML = '<i class="fa-solid fa-eye text-xs" aria-hidden="true"></i>';
+      }
+    }
+
+    function toggleAuthPasswordVisibility(inputId, btnId) {
+      const inp = document.getElementById(inputId);
+      const btn = document.getElementById(btnId);
+      if (!inp || !btn) return;
+      const showing = inp.type === 'password';
+      inp.type = showing ? 'text' : 'password';
+      btn.setAttribute('aria-pressed', showing ? 'true' : 'false');
+      btn.setAttribute('aria-label', showing ? '隐藏密码' : '显示密码');
+      btn.innerHTML = showing
+        ? '<i class="fa-solid fa-eye-slash text-xs" aria-hidden="true"></i>'
+        : '<i class="fa-solid fa-eye text-xs" aria-hidden="true"></i>';
+      inp.focus?.();
+    }
+
+    function _stopAllWorkspaceTimersForAuth() {
+      if (typeof heartbeatTimer !== 'undefined' && heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = null;
+      }
+      if (typeof inspectTimer !== 'undefined' && inspectTimer) {
+        clearInterval(inspectTimer);
+        inspectTimer = null;
+      }
+      if (typeof stopSysCfgApiStatusPolling === 'function') {
+        stopSysCfgApiStatusPolling();
+      }
+      if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+        document.querySelectorAll('dialog[open]').forEach((dlg) => {
+          try { dlg.close(); } catch (_) {}
+        });
+      }
+    }
+
+    function _syncAdminAccountChrome() {
+      const bar = document.getElementById('headerAdminAccountBar');
+      const userLbl = document.getElementById('headerAdminUsernameLabel');
+      const changeBtn = document.getElementById('openChangePasswordBtn');
+      const sysChangeBtn = document.getElementById('sysCfgChangePwdBtn');
+      const showControls = Boolean(_mfAuthState.authEnabled && _mfAuthState.authenticated);
+      if (bar) {
+        bar.classList.toggle('hidden', !showControls);
+        bar.classList.toggle('flex', showControls);
+      }
+      if (sysChangeBtn) {
+        sysChangeBtn.classList.toggle('hidden', !showControls);
+        sysChangeBtn.classList.toggle('flex', showControls);
+      }
+      if (userLbl) userLbl.textContent = _mfAuthState.username || 'admin';
+      if (changeBtn && showControls) {
+        const modeTxt = _mfAuthState.rememberMe ? '30天免登录' : '24小时会话';
+        changeBtn.title = `管理员 ${_mfAuthState.username || 'admin'}（${modeTxt}）· 点击修改登录密码`;
+      }
+    }
+
+    function enterAdminAuthLockScreen(mode = 'login', noticeMessage = '') {
+      _mfAuthState.authenticated = false;
+      _mfAuthState.mode = mode === 'setup' ? 'setup' : 'login';
+      _stopAllWorkspaceTimersForAuth();
+      _syncAdminAccountChrome();
+
+      if (typeof document !== 'undefined' && document.body) {
+        document.body.classList.remove('mf-auth-checking');
+        document.body.classList.add('mf-auth-locked');
+      }
+      const screen = document.getElementById('mfAuthScreen');
+      if (screen) screen.removeAttribute('hidden');
+
+      const badge = document.getElementById('mfAuthModeBadge');
+      const title = document.getElementById('mfAuthTitle');
+      const subtitle = document.getElementById('mfAuthSubtitle');
+      const notice = document.getElementById('mfAuthNoticeBanner');
+      const setupForm = document.getElementById('mfAuthSetupForm');
+      const loginForm = document.getElementById('mfAuthLoginForm');
+      const setupErr = document.getElementById('mfAuthSetupError');
+      const loginErr = document.getElementById('mfAuthLoginError');
+
+      if (setupErr) { setupErr.classList.add('hidden'); setupErr.textContent = ''; }
+      if (loginErr) { loginErr.classList.add('hidden'); loginErr.textContent = ''; }
+
+      _resetPasswordVisibilityToggle('mfSetupPassword', 'mfSetupTogglePwdBtn');
+      _resetPasswordVisibilityToggle('mfSetupConfirmPassword', 'mfSetupToggleConfirmBtn');
+      _resetPasswordVisibilityToggle('mfLoginPassword', 'mfLoginTogglePwdBtn');
+
+      if (notice) {
+        if (noticeMessage) {
+          notice.textContent = noticeMessage;
+          notice.classList.remove('hidden');
+        } else {
+          notice.textContent = '';
+          notice.classList.add('hidden');
+        }
+      }
+
+      if (_mfAuthState.mode === 'setup') {
+        if (badge) badge.innerHTML = '<i class="fa-solid fa-wand-magic-sparkles text-[10px]" aria-hidden="true"></i><span>首次访问 · 安全初始化</span>';
+        if (title) title.textContent = '设置管理员初始密码';
+        if (subtitle) subtitle.textContent = '欢迎使用 MediaFlow。系统未设默认弱口令，请先为管理员账号 admin 设置登录密码。';
+        setupForm?.classList.remove('hidden');
+        loginForm?.classList.add('hidden');
+        const setupPwd = document.getElementById('mfSetupPassword');
+        const setupCfm = document.getElementById('mfSetupConfirmPassword');
+        if (setupPwd) { setupPwd.value = ''; _setAuthFieldInvalidState(setupPwd, '', false); }
+        if (setupCfm) { setupCfm.value = ''; _setAuthFieldInvalidState(setupCfm, '', false); }
+        setTimeout(() => document.getElementById('mfSetupPassword')?.focus?.(), 20);
+      } else {
+        if (badge) badge.innerHTML = '<i class="fa-solid fa-shield-halved text-[10px]" aria-hidden="true"></i><span>管理员安全验证</span>';
+        if (title) title.textContent = '登录 MediaFlow';
+        if (subtitle) subtitle.textContent = '请输入管理员账号 admin 的密码进入工作台。';
+        loginForm?.classList.remove('hidden');
+        setupForm?.classList.add('hidden');
+        const loginUser = document.getElementById('mfLoginUsername');
+        const loginPwd = document.getElementById('mfLoginPassword');
+        if (loginUser && !loginUser.value) loginUser.value = 'admin';
+        if (loginPwd) loginPwd.value = '';
+        setTimeout(() => document.getElementById('mfLoginPassword')?.focus?.(), 20);
+      }
+    }
+
+    function unlockAdminWorkspace(authPayload = null) {
+      if (authPayload && typeof authPayload === 'object') {
+        _mfAuthState.initialized = true;
+        _mfAuthState.authenticated = true;
+        _mfAuthState.username = authPayload.username || 'admin';
+        _mfAuthState.rememberMe = Boolean(authPayload.remember_me);
+        _mfAuthState.expiresAt = authPayload.expires_at || null;
+        if (authPayload.password_updated_at !== undefined) {
+          _mfAuthState.passwordUpdatedAt = authPayload.password_updated_at;
+        }
+      }
+      const screen = document.getElementById('mfAuthScreen');
+      if (screen) screen.setAttribute('hidden', '');
+      if (typeof document !== 'undefined' && document.body) {
+        document.body.classList.remove('mf-auth-checking', 'mf-auth-locked');
+      }
+      _syncAdminAccountChrome();
+    }
+
+    function handleAdminSessionExpired(errPayload = null) {
+      const needSetup = Boolean(errPayload && errPayload.initialized === false);
+      enterAdminAuthLockScreen(
+        needSetup ? 'setup' : 'login',
+        needSetup ? '管理员密码已重置，请重新设置初始密码。' : '登录状态已过期或密码已在其他设备更新，请重新登录。',
+      );
+    }
+
+    async function loadWorkspaceData() {
       // 先同步拉取纯内存根路径与 CD2 网页直达地址（<2ms），避免首批卡片渲染与配置竞态产生空链接
       try {
         const r = await api('/api/system/config/roots');
@@ -20745,17 +21370,301 @@
         console.error('初始化握手失败:', e);
       }
 
-      // 如果没有任务，重置视图为等待状态
       if (taskList.length === 0) {
         clearTaskDetailView();
       }
-      // 刷新页面只恢复非敏感系统配置页签定位（草稿不落盘、刷新后清除）
       try {
         const savedNav = sessionStorage.getItem('mf_syscfg_open_tab');
         if (savedNav && ['services', 'gap_fill_sites', 'open_keys', 'api_status'].includes(savedNav)) {
           openSystemSettingsView(savedNav);
         }
       } catch (_) {}
+      startGlobalTaskHeartbeat();
+    }
+
+    async function bootstrapAdminAuth() {
+      if (typeof document !== 'undefined' && document.body) {
+        document.body.classList.add('mf-auth-checking');
+      }
+      try {
+        const authHdr = (typeof window !== 'undefined' && window._mfSessionAuthToken)
+          ? { Authorization: `Bearer ${window._mfSessionAuthToken}` }
+          : {};
+        const resp = await fetch('/api/auth/status', {
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: authHdr,
+        });
+        if (!resp.ok) {
+          // 兼容尚未加载 /api/auth/status 的旧后端进程
+          if (typeof document !== 'undefined' && document.body) {
+            document.body.classList.remove('mf-auth-checking');
+          }
+          return true;
+        }
+        const st = await resp.json();
+        _mfAuthState.authEnabled = Boolean(st.auth_enabled);
+        _mfAuthState.initialized = Boolean(st.initialized);
+        _mfAuthState.corrupted = Boolean(st.corrupted);
+        _mfAuthState.authenticated = Boolean(st.authenticated);
+        _mfAuthState.username = st.username || 'admin';
+        _mfAuthState.rememberMe = Boolean(st.remember_me);
+        _mfAuthState.expiresAt = st.expires_at || null;
+        _mfAuthState.passwordUpdatedAt = st.password_updated_at || null;
+
+        if (!_mfAuthState.authEnabled || _mfAuthState.authenticated) {
+          unlockAdminWorkspace();
+          return true;
+        }
+        const corruptedHint = _mfAuthState.corrupted
+          ? '管理员凭证文件异常，请在服务器终端运行 mf 选择「10. 重置 admin 登录密码」修复。'
+          : '';
+        enterAdminAuthLockScreen(_mfAuthState.initialized ? 'login' : 'setup', corruptedHint);
+        return false;
+      } catch (err) {
+        console.warn('检查登录状态失败:', err);
+        if (typeof document !== 'undefined' && document.body) {
+          document.body.classList.remove('mf-auth-checking');
+        }
+        return true;
+      }
+    }
+
+    async function submitAdminSetupForm(ev) {
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      const errBox = document.getElementById('mfAuthSetupError');
+      const btn = document.getElementById('mfSetupSubmitBtn');
+      const pwdEl = document.getElementById('mfSetupPassword');
+      const cfmEl = document.getElementById('mfSetupConfirmPassword');
+      const remEl = document.getElementById('mfSetupRememberMe');
+      if (errBox) { errBox.classList.add('hidden'); errBox.textContent = ''; }
+
+      if (!_validateSetupFields(true)) {
+        if (pwdEl && pwdEl.getAttribute('aria-invalid') === 'true') pwdEl.focus?.();
+        else cfmEl?.focus?.();
+        return;
+      }
+
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api('/api/auth/setup', {
+          method: 'POST',
+          body: JSON.stringify({
+            username: 'admin',
+            password: pwdEl ? pwdEl.value : '',
+            confirm_password: cfmEl ? cfmEl.value : '',
+            remember_me: Boolean(remEl && remEl.checked),
+          }),
+        });
+        if (pwdEl) pwdEl.value = '';
+        if (cfmEl) cfmEl.value = '';
+        _resetPasswordVisibilityToggle('mfSetupPassword', 'mfSetupTogglePwdBtn');
+        _resetPasswordVisibilityToggle('mfSetupConfirmPassword', 'mfSetupToggleConfirmBtn');
+        _mfAuthState.authEnabled = true;
+        unlockAdminWorkspace(res);
+        await loadWorkspaceData();
+        showToast('管理员初始密码设置成功，已进入工作台', 'success');
+      } catch (err) {
+        if (err && err.status === 409) {
+          _mfAuthState.initialized = true;
+          enterAdminAuthLockScreen('login', '管理员密码已完成初始化，请直接输入密码登录。');
+          return;
+        }
+        if (errBox) {
+          errBox.textContent = err.message || '初始化管理员密码失败';
+          errBox.classList.remove('hidden');
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function submitAdminLoginForm(ev) {
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      const errBox = document.getElementById('mfAuthLoginError');
+      const btn = document.getElementById('mfLoginSubmitBtn');
+      const userEl = document.getElementById('mfLoginUsername');
+      const pwdEl = document.getElementById('mfLoginPassword');
+      const remEl = document.getElementById('mfLoginRememberMe');
+      if (errBox) { errBox.classList.add('hidden'); errBox.textContent = ''; }
+
+      const username = String(userEl ? userEl.value : '').trim();
+      const password = String(pwdEl ? pwdEl.value : '');
+      if (!username) {
+        if (errBox) { errBox.textContent = '请输入用户名（固定为 admin）'; errBox.classList.remove('hidden'); }
+        userEl?.focus?.();
+        return;
+      }
+      if (!password) {
+        if (errBox) { errBox.textContent = '请输入登录密码'; errBox.classList.remove('hidden'); }
+        pwdEl?.focus?.();
+        return;
+      }
+
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api('/api/auth/login', {
+          method: 'POST',
+          body: JSON.stringify({
+            username,
+            password,
+            remember_me: Boolean(remEl && remEl.checked),
+          }),
+        });
+        if (pwdEl) pwdEl.value = '';
+        _resetPasswordVisibilityToggle('mfLoginPassword', 'mfLoginTogglePwdBtn');
+        _mfAuthState.authEnabled = true;
+        unlockAdminWorkspace(res);
+        await loadWorkspaceData();
+        showToast(`欢迎回来，${res.username || 'admin'}`, 'success');
+      } catch (err) {
+        if (err && err.status === 409) {
+          _mfAuthState.initialized = false;
+          enterAdminAuthLockScreen('setup', '系统尚未设置初始密码，请先完成首次密码设置。');
+          return;
+        }
+        if (errBox) {
+          errBox.textContent = err.message || '用户名或密码错误';
+          errBox.classList.remove('hidden');
+        }
+        pwdEl?.focus?.();
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    function openAdminPasswordDialog() {
+      const dlg = document.getElementById('adminPasswordDialog');
+      if (!dlg) return;
+      const form = document.getElementById('adminChangePasswordForm');
+      if (form && typeof form.reset === 'function') form.reset();
+      const errBox = document.getElementById('adminPasswordDialogError');
+      if (errBox) { errBox.classList.add('hidden'); errBox.textContent = ''; }
+
+      for (const id of ['mfCurrentPasswordInput', 'mfNewPasswordInput', 'mfConfirmNewPasswordInput']) {
+        const el = document.getElementById(id);
+        if (el) {
+          el.value = '';
+          _mfAuthState.touchedFields.delete(el);
+          _setAuthFieldInvalidState(el, '', false);
+        }
+      }
+      _resetPasswordVisibilityToggle('mfCurrentPasswordInput', 'mfCurrentTogglePwdBtn');
+      _resetPasswordVisibilityToggle('mfNewPasswordInput', 'mfNewTogglePwdBtn');
+      _resetPasswordVisibilityToggle('mfConfirmNewPasswordInput', 'mfConfirmNewTogglePwdBtn');
+
+      const metaEl = document.getElementById('adminPasswordMetaText');
+      if (metaEl) {
+        const lastTxt = _mfAuthState.passwordUpdatedAt
+          ? `上次修改：${String(_mfAuthState.passwordUpdatedAt).replace('T', ' ').replace('Z', ' UTC')}`
+          : '修改后立即生效';
+        metaEl.textContent = `管理员账号：admin · ${lastTxt}`;
+      }
+      if (!dlg.open) dlg.showModal();
+      setTimeout(() => document.getElementById('mfCurrentPasswordInput')?.focus?.(), 20);
+    }
+
+    function closeAdminPasswordDialog() {
+      const dlg = document.getElementById('adminPasswordDialog');
+      if (dlg && dlg.open) dlg.close();
+    }
+
+    async function submitAdminPasswordForm(ev) {
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      const errBox = document.getElementById('adminPasswordDialogError');
+      const btn = document.getElementById('adminPasswordSaveBtn');
+      const curEl = document.getElementById('mfCurrentPasswordInput');
+      const newEl = document.getElementById('mfNewPasswordInput');
+      const cfmEl = document.getElementById('mfConfirmNewPasswordInput');
+      if (errBox) { errBox.classList.add('hidden'); errBox.textContent = ''; }
+
+      const curPwd = String(curEl ? curEl.value : '');
+      if (!curPwd) {
+        if (errBox) { errBox.textContent = '请输入当前密码'; errBox.classList.remove('hidden'); }
+        curEl?.focus?.();
+        return;
+      }
+      if (!_validateChangePasswordFields(true)) {
+        if (newEl && newEl.getAttribute('aria-invalid') === 'true') newEl.focus?.();
+        else cfmEl?.focus?.();
+        return;
+      }
+
+      if (btn) btn.disabled = true;
+      try {
+        const res = await api('/api/auth/change-password', {
+          method: 'POST',
+          body: JSON.stringify({
+            current_password: curPwd,
+            new_password: newEl ? newEl.value : '',
+            confirm_password: cfmEl ? cfmEl.value : '',
+          }),
+        });
+        if (res && res.password_updated_at) _mfAuthState.passwordUpdatedAt = res.password_updated_at;
+        if (res && res.expires_at) _mfAuthState.expiresAt = res.expires_at;
+        closeAdminPasswordDialog();
+        showToast(res.message || '密码已更新，其他已登录设备已自动下线', 'success');
+      } catch (err) {
+        if (errBox) {
+          errBox.textContent = err.message || '修改密码失败';
+          errBox.classList.remove('hidden');
+        }
+        if (String(err && err.message || '').includes('当前密码')) {
+          curEl?.focus?.();
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
+    async function handleAdminLogout() {
+      if (typeof confirmLeaveSystemSettingsIfDirty === 'function' && !confirmLeaveSystemSettingsIfDirty()) return;
+      try {
+        await api('/api/auth/logout', { method: 'POST', body: '{}' });
+      } catch (_) {}
+      taskList = [];
+      currentTaskId = null;
+      if (typeof _sysCfgState === 'object' && _sysCfgState) {
+        _sysCfgState.servicesData = null;
+        _sysCfgState.openKeysData = null;
+        _sysCfgState.apiStatusData = null;
+        _sysCfgState.serviceDrafts = {};
+      }
+      enterAdminAuthLockScreen('login', '');
+      showToast('已安全退出登录', 'info');
+    }
+
+    // 交互后延迟校验监听（遵循 Modern Web Guidance validate-input-after-interaction：输入过程仅清除已解决错误，失焦后才提示）
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      const _setupFieldIds = new Set(['mfSetupPassword', 'mfSetupConfirmPassword']);
+      const _changeFieldIds = new Set(['mfCurrentPasswordInput', 'mfNewPasswordInput', 'mfConfirmNewPasswordInput']);
+      document.addEventListener('blur', (ev) => {
+        const t = ev.target;
+        if (!t || !t.id) return;
+        if (_setupFieldIds.has(t.id) && t.value) {
+          _mfAuthState.touchedFields.add(t);
+          _validateSetupFields(false);
+        } else if (_changeFieldIds.has(t.id) && t.value) {
+          _mfAuthState.touchedFields.add(t);
+          _validateChangePasswordFields(false);
+        }
+      }, true);
+      document.addEventListener('input', (ev) => {
+        const t = ev.target;
+        if (!t || !t.id) return;
+        if (_setupFieldIds.has(t.id) && _mfAuthState.touchedFields.has(t)) {
+          _validateSetupFields(false);
+        } else if (_changeFieldIds.has(t.id) && (_mfAuthState.touchedFields.has(t) || t.id === 'mfCurrentPasswordInput')) {
+          _validateChangePasswordFields(false);
+        }
+      });
+    }
+
+    // ── 13. 页面初始化 ───────────────────────────────────────
+    (async function init() {
+      const canEnterWorkspace = await bootstrapAdminAuth();
+      if (!canEnterWorkspace) return;
+      await loadWorkspaceData();
     })();
 
     // ── v2.6.36 剧集卡片内联专题子卡键盘收口（Escape 关闭并恢复原按钮焦点） ──
@@ -23708,6 +24617,62 @@
       </div>
     </div>
     <div id="ptSigninDetailBody" class="p-5 space-y-3.5 overflow-y-auto flex-1"></div>
+  </dialog>
+
+  <!-- 修改管理员 (admin) 登录密码弹窗 -->
+  <dialog id="adminPasswordDialog" closedby="closerequest" aria-labelledby="adminPasswordDialogTitle" class="m-auto rounded-2xl max-w-md w-[94vw] p-0 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2">
+        <i class="fa-solid fa-key text-indigo-600 dark:text-indigo-400 text-sm" aria-hidden="true"></i>
+        <h1 id="adminPasswordDialogTitle" class="text-sm font-bold">修改管理员密码</h1>
+      </div>
+      <form method="dialog" class="inline">
+        <button type="submit" aria-label="关闭修改密码弹窗" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">关闭</button>
+      </form>
+    </div>
+    <form id="adminChangePasswordForm" action="/api/auth/change-password" method="POST" onsubmit="submitAdminPasswordForm(event)" class="p-5 space-y-3 text-xs" novalidate>
+      <input type="text" name="username" value="admin" autocomplete="username" readonly tabindex="-1" aria-hidden="true" class="visually-hidden">
+      <div id="adminPasswordMetaText" class="text-[11px] text-slate-500 dark:text-slate-400">管理员账号：admin</div>
+      <div id="adminPasswordDialogError" role="alert" class="hidden p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-medium"></div>
+
+      <div class="mf-auth-field">
+        <label for="mfCurrentPasswordInput" class="mf-auth-label">当前密码 <span class="text-rose-500" aria-hidden="true">*</span></label>
+        <div class="mf-auth-input-wrap">
+          <input id="mfCurrentPasswordInput" name="current_password" type="password" autocomplete="current-password" enterkeyhint="next" required class="mf-auth-input">
+          <button type="button" id="mfCurrentTogglePwdBtn" onclick="toggleAuthPasswordVisibility('mfCurrentPasswordInput', 'mfCurrentTogglePwdBtn')" aria-pressed="false" aria-label="显示密码" class="mf-auth-pwd-toggle">
+            <i class="fa-solid fa-eye text-xs" aria-hidden="true"></i>
+          </button>
+        </div>
+      </div>
+
+      <div class="mf-auth-field">
+        <label for="mfNewPasswordInput" class="mf-auth-label">新密码 <span class="text-rose-500" aria-hidden="true">*</span></label>
+        <span id="mfNewPasswordHint" class="mf-auth-hint">长度 6–128 位，保存后其他已登录设备的会话将立即失效。</span>
+        <div class="mf-auth-input-wrap">
+          <input id="mfNewPasswordInput" name="new_password" type="password" autocomplete="new-password" minlength="6" maxlength="128" enterkeyhint="next" required aria-invalid="false" aria-describedby="mfNewPasswordHint" data-error="mfNewPasswordErr" class="mf-auth-input">
+          <button type="button" id="mfNewTogglePwdBtn" onclick="toggleAuthPasswordVisibility('mfNewPasswordInput', 'mfNewTogglePwdBtn')" aria-pressed="false" aria-label="显示密码" class="mf-auth-pwd-toggle">
+            <i class="fa-solid fa-eye text-xs" aria-hidden="true"></i>
+          </button>
+        </div>
+        <div id="mfNewPasswordErr" class="mf-auth-field-error">错误：请输入不少于 6 位且与当前密码不同的新密码。</div>
+      </div>
+
+      <div class="mf-auth-field">
+        <label for="mfConfirmNewPasswordInput" class="mf-auth-label">确认新密码 <span class="text-rose-500" aria-hidden="true">*</span></label>
+        <div class="mf-auth-input-wrap">
+          <input id="mfConfirmNewPasswordInput" name="confirm_password" type="password" autocomplete="new-password" minlength="6" maxlength="128" enterkeyhint="done" required aria-invalid="false" data-error="mfConfirmNewPasswordErr" class="mf-auth-input">
+          <button type="button" id="mfConfirmNewTogglePwdBtn" onclick="toggleAuthPasswordVisibility('mfConfirmNewPasswordInput', 'mfConfirmNewTogglePwdBtn')" aria-pressed="false" aria-label="显示密码" class="mf-auth-pwd-toggle">
+            <i class="fa-solid fa-eye text-xs" aria-hidden="true"></i>
+          </button>
+        </div>
+        <div id="mfConfirmNewPasswordErr" class="mf-auth-field-error">错误：两次输入的新密码不一致。</div>
+      </div>
+
+      <div class="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+        <button type="button" onclick="closeAdminPasswordDialog()" class="px-3.5 py-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-medium cursor-pointer">取消</button>
+        <button type="submit" id="adminPasswordSaveBtn" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer">保存新密码</button>
+      </div>
+    </form>
   </dialog>
 
   <div id="mfToastHost" aria-live="polite" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-md pointer-events-none"></div>

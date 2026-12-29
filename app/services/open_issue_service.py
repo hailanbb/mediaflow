@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -171,40 +172,110 @@ async def _find_latest_season_record_by_path(
     return await db.scalar(stmt.limit(1))
 
 
-async def _resolve_target_from_input(
-    db: AsyncSession, target: IssueTargetInput,
-) -> tuple[str, str, str, int | None, int | None]:
-    """所有寻址分支都要重新验证推导出的路径，包括数据库中的历史路径。"""
-    zone, show, season, tid, sn = await _locate_target(db, target)
-    show, show_zone = validate_and_classify_sandbox_path(show)
-    if season:
-        season, season_zone = validate_and_classify_sandbox_path(season)
-        if season_zone != zone or not (season == show or season.startswith(show + "/")):
-            raise OpenApiError(400, "INVALID_ARGUMENT", "定位出的剧季与剧目录不匹配")
-        inferred = _parse_season_from_dirname(posixpath.basename(season))
-        if inferred is not None and sn is not None and inferred != sn:
-            raise OpenApiError(400, "INVALID_ARGUMENT", "season_number 与目录标注的季号冲突")
-        if inferred is not None and show != posixpath.dirname(season):
-            raise OpenApiError(400, "INVALID_ARGUMENT", "季目录的 show_path 应为其直接上级剧目录")
-    if show_zone != zone:
-        raise OpenApiError(403, "PATH_OUT_OF_SANDBOX", "剧目录和季目录跨越了不同存储域")
-    return zone, show, season, tid, sn
+@dataclass(frozen=True)
+class _ItemValidationError:
+    status_code: int
+    code: str
+    rel_field: str
+    reason: str
+    index: int
+    external_issue_id: str | None = None
 
 
-async def _locate_target(
+@dataclass(frozen=True)
+class _ResolvedIssuePlan:
+    index: int
+    req: IssueCreateRequest
+    req_hash: str
+    ext_id: str | None
+    legacy_key: str | None
+    reuse_issue_id: str | None = None
+    requested_scope: str = "legacy"
+    storage_zone: str = ""
+    show_path: str = ""
+    season_path: str = ""
+    tmdb_id: int | None = None
+    season_number: int | None = None
+
+
+def _format_item_error_detail(err: _ItemValidationError, *, batch: bool) -> dict[str, Any]:
+    if batch:
+        field = f"items.{err.index}.{err.rel_field}" if err.rel_field else f"items.{err.index}"
+    else:
+        field = err.rel_field or "request"
+    detail: dict[str, Any] = {
+        "field": field,
+        "reason": scrub_sensitive_text(err.reason),
+        "code": err.code,
+    }
+    if batch:
+        detail["index"] = err.index
+    if err.external_issue_id:
+        detail["external_issue_id"] = scrub_sensitive_text(err.external_issue_id)
+    return detail
+
+
+def _raise_aggregated_issue_errors(errors: list[_ItemValidationError], *, batch: bool) -> None:
+    first = errors[0]
+    bad_indices = {e.index for e in errors}
+    details = [_format_item_error_detail(e, batch=batch) for e in errors]
+    if batch and (len(bad_indices) > 1 or len(errors) > 1):
+        message = f"批次校验失败，{len(bad_indices)} 个条目不符合受理条件"
+    else:
+        message = first.reason
+    raise OpenApiError(first.status_code, first.code, message, details=details)
+
+
+async def _resolve_target_from_input_collect(
     db: AsyncSession,
     target: IssueTargetInput,
-) -> tuple[str, str, str, int | None, int | None]:
-    """解析并校验自然键，返回 (storage_zone, show_path, season_path, tmdb_id, season_number)。"""
+    index: int,
+    ext_id: str | None,
+) -> tuple[tuple[str, str, str, int | None, int | None] | None, list[_ItemValidationError]]:
+    """解析并校验传统单季自然键，收集字段级业务错误并返回 (resolved, errors)。"""
+    errs: list[_ItemValidationError] = []
+
+    def _add(status_code: int, code: str, rel_field: str, reason: str) -> None:
+        errs.append(_ItemValidationError(
+            status_code=status_code,
+            code=code,
+            rel_field=rel_field,
+            reason=reason,
+            index=index,
+            external_issue_id=ext_id,
+        ))
+
     raw_season = (target.season_path or "").strip()
     raw_show = (target.show_path or "").strip()
+    default_path_field = "target.season_path" if raw_season else ("target.show_path" if raw_show else "target.tmdb_id")
+    show_field = "target.show_path" if raw_show else default_path_field
+    season_field = "target.season_path" if raw_season else default_path_field
+
+    located: tuple[str, str, str, int | None, int | None] | None = None
 
     if raw_season:
-        norm_season, zone = validate_and_classify_sandbox_path(raw_season)
+        norm_season = ""
+        zone = ""
+        try:
+            norm_season, zone = validate_and_classify_sandbox_path(raw_season)
+        except OpenApiError as exc:
+            _add(exc.status_code, exc.code, "target.season_path", exc.message)
+
+        norm_show = ""
+        show_zone = ""
         if raw_show:
-            norm_show, show_zone = validate_and_classify_sandbox_path(raw_show)
+            try:
+                norm_show, show_zone = validate_and_classify_sandbox_path(raw_show)
+            except OpenApiError as exc:
+                _add(exc.status_code, exc.code, "target.show_path", exc.message)
+
+        if errs:
+            return None, errs
+
+        if raw_show:
             if show_zone != zone or not (norm_season == norm_show or norm_season.startswith(norm_show + "/")):
-                raise OpenApiError(400, "INVALID_ARGUMENT", "season_path 必须位于 show_path 同一存储域及目录层级下")
+                _add(400, "INVALID_ARGUMENT", "target.season_path", "season_path 必须位于 show_path 同一存储域及目录层级下")
+                return None, errs
         else:
             rec = await _find_latest_season_record_by_path(db, season_path=norm_season)
             if rec and rec.show_path:
@@ -238,10 +309,15 @@ async def _locate_target(
             elif rec and rec.tmdb_id and str(rec.tmdb_id).isdigit():
                 tid = int(rec.tmdb_id)
 
-        return zone, norm_show, norm_season, tid, sn
+        located = (zone, norm_show, norm_season, tid, sn)
 
-    if raw_show:
-        norm_show, zone = validate_and_classify_sandbox_path(raw_show)
+    elif raw_show:
+        try:
+            norm_show, zone = validate_and_classify_sandbox_path(raw_show)
+        except OpenApiError as exc:
+            _add(exc.status_code, exc.code, "target.show_path", exc.message)
+            return None, errs
+
         sn = target.season_number
         norm_season = ""
         if sn is not None:
@@ -272,72 +348,121 @@ async def _locate_target(
             extracted = extract_dir_tmdb_id(posixpath.basename(norm_show))
             if extracted.isdigit():
                 tid = int(extracted)
-        return zone, norm_show, norm_season, tid, sn
+        located = (zone, norm_show, norm_season, tid, sn)
 
-    # 仅提供 tmdb_id (+ 可选 season_number) 的自然键反查
-    assert target.tmdb_id is not None
-    stmt = (
-        select(SeasonRecord)
-        .join(Task, SeasonRecord.task_id == Task.id)
-        .where(SeasonRecord.tmdb_id == str(target.tmdb_id))
-    )
-    if target.season_number is not None:
-        stmt = stmt.where(SeasonRecord.season_number == target.season_number)
-    stmt = stmt.order_by(
-        Task.updated_at.desc(),
-        literal_column("tasks.rowid").desc(),
-        SeasonRecord.updated_at.desc(),
-        literal_column("season_records.rowid").desc(),
-    )
-    all_rows = list((await db.scalars(stmt)).all())
-    if not all_rows:
-        raise OpenApiError(
-            404,
-            "TARGET_NOT_FOUND",
-            f"未在已建档记录中找到 TMDB ID={target.tmdb_id} 的目录，请在 target 中直接提供 season_path",
+    else:
+        assert target.tmdb_id is not None
+        stmt = (
+            select(SeasonRecord)
+            .join(Task, SeasonRecord.task_id == Task.id)
+            .where(SeasonRecord.tmdb_id == str(target.tmdb_id))
         )
-    active_rows = [r for r in all_rows if r.status not in ("source_absent", "cleaned_redundant", "archived")]
-    pool = active_rows or all_rows
-
-    if target.season_number is not None:
-        by_path: dict[str, SeasonRecord] = {}
-        for r in pool:
-            np = normalize_dir_path(r.season_path)
-            if np and np not in by_path:
-                by_path[np] = r
-        if len(by_path) > 1:
-            raise OpenApiError(
-                409,
-                "TARGET_AMBIGUOUS",
-                f"TMDB ID={target.tmdb_id} S{target.season_number:02d} 命中 {len(by_path)} 个不同目录，请补充精确 season_path",
+        if target.season_number is not None:
+            stmt = stmt.where(SeasonRecord.season_number == target.season_number)
+        stmt = stmt.order_by(
+            Task.updated_at.desc(),
+            literal_column("tasks.rowid").desc(),
+            SeasonRecord.updated_at.desc(),
+            literal_column("season_records.rowid").desc(),
+        )
+        all_rows = list((await db.scalars(stmt)).all())
+        if not all_rows:
+            _add(
+                404,
+                "TARGET_NOT_FOUND",
+                "target.tmdb_id",
+                f"未在已建档记录中找到 TMDB ID={target.tmdb_id} 的目录，请在 target 中直接提供 season_path",
             )
-        if not by_path:
-            raise OpenApiError(404, "TARGET_NOT_FOUND", "该剧季没有可用的物理路径")
-        chosen = next(iter(by_path.values()))
-        norm_season, zone = validate_and_classify_sandbox_path(chosen.season_path)
-        norm_show = normalize_dir_path(chosen.show_path) or norm_season
-        return zone, norm_show, norm_season, target.tmdb_id, chosen.season_number
+            return None, errs
+        active_rows = [r for r in all_rows if r.status not in ("source_absent", "cleaned_redundant", "archived")]
+        pool = active_rows or all_rows
 
-    by_show: dict[str, SeasonRecord] = {}
-    for r in pool:
-        ns = normalize_dir_path(r.show_path)
-        if ns and ns not in by_show:
-            by_show[ns] = r
-    if len(by_show) > 1:
-        raise OpenApiError(
-            409,
-            "TARGET_AMBIGUOUS",
-            f"TMDB ID={target.tmdb_id} 命中 {len(by_show)} 个不同剧集根目录，请补充精确 season_path 或 show_path",
-        )
-    if not by_show:
-        raise OpenApiError(404, "TARGET_NOT_FOUND", "该作品没有可用的物理路径")
-    chosen = next(iter(by_show.values()))
-    norm_show, zone = validate_and_classify_sandbox_path(chosen.show_path)
-    distinct_sp = {normalize_dir_path(r.season_path): r for r in pool if normalize_dir_path(r.show_path) == norm_show}
-    if len(distinct_sp) == 1:
-        only_r = next(iter(distinct_sp.values()))
-        return zone, norm_show, normalize_dir_path(only_r.season_path), target.tmdb_id, only_r.season_number
-    return zone, norm_show, "", target.tmdb_id, None
+        if target.season_number is not None:
+            by_path: dict[str, SeasonRecord] = {}
+            for r in pool:
+                np = normalize_dir_path(r.season_path)
+                if np and np not in by_path:
+                    by_path[np] = r
+            if len(by_path) > 1:
+                _add(
+                    409,
+                    "TARGET_AMBIGUOUS",
+                    "target.tmdb_id",
+                    f"TMDB ID={target.tmdb_id} S{target.season_number:02d} 命中 {len(by_path)} 个不同目录，请补充精确 season_path",
+                )
+                return None, errs
+            if not by_path:
+                _add(404, "TARGET_NOT_FOUND", "target.tmdb_id", "该剧季没有可用的物理路径")
+                return None, errs
+            chosen = next(iter(by_path.values()))
+            try:
+                norm_season, zone = validate_and_classify_sandbox_path(chosen.season_path)
+            except OpenApiError as exc:
+                _add(exc.status_code, exc.code, "target.tmdb_id", exc.message)
+                return None, errs
+            norm_show = normalize_dir_path(chosen.show_path) or norm_season
+            located = (zone, norm_show, norm_season, target.tmdb_id, chosen.season_number)
+        else:
+            by_show: dict[str, SeasonRecord] = {}
+            for r in pool:
+                ns = normalize_dir_path(r.show_path)
+                if ns and ns not in by_show:
+                    by_show[ns] = r
+            if len(by_show) > 1:
+                _add(
+                    409,
+                    "TARGET_AMBIGUOUS",
+                    "target.tmdb_id",
+                    f"TMDB ID={target.tmdb_id} 命中 {len(by_show)} 个不同剧集根目录，请补充精确 season_path 或 show_path",
+                )
+                return None, errs
+            if not by_show:
+                _add(404, "TARGET_NOT_FOUND", "target.tmdb_id", "该作品没有可用的物理路径")
+                return None, errs
+            chosen = next(iter(by_show.values()))
+            try:
+                norm_show, zone = validate_and_classify_sandbox_path(chosen.show_path)
+            except OpenApiError as exc:
+                _add(exc.status_code, exc.code, "target.tmdb_id", exc.message)
+                return None, errs
+            distinct_sp = {normalize_dir_path(r.season_path): r for r in pool if normalize_dir_path(r.show_path) == norm_show}
+            if len(distinct_sp) == 1:
+                only_r = next(iter(distinct_sp.values()))
+                located = (zone, norm_show, normalize_dir_path(only_r.season_path), target.tmdb_id, only_r.season_number)
+            else:
+                located = (zone, norm_show, "", target.tmdb_id, None)
+
+    assert located is not None
+    zone, show, season, tid, sn = located
+    try:
+        show, show_zone = validate_and_classify_sandbox_path(show)
+    except OpenApiError as exc:
+        _add(exc.status_code, exc.code, show_field, exc.message)
+        return None, errs
+
+    if season:
+        try:
+            season, season_zone = validate_and_classify_sandbox_path(season)
+        except OpenApiError as exc:
+            _add(exc.status_code, exc.code, season_field, exc.message)
+            return None, errs
+        if season_zone != zone or not (season == show or season.startswith(show + "/")):
+            _add(400, "INVALID_ARGUMENT", season_field, "定位出的剧季与剧目录不匹配")
+        inferred = _parse_season_from_dirname(posixpath.basename(season))
+        if inferred is not None and sn is not None and inferred != sn:
+            _add(
+                400,
+                "INVALID_ARGUMENT",
+                "target.season_number" if target.season_number is not None else season_field,
+                "season_number 与目录标注的季号冲突",
+            )
+        if inferred is not None and show != posixpath.dirname(season):
+            _add(400, "INVALID_ARGUMENT", show_field, "季目录的 show_path 应为其直接上级剧目录")
+    if show_zone != zone:
+        _add(403, "PATH_OUT_OF_SANDBOX", show_field, "剧目录和季目录跨越了不同存储域")
+    if errs:
+        return None, errs
+    return (zone, show, season, tid, sn), []
 
 
 def serialize_external_issue(row: ExternalDirectoryIssue, *, deduplicated: bool = False) -> IssueRecordOut:
@@ -1611,104 +1736,249 @@ def _compute_issue_request_hash(req: IssueCreateRequest) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-async def _resolve_issue_execution_mode(
+async def _resolve_issue_execution_mode_collect(
     db: AsyncSession,
     target: IssueTargetInput,
     principal: OpenApiKeyPrincipal,
-) -> tuple[str, str, str, str, int | None, int | None]:
-    """根据显式 target.scope 与当前 Key 绑定的 issue_policy 判定受理模式与受管范围。
+    index: int,
+    ext_id: str | None,
+) -> tuple[tuple[str, str, str, str, int | None, int | None] | None, list[_ItemValidationError]]:
+    """根据显式 target.scope 与当前 Key 绑定的 issue_policy 判定受理模式并收集该条目全部独立业务错误。
 
-    返回: (requested_scope, storage_zone, show_path, season_path, tmdb_id, season_number)
+    返回: ((requested_scope, storage_zone, show_path, season_path, tmdb_id, season_number) | None, errors)
     """
     policy = principal.issue_policy
     raw_show = (target.show_path or "").strip()
     raw_season = (target.season_path or "").strip()
     raw_exp_dir = (target.expected_directory_id or "").strip()
+    item_errors: list[_ItemValidationError] = []
+
+    def _add(status_code: int, code: str, rel_field: str, reason: str) -> None:
+        item_errors.append(_ItemValidationError(
+            status_code=status_code,
+            code=code,
+            rel_field=rel_field,
+            reason=reason,
+            index=index,
+            external_issue_id=ext_id,
+        ))
 
     if target.scope == "show_tree":
         if not raw_show:
-            raise OpenApiError(400, "INVALID_ARGUMENT", "scope=show_tree 必须提供非空 show_path")
+            _add(400, "INVALID_ARGUMENT", "target.show_path", "scope=show_tree 必须提供非空 show_path")
         if raw_season:
-            raise OpenApiError(400, "INVALID_ARGUMENT", "scope=show_tree 禁止同时传入 season_path")
+            _add(400, "INVALID_ARGUMENT", "target.season_path", "scope=show_tree 禁止同时传入 season_path")
         if target.season_number is not None:
-            raise OpenApiError(400, "INVALID_ARGUMENT", "scope=show_tree 禁止同时传入 season_number")
+            _add(400, "INVALID_ARGUMENT", "target.season_number", "scope=show_tree 禁止同时传入 season_number")
         if not policy.is_show_tree_enabled:
-            raise OpenApiError(
+            _add(
                 403,
                 "FORBIDDEN_SCOPE",
+                "target.scope",
                 "当前开放 API Key 未启用整剧核查策略或尚未绑定允许的 TV 路径前缀与存储域",
             )
-        norm_show, zone = validate_and_classify_sandbox_path(raw_show)
-        ok_path, reason = _check_policy_path_allowed(norm_show, zone, policy)
-        if not ok_path:
-            raise OpenApiError(403, "PATH_OUT_OF_SANDBOX", reason)
+            return None, item_errors
+        norm_show = ""
+        zone = ""
+        if raw_show:
+            try:
+                norm_show, zone = validate_and_classify_sandbox_path(raw_show)
+            except OpenApiError as exc:
+                _add(exc.status_code, exc.code, "target.show_path", exc.message)
+            else:
+                ok_path, reason = _check_policy_path_allowed(norm_show, zone, policy)
+                if not ok_path:
+                    _add(403, "PATH_OUT_OF_SANDBOX", "target.show_path", reason)
+        if item_errors:
+            return None, item_errors
         tid = target.tmdb_id
         if tid is None:
             extracted = extract_dir_tmdb_id(posixpath.basename(norm_show))
             if extracted.isdigit():
                 tid = int(extracted)
-        return "show_tree", zone, norm_show, "", tid, None
+        return ("show_tree", zone, norm_show, "", tid, None), []
 
     # 未传 scope：若当前 Key 锁定为正式整剧模式，禁止退回旧无范围写入路径（§4.5）
     if policy.mode == "show_tree_strict":
-        raise OpenApiError(
+        _add(
             400,
             "INVALID_ARGUMENT",
+            "target.scope",
             "当前开放 API Key 已配置为正式整剧模式 (show_tree_strict)，请在 target 中显式传入 scope='show_tree'",
         )
+        return None, item_errors
 
     # 兼容现版 cd2spect：show_tree_compat 策略下，无季参数的 show_path 请求走整剧只读核查（§4.4）
     if policy.mode == "show_tree_compat" and raw_show and not raw_season and target.season_number is None:
         if not policy.is_show_tree_enabled:
-            raise OpenApiError(
+            _add(
                 403,
                 "FORBIDDEN_SCOPE",
+                "target.show_path",
                 "当前开放 API Key 的整剧兼容策略尚未绑定有效路径前缀与存储域，已拦截受理",
             )
-        norm_show, zone = validate_and_classify_sandbox_path(raw_show)
+            return None, item_errors
+        try:
+            norm_show, zone = validate_and_classify_sandbox_path(raw_show)
+        except OpenApiError as exc:
+            _add(exc.status_code, exc.code, "target.show_path", exc.message)
+            return None, item_errors
         ok_path, reason = _check_policy_path_allowed(norm_show, zone, policy)
         if not ok_path:
-            raise OpenApiError(403, "PATH_OUT_OF_SANDBOX", reason)
+            _add(403, "PATH_OUT_OF_SANDBOX", "target.show_path", reason)
+            return None, item_errors
         tid = target.tmdb_id
         if tid is None:
             extracted = extract_dir_tmdb_id(posixpath.basename(norm_show))
             if extracted.isdigit():
                 tid = int(extracted)
-        return "show_tree", zone, norm_show, "", tid, None
+        return ("show_tree", zone, norm_show, "", tid, None), []
 
     # 其余身份或显式季请求沿用传统单季契约
     if raw_exp_dir:
-        raise OpenApiError(400, "INVALID_ARGUMENT", "expected_directory_id 仅在整剧核查模式下支持")
+        _add(400, "INVALID_ARGUMENT", "target.expected_directory_id", "expected_directory_id 仅在整剧核查模式下支持")
     if not (raw_show or raw_season or target.tmdb_id):
-        raise OpenApiError(400, "INVALID_ARGUMENT", "请提供 season_path、show_path 或 tmdb_id")
-    zone, show, season, tid, sn = await _resolve_target_from_input(db, target)
-    return "legacy", zone, show, season, tid, sn
+        _add(400, "INVALID_ARGUMENT", "target", "请提供 season_path、show_path 或 tmdb_id")
+        return None, item_errors
+    resolved_legacy, legacy_errors = await _resolve_target_from_input_collect(db, target, index, ext_id)
+    item_errors.extend(legacy_errors)
+    if item_errors or resolved_legacy is None:
+        return None, item_errors
+    zone, show, season, tid, sn = resolved_legacy
+    return ("legacy", zone, show, season, tid, sn), []
 
 
-async def _register_or_dedup_issue(
+async def _prevalidate_issue_batch(
     db: AsyncSession,
-    req: IssueCreateRequest,
+    requests: list[IssueCreateRequest],
     principal: OpenApiKeyPrincipal,
-    legacy_key: str | None,
+    key: str,
+    batch: bool,
     cutoff: datetime,
+) -> tuple[list[_ResolvedIssuePlan], list[_ItemValidationError]]:
+    """只读预校验：无写盘、不遇错即停，一次收集全部可独立判断的业务坏项及批内外部单号冲突。"""
+    plans: list[_ResolvedIssuePlan] = []
+    errors: list[_ItemValidationError] = []
+    seen_show_tree_ext_ids: dict[str, tuple[str, int]] = {}
+
+    for index, req in enumerate(requests):
+        req_hash = _compute_issue_request_hash(req)
+        ext_id = (req.external_issue_id or "").strip() or None
+        legacy_key = f"{key}#{index}" if key and batch else (key or None)
+
+        if legacy_key:
+            legacy = await db.scalar(select(ExternalDirectoryIssue).where(
+                ExternalDirectoryIssue.idempotency_key == legacy_key,
+                ExternalDirectoryIssue.api_key_id == principal.key_id,
+                ExternalDirectoryIssue.created_at >= cutoff,
+            ))
+            if legacy is not None:
+                if legacy.request_hash != req_hash or legacy.notify_webhook != req.notify_webhook:
+                    errors.append(_ItemValidationError(
+                        status_code=409,
+                        code="IDEMPOTENCY_CONFLICT",
+                        rel_field="" if batch else "Idempotency-Key",
+                        reason="原工单与本次提交内容不一致",
+                        index=index,
+                        external_issue_id=ext_id,
+                    ))
+                    continue
+                plans.append(_ResolvedIssuePlan(
+                    index=index,
+                    req=req,
+                    req_hash=req_hash,
+                    ext_id=ext_id,
+                    legacy_key=legacy_key,
+                    reuse_issue_id=legacy.id,
+                ))
+                continue
+
+        resolved, item_errors = await _resolve_issue_execution_mode_collect(
+            db, req.target, principal, index, ext_id
+        )
+        if item_errors or resolved is None:
+            errors.extend(item_errors)
+            continue
+
+        requested_scope, zone, show, season, tid, sn = resolved
+        reuse_issue_id: str | None = None
+
+        if requested_scope == "show_tree" and ext_id:
+            alias = await db.scalar(select(ExternalIssueAlias).where(
+                ExternalIssueAlias.api_key_id == principal.key_id,
+                ExternalIssueAlias.external_issue_id == ext_id,
+            ))
+            if alias is not None:
+                if alias.request_hash != req_hash:
+                    errors.append(_ItemValidationError(
+                        status_code=409,
+                        code="IDEMPOTENCY_CONFLICT",
+                        rel_field="external_issue_id",
+                        reason="同一 external_issue_id 的请求内容与原受理记录不一致，不能修改既有工单",
+                        index=index,
+                        external_issue_id=ext_id,
+                    ))
+                    continue
+                existing_by_alias = await db.get(ExternalDirectoryIssue, alias.issue_id)
+                if existing_by_alias is not None:
+                    reuse_issue_id = existing_by_alias.id
+            else:
+                prev_seen = seen_show_tree_ext_ids.get(ext_id)
+                if prev_seen is not None:
+                    prev_hash, _prev_idx = prev_seen
+                    if prev_hash != req_hash:
+                        errors.append(_ItemValidationError(
+                            status_code=409,
+                            code="IDEMPOTENCY_CONFLICT",
+                            rel_field="external_issue_id",
+                            reason="同批次内重复的 external_issue_id 请求内容不一致，不能映射不同工单",
+                            index=index,
+                            external_issue_id=ext_id,
+                        ))
+                        continue
+                else:
+                    seen_show_tree_ext_ids[ext_id] = (req_hash, index)
+
+        plans.append(_ResolvedIssuePlan(
+            index=index,
+            req=req,
+            req_hash=req_hash,
+            ext_id=ext_id,
+            legacy_key=legacy_key,
+            reuse_issue_id=reuse_issue_id,
+            requested_scope=requested_scope,
+            storage_zone=zone,
+            show_path=show,
+            season_path=season,
+            tmdb_id=tid,
+            season_number=sn,
+        ))
+
+    return plans, errors
+
+
+async def _register_resolved_issue_plan(
+    db: AsyncSession,
+    plan: _ResolvedIssuePlan,
+    principal: OpenApiKeyPrincipal,
     now_utc: datetime,
 ) -> tuple[ExternalDirectoryIssue, bool]:
-    """仅在调用者的短事务内工作，不提交、不发起网络请求。"""
-    req_hash = _compute_issue_request_hash(req)
-    # 升级后 24 小时内兼容旧版单条记录和批次分项键，绝不命中别人的回执。
-    if legacy_key:
-        legacy = await db.scalar(select(ExternalDirectoryIssue).where(
-            ExternalDirectoryIssue.idempotency_key == legacy_key,
-            ExternalDirectoryIssue.api_key_id == principal.key_id,
-            ExternalDirectoryIssue.created_at >= cutoff,
-        ))
-        if legacy:
-            if legacy.request_hash != req_hash or legacy.notify_webhook != req.notify_webhook:
-                raise OpenApiError(409, "IDEMPOTENCY_CONFLICT", "原工单与本次提交内容不一致")
-            return legacy, False
+    """仅在调用者的 BEGIN IMMEDIATE 短事务内工作，不提交、不发起网络请求。"""
+    req = plan.req
+    req_hash = plan.req_hash
+    ext_id = plan.ext_id
 
-    requested_scope, zone, show, season, tid, sn = await _resolve_issue_execution_mode(db, req.target, principal)
-    ext_id = (req.external_issue_id or "").strip() or None
+    if plan.reuse_issue_id:
+        existing = await db.get(ExternalDirectoryIssue, plan.reuse_issue_id)
+        if existing is not None:
+            return existing, False
+
+    requested_scope = plan.requested_scope
+    zone = plan.storage_zone
+    show = plan.show_path
+    season = plan.season_path
+    tid = plan.tmdb_id
+    sn = plan.season_number
 
     if requested_scope == "show_tree":
         # 1. 整剧模式持久化 external_issue_id 受理映射（同号同正文复用，同号改正文拒绝 §5.3）
@@ -1842,12 +2112,42 @@ async def _register_or_dedup_issue(
     return row, True
 
 
+async def _check_existing_submission(
+    db: AsyncSession,
+    digest: str,
+    body_hash: str,
+    principal: OpenApiKeyPrincipal,
+    *,
+    cutoff: datetime | None = None,
+) -> list[IssueRecordOut] | None:
+    """检查 24 小时批次/单条幂等回执；同键同参返回原回执，同键异参抛出全局 409（不伪造条目下标）。"""
+    from app.models.external_issue import IssueSubmission
+
+    stmt = select(IssueSubmission).where(IssueSubmission.key_digest == digest)
+    if cutoff is not None:
+        stmt = stmt.where(IssueSubmission.created_at >= cutoff)
+    previous = await db.scalar(stmt)
+    if previous is None:
+        return None
+    if previous.request_hash != body_hash:
+        raise OpenApiError(409, "IDEMPOTENCY_CONFLICT", "同一 Idempotency-Key 的请求内容或批次顺序已变化")
+    ids = json.loads(previous.issue_ids_json)
+    rows = (await db.scalars(select(ExternalDirectoryIssue).where(
+        ExternalDirectoryIssue.id.in_(ids),
+        ExternalDirectoryIssue.api_key_id == principal.key_id,
+    ))).all()
+    records = {r.id: r for r in rows}
+    if any(i not in records for i in ids):
+        raise OpenApiError(409, "IDEMPOTENCY_CONFLICT", "原受理回执不完整，请核对工单记录")
+    return [serialize_external_issue(records[i], deduplicated=True) for i in ids]
+
+
 async def _accept_issues(
     body: IssueCreateRequest | IssueBatchCreateRequest,
     principal: OpenApiKeyPrincipal,
     idempotency_key: str | None,
 ) -> tuple[list[IssueRecordOut], list[str]]:
-    """在 SQLite 写事务内串行检查和登记整批，任一项无效会回滚整批。"""
+    """三段式原子受理：只读预校验 → 统一错误汇总 → BEGIN IMMEDIATE 并发复验与事务登记。"""
     from app.models.external_issue import IssueSubmission
 
     batch = isinstance(body, IssueBatchCreateRequest)
@@ -1858,34 +2158,42 @@ async def _accept_issues(
     digest = hashlib.sha256(json.dumps([principal.key_id, batch, key]).encode()).hexdigest()
     params = [_canonical_issue_request_dict(r) for r in requests]
     body_hash = hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()
+
+    # 1. 只读预校验（不占写锁，一次性汇总全部可独立判断的业务坏项）
+    async with async_session() as db_ro:
+        now_ro = datetime.now(timezone.utc)
+        cutoff_ro = now_ro - timedelta(hours=24)
+        if key:
+            replayed = await _check_existing_submission(db_ro, digest, body_hash, principal, cutoff=cutoff_ro)
+            if replayed is not None:
+                return replayed, []
+        _ro_plans, ro_errors = await _prevalidate_issue_batch(db_ro, requests, principal, key, batch, cutoff_ro)
+        if ro_errors:
+            _raise_aggregated_issue_errors(ro_errors, batch=batch)
+
+    # 2. BEGIN IMMEDIATE 短写事务内重新确认并发状态并原子登记整批
     async with async_session() as db:
         await db.execute(text("BEGIN IMMEDIATE"))
         now = datetime.now(timezone.utc)
         cutoff = now - timedelta(hours=24)
         if key:
-            await db.execute(delete(IssueSubmission).where(IssueSubmission.created_at < cutoff))
-            previous = await db.get(IssueSubmission, digest)
-            if previous:
-                if previous.request_hash != body_hash:
-                    raise OpenApiError(409, "IDEMPOTENCY_CONFLICT", "同一 Idempotency-Key 的请求内容或批次顺序已变化")
-                ids = json.loads(previous.issue_ids_json)
-                rows = (await db.scalars(select(ExternalDirectoryIssue).where(
-                    ExternalDirectoryIssue.id.in_(ids),
-                    ExternalDirectoryIssue.api_key_id == principal.key_id,
-                ))).all()
-                records = {r.id: r for r in rows}
-                if any(i not in records for i in ids):
-                    raise OpenApiError(409, "IDEMPOTENCY_CONFLICT", "原受理回执不完整，请核对工单记录")
-                return [serialize_external_issue(records[i], deduplicated=True) for i in ids], []
+            replayed = await _check_existing_submission(db, digest, body_hash, principal, cutoff=cutoff)
+            if replayed is not None:
+                return replayed, []
 
-        created, out = [], []
-        for index, req in enumerate(requests):
-            legacy_key = f"{key}#{index}" if key and batch else key
-            row, fresh = await _register_or_dedup_issue(db, req, principal, legacy_key, cutoff, now)
+        plans, errors = await _prevalidate_issue_batch(db, requests, principal, key, batch, cutoff)
+        if errors:
+            _raise_aggregated_issue_errors(errors, batch=batch)
+
+        created: list[str] = []
+        out: list[IssueRecordOut] = []
+        for plan in plans:
+            row, fresh = await _register_resolved_issue_plan(db, plan, principal, now)
             if fresh:
                 created.append(row.id)
             out.append(serialize_external_issue(row, deduplicated=not fresh))
         if key:
+            await db.execute(delete(IssueSubmission).where(IssueSubmission.created_at < cutoff))
             db.add(IssueSubmission(
                 key_digest=digest,
                 request_hash=body_hash,

@@ -52,8 +52,24 @@ class DataEnvelope(_StrictWhiteListModel, Generic[T]):
 
 
 class OpenApiErrorDetail(_StrictWhiteListModel):
-    field: str = Field(examples=["tmdb_id"])
-    reason: str = Field(examples=["Input should be greater than 0"])
+    field: str = Field(examples=["items.3.target.show_path"])
+    reason: str = Field(examples=["目录不在受管范围内"])
+    index: int | None = Field(
+        default=None,
+        ge=0,
+        examples=[3],
+        description="批量请求中对应原始 items 数组的下标（从 0 开始）；非条目级错误省略",
+    )
+    code: str | None = Field(
+        default=None,
+        examples=["PATH_OUT_OF_SANDBOX"],
+        description="当前错误明细对应的机器可读错误码",
+    )
+    external_issue_id: str | None = Field(
+        default=None,
+        examples=["cd2s-10003"],
+        description="外部系统提交的工单号；仅在原始输入存在且为有效非空字符串时返回",
+    )
 
 
 class OpenApiErrorBody(_StrictWhiteListModel):
@@ -99,7 +115,7 @@ class OpenServiceHealthOut(_StrictWhiteListModel):
 
 class SystemOverviewOut(_StrictWhiteListModel):
     app_name: str = "MediaFlow"
-    version: str = Field(examples=["2.6.47"])
+    version: str = Field(examples=["2.6.48"])
     runtime_status: str = "running"
     services_configured: dict[str, bool] = Field(default_factory=dict)
     service_health: dict[str, OpenServiceHealthOut] = Field(
