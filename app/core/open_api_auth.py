@@ -30,6 +30,9 @@ from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBea
 from app.config import Settings, get_settings
 
 VALID_OPEN_SCOPES = frozenset({"read:all", "pt:search", "issue:submit"})
+VALID_ISSUE_POLICY_MODES = frozenset({"legacy", "show_tree_compat", "show_tree_strict"})
+VALID_ISSUE_STORAGE_ZONES = frozenset({"source_root", "archive_root"})
+DEFAULT_ISSUE_RULES_VERSION = "emby-v1.2"
 
 _SENSITIVE_QUERY_KEYS = frozenset({
     "passkey",
@@ -101,6 +104,134 @@ class OpenApiError(Exception):
 
 
 @dataclass(frozen=True)
+class OpenIssuePolicy:
+    """单把开放 API Key 绑定的异常工单处理策略（默认 legacy；整剧模式默认严格只读）。"""
+
+    mode: str = "legacy"  # legacy | show_tree_compat | show_tree_strict
+    allowed_prefixes: tuple[str, ...] = ()
+    allowed_zones: tuple[str, ...] = ("source_root", "archive_root")
+    rules_version: str = DEFAULT_ISSUE_RULES_VERSION
+    allow_source_refresh: bool = False
+    allow_source_scrape: bool = False
+    allow_archive_scrape: bool = False
+    allow_root_nfo_scrape: bool = False
+    allow_root_poster_scrape: bool = False
+    allow_episode_nfo_scrape: bool = False
+    mp_path_mapping_verified: bool = False
+    mp_non_overwrite_verified: bool = False
+    mp_storage: str = "local"
+    mp_path_prefix_map: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def is_show_tree_enabled(self) -> bool:
+        return (
+            self.mode in ("show_tree_compat", "show_tree_strict")
+            and bool(self.allowed_prefixes)
+            and bool(self.allowed_zones)
+        )
+
+    @property
+    def is_read_only(self) -> bool:
+        return not (
+            self.allow_source_refresh
+            or self.allow_source_scrape
+            or self.allow_archive_scrape
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "allowed_prefixes": list(self.allowed_prefixes),
+            "allowed_zones": list(self.allowed_zones),
+            "rules_version": self.rules_version,
+            "allow_source_refresh": self.allow_source_refresh,
+            "allow_source_scrape": self.allow_source_scrape,
+            "allow_archive_scrape": self.allow_archive_scrape,
+            "allow_root_nfo_scrape": self.allow_root_nfo_scrape,
+            "allow_root_poster_scrape": self.allow_root_poster_scrape,
+            "allow_episode_nfo_scrape": self.allow_episode_nfo_scrape,
+            "mp_path_mapping_verified": self.mp_path_mapping_verified,
+            "mp_non_overwrite_verified": self.mp_non_overwrite_verified,
+            "mp_storage": self.mp_storage,
+            "mp_path_prefix_map": dict(self.mp_path_prefix_map),
+            "show_tree_ready": self.is_show_tree_enabled,
+            "read_only": self.is_read_only,
+        }
+
+
+def _normalize_policy_path(raw: str) -> str:
+    val = str(raw or "").strip()
+    if not val or "\\" in val or any(ord(c) < 32 for c in val) or not val.startswith("/"):
+        return ""
+    segs = [s for s in val.split("/") if s]
+    if any(s in (".", "..") for s in segs):
+        return ""
+    return "/" + "/".join(segs) if segs else "/"
+
+
+def parse_open_issue_policy(raw_policy: Any) -> OpenIssuePolicy:
+    """宽容解析已存储的 issue_policy；非法或未知模式安全回退为 legacy 只读。"""
+    if not isinstance(raw_policy, dict):
+        return OpenIssuePolicy()
+    mode = str(raw_policy.get("mode") or "legacy").strip()
+    if mode not in VALID_ISSUE_POLICY_MODES:
+        mode = "legacy"
+
+    raw_prefixes = raw_policy.get("allowed_prefixes") or []
+    if isinstance(raw_prefixes, str):
+        raw_prefixes = [x.strip() for x in raw_prefixes.replace("\n", ",").split(",") if x.strip()]
+    prefixes: list[str] = []
+    if isinstance(raw_prefixes, (list, tuple)):
+        for p in raw_prefixes:
+            norm = _normalize_policy_path(str(p))
+            if norm and norm != "/" and norm not in prefixes:
+                prefixes.append(norm)
+
+    raw_zones = raw_policy.get("allowed_zones")
+    if raw_zones is None:
+        zones = ("source_root", "archive_root")
+    else:
+        if isinstance(raw_zones, str):
+            raw_zones = [x.strip() for x in raw_zones.split(",") if x.strip()]
+        cleaned_z: list[str] = []
+        if isinstance(raw_zones, (list, tuple)):
+            for z in raw_zones:
+                zs = str(z).strip()
+                if zs in VALID_ISSUE_STORAGE_ZONES and zs not in cleaned_z:
+                    cleaned_z.append(zs)
+        zones = tuple(cleaned_z)
+
+    rules_version = str(raw_policy.get("rules_version") or DEFAULT_ISSUE_RULES_VERSION).strip()[:64] or DEFAULT_ISSUE_RULES_VERSION
+    mp_storage = str(raw_policy.get("mp_storage") or "local").strip()[:64] or "local"
+
+    raw_map = raw_policy.get("mp_path_prefix_map")
+    prefix_map_items: list[tuple[str, str]] = []
+    if isinstance(raw_map, dict):
+        for k, v in raw_map.items():
+            nk = _normalize_policy_path(str(k))
+            nv = _normalize_policy_path(str(v))
+            if nk and nv:
+                prefix_map_items.append((nk, nv))
+
+    return OpenIssuePolicy(
+        mode=mode,
+        allowed_prefixes=tuple(prefixes),
+        allowed_zones=zones,
+        rules_version=rules_version,
+        allow_source_refresh=raw_policy.get("allow_source_refresh") is True,
+        allow_source_scrape=raw_policy.get("allow_source_scrape") is True,
+        allow_archive_scrape=raw_policy.get("allow_archive_scrape") is True,
+        allow_root_nfo_scrape=raw_policy.get("allow_root_nfo_scrape") is True,
+        allow_root_poster_scrape=raw_policy.get("allow_root_poster_scrape") is True,
+        allow_episode_nfo_scrape=raw_policy.get("allow_episode_nfo_scrape") is True,
+        mp_path_mapping_verified=raw_policy.get("mp_path_mapping_verified") is True,
+        mp_non_overwrite_verified=raw_policy.get("mp_non_overwrite_verified") is True,
+        mp_storage=mp_storage,
+        mp_path_prefix_map=tuple(sorted(prefix_map_items, key=lambda kv: -len(kv[0]))),
+    )
+
+
+@dataclass(frozen=True)
 class OpenApiKeyPrincipal:
     """已通过验证的外部系统调用方身份上下文。"""
 
@@ -118,6 +249,16 @@ class OpenApiKeyPrincipal:
     source: str = "env"  # env | file
     created_at: str | None = None
     created_request_id: str | None = None
+    issue_policy: OpenIssuePolicy = field(default_factory=OpenIssuePolicy)
+
+
+def principal_supports_show_tree_capability(principal: OpenApiKeyPrincipal) -> bool:
+    """判断当前调用方是否已获授权且具备完整的整剧核查配置（仅用于响应头能力提示与二次校验）。"""
+    return bool(
+        principal.enabled
+        and "issue:submit" in principal.scopes
+        and principal.issue_policy.is_show_tree_enabled
+    )
 
 
 def scrub_sensitive_text(text: str | None) -> str:
@@ -252,6 +393,7 @@ def _parse_key_entry(
     name = str(entry.get("name") or key_id).strip()
     created_at = str(entry.get("created_at") or "").strip() or None
     created_request_id = str(entry.get("created_request_id") or "").strip() or None
+    issue_policy = parse_open_issue_policy(entry.get("issue_policy"))
 
     return OpenApiKeyPrincipal(
         key_id=key_id,
@@ -268,6 +410,7 @@ def _parse_key_entry(
         source=source,
         created_at=created_at,
         created_request_id=created_request_id,
+        issue_policy=issue_policy,
     )
 
 

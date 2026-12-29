@@ -16,11 +16,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.core.open_api_auth import (
+    DEFAULT_ISSUE_RULES_VERSION,
+    OpenIssuePolicy,
+    VALID_ISSUE_POLICY_MODES,
+    VALID_ISSUE_STORAGE_ZONES,
     VALID_OPEN_SCOPES,
     evaluate_internal_admin_access,
     get_open_api_keys_file_path,
     inspect_open_api_keys_sources,
 )
+from app.core.directory_governance import normalize_dir_path
 from app.core.runtime_locks import (
     atomic_write_json,
     cross_process_file_lock,
@@ -156,6 +161,110 @@ def _parse_and_validate_rate_limit(raw_rl: Any) -> dict[str, int]:
     return {"read_qps": read_qps, "pt_live_per_minute": pt_live}
 
 
+def _parse_and_validate_issue_policy(raw_policy: Any, *, scopes: list[str] | None = None) -> dict[str, Any] | None:
+    """校验并规范化开放 API Key 绑定的异常工单处理策略（整剧模式须显式绑定受管前缀与存储域）。"""
+    if raw_policy is None:
+        return None
+    if not isinstance(raw_policy, dict):
+        raise OpenKeyAdminError(400, "INVALID_ISSUE_POLICY", "issue_policy 必须为对象结构")
+
+    mode = str(raw_policy.get("mode") or "legacy").strip()
+    if mode not in VALID_ISSUE_POLICY_MODES:
+        raise OpenKeyAdminError(400, "INVALID_ISSUE_POLICY", f"无效的工单处理模式: {mode}")
+
+    if mode != "legacy" and scopes is not None and "issue:submit" not in scopes:
+        raise OpenKeyAdminError(400, "INVALID_ISSUE_POLICY", "启用整剧核查模式要求 Key 具备 issue:submit 权限")
+
+    settings = get_settings()
+    src_root = normalize_dir_path(settings.source_root) if settings.source_root else ""
+    arc_root = normalize_dir_path(settings.archive_root) if settings.archive_root else ""
+    managed_roots = [r for r in (src_root, arc_root) if r and r != "/"]
+
+    raw_prefixes = raw_policy.get("allowed_prefixes")
+    if raw_prefixes is None or raw_prefixes == "":
+        prefix_list: list[str] = []
+    elif isinstance(raw_prefixes, str):
+        prefix_list = [p.strip() for p in raw_prefixes.replace("\n", ",").split(",") if p.strip()]
+    elif isinstance(raw_prefixes, (list, tuple)):
+        prefix_list = [str(p).strip() for p in raw_prefixes if str(p).strip()]
+    else:
+        raise OpenKeyAdminError(400, "INVALID_ISSUE_POLICY", "allowed_prefixes 格式无效")
+
+    cleaned_prefixes: list[str] = []
+    for raw_p in prefix_list:
+        if "\\" in raw_p or any(ord(c) < 32 for c in raw_p) or not raw_p.startswith("/"):
+            raise OpenKeyAdminError(400, "INVALID_ISSUE_POLICY", f"目录前缀必须是以 '/' 开头的绝对路径: {raw_p}")
+        segs = [s for s in raw_p.split("/") if s]
+        if any(s in (".", "..") for s in segs):
+            raise OpenKeyAdminError(400, "INVALID_ISSUE_POLICY", f"目录前缀禁止包含 '.' 或 '..' 穿越片段: {raw_p}")
+        norm_p = normalize_dir_path(raw_p)
+        if not norm_p or norm_p == "/":
+            raise OpenKeyAdminError(400, "INVALID_ISSUE_POLICY", "目录前缀不能为根路径 '/'")
+        if managed_roots and not any(norm_p == r or norm_p.startswith(r + "/") for r in managed_roots):
+            raise OpenKeyAdminError(
+                400,
+                "INVALID_ISSUE_POLICY",
+                f"目录前缀 ({norm_p}) 不在 MediaFlow 受管 source_root 或 archive_root 范围内",
+            )
+        if norm_p not in cleaned_prefixes:
+            cleaned_prefixes.append(norm_p)
+
+    raw_zones = raw_policy.get("allowed_zones")
+    if raw_zones is None:
+        cleaned_zones = ["source_root", "archive_root"]
+    else:
+        if isinstance(raw_zones, str):
+            z_items = [z.strip() for z in raw_zones.split(",") if z.strip()]
+        elif isinstance(raw_zones, (list, tuple)):
+            z_items = [str(z).strip() for z in raw_zones if str(z).strip()]
+        else:
+            raise OpenKeyAdminError(400, "INVALID_ISSUE_POLICY", "allowed_zones 格式无效")
+        invalid_z = [z for z in z_items if z not in VALID_ISSUE_STORAGE_ZONES]
+        if invalid_z:
+            raise OpenKeyAdminError(400, "INVALID_ISSUE_POLICY", f"包含无效的存储域: {', '.join(invalid_z)}")
+        cleaned_zones = [z for z in ("source_root", "archive_root") if z in z_items]
+
+    if mode != "legacy":
+        if not cleaned_prefixes:
+            raise OpenKeyAdminError(400, "ISSUE_POLICY_PREFIX_REQUIRED", "启用整剧模式前须至少绑定 1 条允许核查的 TV 目录前缀")
+        if not cleaned_zones:
+            raise OpenKeyAdminError(400, "ISSUE_POLICY_ZONE_REQUIRED", "启用整剧模式前须至少允许 1 个受管存储域")
+
+    rules_version = str(raw_policy.get("rules_version") or DEFAULT_ISSUE_RULES_VERSION).strip()[:64] or DEFAULT_ISSUE_RULES_VERSION
+    mp_storage = str(raw_policy.get("mp_storage") or "local").strip()[:64] or "local"
+
+    raw_map = raw_policy.get("mp_path_prefix_map")
+    cleaned_map: dict[str, str] = {}
+    if raw_map is not None:
+        if not isinstance(raw_map, dict):
+            raise OpenKeyAdminError(400, "INVALID_ISSUE_POLICY", "mp_path_prefix_map 必须为键值对象")
+        for k, v in raw_map.items():
+            ks = str(k or "").strip()
+            vs = str(v or "").strip()
+            if not ks or not vs or "\\" in ks or "\\" in vs or not ks.startswith("/") or not vs.startswith("/"):
+                raise OpenKeyAdminError(400, "INVALID_ISSUE_POLICY", "MP 路径前缀映射键值须为 '/' 开头的绝对路径")
+            if any(seg in (".", "..") for seg in ks.split("/") + vs.split("/")):
+                raise OpenKeyAdminError(400, "INVALID_ISSUE_POLICY", "MP 路径前缀映射禁止包含 '.' 或 '..'")
+            cleaned_map[normalize_dir_path(ks)] = normalize_dir_path(vs)
+
+    return {
+        "mode": mode,
+        "allowed_prefixes": cleaned_prefixes,
+        "allowed_zones": cleaned_zones,
+        "rules_version": rules_version,
+        "allow_source_refresh": bool(raw_policy.get("allow_source_refresh") is True),
+        "allow_source_scrape": bool(raw_policy.get("allow_source_scrape") is True),
+        "allow_archive_scrape": bool(raw_policy.get("allow_archive_scrape") is True),
+        "allow_root_nfo_scrape": bool(raw_policy.get("allow_root_nfo_scrape") is True),
+        "allow_root_poster_scrape": bool(raw_policy.get("allow_root_poster_scrape") is True),
+        "allow_episode_nfo_scrape": bool(raw_policy.get("allow_episode_nfo_scrape") is True),
+        "mp_path_mapping_verified": bool(raw_policy.get("mp_path_mapping_verified") is True),
+        "mp_non_overwrite_verified": bool(raw_policy.get("mp_non_overwrite_verified") is True),
+        "mp_storage": mp_storage,
+        "mp_path_prefix_map": cleaned_map,
+    }
+
+
 def _build_sanitized_key_item(
     *,
     key_id: str,
@@ -173,6 +282,7 @@ def _build_sanitized_key_item(
     has_webhook_secret: bool,
     created_at: str | None,
     created_request_id: str | None,
+    issue_policy: OpenIssuePolicy | None = None,
     active_issue_count: int = 0,
     active_job_count: int = 0,
 ) -> dict[str, Any]:
@@ -186,6 +296,7 @@ def _build_sanitized_key_item(
         state_code = "expired"
     else:
         state_code = "active"
+    pol = issue_policy or OpenIssuePolicy()
     return {
         "key_id": key_id,
         "name": name or key_id,
@@ -208,6 +319,7 @@ def _build_sanitized_key_item(
         "has_webhook_secret": bool(webhook_url and has_webhook_secret),
         "created_at": created_at,
         "created_request_id": created_request_id,
+        "issue_policy": pol.to_dict(),
         "active_issue_count": active_issue_count,
         "active_job_count": active_job_count,
     }
@@ -347,6 +459,7 @@ async def list_open_api_keys_admin(
                 has_webhook_secret=bool(p.webhook_secret),
                 created_at=p.created_at,
                 created_request_id=p.created_request_id,
+                issue_policy=p.issue_policy,
                 active_issue_count=issue_counts.get(p.key_id, 0),
                 active_job_count=job_counts.get(p.key_id, 0),
             )
@@ -374,6 +487,7 @@ async def list_open_api_keys_admin(
                 has_webhook_secret=bool(p.webhook_secret),
                 created_at=p.created_at,
                 created_request_id=p.created_request_id,
+                issue_policy=p.issue_policy,
                 active_issue_count=issue_counts.get(p.key_id, 0),
                 active_job_count=job_counts.get(p.key_id, 0),
             )
@@ -426,6 +540,7 @@ async def create_open_api_key(
     allowed_cidrs = _parse_and_validate_cidrs(body.get("allowed_cidrs"))
     expires_at_iso = _parse_and_validate_expires_at(body.get("expires_at"))
     rate_limit = _parse_and_validate_rate_limit(body.get("rate_limit"))
+    issue_policy_dict = _parse_and_validate_issue_policy(body.get("issue_policy"), scopes=scopes)
 
     try:
         webhook_url = validate_http_url(body.get("webhook_url"), field_label="回调地址", allow_empty=True)
@@ -527,6 +642,8 @@ async def create_open_api_key(
             new_entry["webhook_url"] = webhook_url
             if webhook_secret:
                 new_entry["webhook_secret"] = webhook_secret
+        if issue_policy_dict is not None:
+            new_entry["issue_policy"] = issue_policy_dict
 
         next_file_items = list(info["file_items"]) + [
             {
@@ -554,6 +671,8 @@ async def create_open_api_key(
         outcome="ok",
     )
 
+    from app.core.open_api_auth import parse_open_issue_policy
+
     exp_dt = datetime.fromisoformat(expires_at_iso.replace("Z", "+00:00")) if expires_at_iso else None
     key_out = _build_sanitized_key_item(
         key_id=key_id,
@@ -571,6 +690,7 @@ async def create_open_api_key(
         has_webhook_secret=bool(webhook_secret),
         created_at=created_at,
         created_request_id=req_id,
+        issue_policy=parse_open_issue_policy(issue_policy_dict),
     )
     return {
         "ok": True,
@@ -804,5 +924,61 @@ async def delete_open_api_key(
         "ok": True,
         "deleted_key_id": key_id,
         "remaining_enabled_keys": remaining_enabled,
+        "version": after_info["file_version"],
+    }
+
+
+async def update_open_api_key_issue_policy(
+    request: Request,
+    key_id: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    """原子更新文件来源开放 API Key 的异常工单整剧对接策略（前缀范围、库权限与受控自动动作开关）。"""
+    from app.core.open_api_auth import parse_open_issue_policy
+
+    body = payload if isinstance(payload, dict) else {}
+    expected_version = body.get("expected_version")
+    raw_policy = body.get("issue_policy") if isinstance(body.get("issue_policy"), dict) else body
+
+    settings = get_settings()
+    keys_path = get_open_api_keys_file_path(settings)
+    client_ip = request.client.host if (request.client and request.client.host) else "unknown"
+
+    with cross_process_file_lock(keys_path):
+        info = inspect_open_api_keys_sources(settings)
+        _assert_not_corrupt_and_writable(info)
+        _assert_expected_version(info, expected_version)
+        target = _find_mutable_file_item(info, key_id)
+
+        p = target.get("principal")
+        scopes = sorted(p.scopes) if p is not None else []
+        validated = _parse_and_validate_issue_policy(raw_policy, scopes=scopes)
+        assert validated is not None
+        if validated["mode"] == "legacy" and not validated["allowed_prefixes"]:
+            target["raw_entry"].pop("issue_policy", None)
+        else:
+            target["raw_entry"]["issue_policy"] = validated
+
+        to_write = _materialize_legacy_ids_and_serialize(
+            info["file_items"],
+            file_format=info["file_format"],
+            file_root_obj=info.get("file_root_obj"),
+        )
+        atomic_write_json(keys_path, to_write)
+        after_info = inspect_open_api_keys_sources(settings)
+
+    record_config_audit(
+        client_ip=client_ip,
+        target=f"open_key:{key_id}",
+        action="update_issue_policy",
+        changed_fields=["issue_policy"],
+        old_version=info["file_version"],
+        new_version=after_info["file_version"],
+        outcome="ok",
+    )
+    return {
+        "ok": True,
+        "key_id": key_id,
+        "issue_policy": parse_open_issue_policy(validated).to_dict(),
         "version": after_info["file_version"],
     }

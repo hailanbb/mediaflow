@@ -26,6 +26,7 @@ from app.core.open_api_auth import (
     OpenApiKeyPrincipal,
     authenticate_open_request,
     bearer_auth_scheme,
+    principal_supports_show_tree_capability,
     require_open_scopes,
     scrub_nested_mapping,
     scrub_sensitive_text,
@@ -481,7 +482,19 @@ def create_open_v1_app() -> FastAPI:
         tags=["Issues"],
         summary="多条件分页查询剧集目录异常工单列表与结果",
         response_model=DataEnvelope[list[IssueRecordOut]],
-        responses=_COMMON_ERROR_RESPONSES,
+        responses={
+            200: {
+                "model": DataEnvelope[list[IssueRecordOut]],
+                "description": "分页工单列表；当当前 Key 具备 issue:submit 且启用整剧模式并绑定受管前缀时，附加 X-MediaFlow-Issue-Capability 能力提示头",
+                "headers": {
+                    "X-MediaFlow-Issue-Capability": {
+                        "description": "当前调用方获准的整剧工单能力标识（例如 show_tree_v1），仅对具备完整整剧授权的 Key 输出",
+                        "schema": {"type": "string", "examples": ["show_tree_v1"]},
+                    }
+                },
+            },
+            **_COMMON_ERROR_RESPONSES,
+        },
     )
     async def i04_list_issues(
         request: Request,
@@ -509,7 +522,12 @@ def create_open_v1_app() -> FastAPI:
             page=page,
             page_size=page_size,
         )
-        return _json_envelope(items, request, pagination=page_meta)
+        cap_headers = (
+            {"X-MediaFlow-Issue-Capability": "show_tree_v1"}
+            if principal_supports_show_tree_capability(_principal)
+            else None
+        )
+        return _json_envelope(items, request, pagination=page_meta, headers=cap_headers)
 
     # ==========================================================
     # 3. PT 站影视剧资源检索 (P01-P05 · Tag: PTSearch · 纯只读)

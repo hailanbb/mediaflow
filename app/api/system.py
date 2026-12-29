@@ -679,6 +679,21 @@ async def patch_settings_open_key_webhook(
         raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc
 
 
+@router.patch("/settings/open-keys/{key_id}/issue-policy")
+async def patch_settings_open_key_issue_policy(
+    key_id: str,
+    request: Request,
+    payload: dict[str, Any] = Body(default={}),
+) -> dict[str, Any]:
+    """编辑文件来源开放 API Key 的整剧异常工单策略（兼容模式/正式模式、允许前缀、库范围与受控自动动作开关）。"""
+    from app.services.open_api_key_service import OpenKeyAdminError, update_open_api_key_issue_policy
+
+    try:
+        return await update_open_api_key_issue_policy(request, key_id, payload or {})
+    except OpenKeyAdminError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.to_detail()) from exc
+
+
 @router.delete("/settings/open-keys/{key_id}")
 async def delete_settings_open_key(
     key_id: str,

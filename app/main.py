@@ -89,14 +89,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     import asyncio
 
     notification_task = None
-    # 自愈重启前中断在途的开放 API 异常工单（queued/processing）与异步 PT 检索任务（queued/running）
-    # 注意：已进入 pending_internal 的外部工单属于等待本系统工作台处理，持久化保留不改写。
+    show_tree_recovery_task = None
+    # 自愈重启前中断在途的开放 API 异常工单与异步 PT 检索任务：
+    # - 传统单季工单 (requested_scope != 'show_tree')：queued/processing 收敛为 failed / EXECUTION_ERROR；
+    # - 整剧工单 (requested_scope == 'show_tree')：按持久任务续跑，若已有已发出写动作则仅只读后验不重发 MP；
+    # - 已进入 pending_internal 的外部工单持久化保留不改写。
     try:
         from datetime import datetime, timezone
         import json
         from app.database import async_session
         from app.models.external_issue import ExternalDirectoryIssue, OpenPtSearchJob
-        from sqlalchemy import select, update
+        from sqlalchemy import or_, select, update
 
         now_utc = datetime.now(timezone.utc)
         now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -105,7 +108,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 (
                     await db.scalars(
                         select(ExternalDirectoryIssue).where(
-                            ExternalDirectoryIssue.status.in_(["queued", "processing"])
+                            ExternalDirectoryIssue.status.in_(["queued", "processing"]),
+                            or_(
+                                ExternalDirectoryIssue.requested_scope.is_(None),
+                                ExternalDirectoryIssue.requested_scope != "show_tree",
+                            ),
                         )
                     )
                 ).all()
@@ -128,6 +135,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                         ensure_ascii=False,
                     )
                     oi.finished_at = now_utc
+                    oi.updated_at = now_utc
             orphan_pt_jobs = list(
                 (
                     await db.scalars(
@@ -180,6 +188,24 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                         )
 
             notification_task = asyncio.create_task(notify_after_restart())
+
+        from app.services.open_issue_service import (
+            _process_show_tree_issue,
+            recover_show_tree_issues_on_startup,
+        )
+
+        show_tree_to_resume = await recover_show_tree_issues_on_startup()
+        if show_tree_to_resume:
+            async def resume_show_tree_after_restart():
+                for st_iid, st_jid in show_tree_to_resume:
+                    try:
+                        await _process_show_tree_issue(st_iid, job_id=st_jid)
+                    except Exception as exc:
+                        logging.getLogger("mediaflow.startup").warning(
+                            "恢复整剧工单 %s 失败 (%s)", st_iid, type(exc).__name__
+                        )
+
+            show_tree_recovery_task = asyncio.create_task(resume_show_tree_after_restart())
     except Exception as e:
         logging.getLogger("mediaflow.startup").error("启动自愈开放 API 孤儿工单/作业异常: %s", e)
 
@@ -200,6 +226,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     try:
         yield
     finally:
+        if show_tree_recovery_task is not None:
+            show_tree_recovery_task.cancel()
+            await asyncio.gather(show_tree_recovery_task, return_exceptions=True)
         if notification_task is not None:
             notification_task.cancel()
             await asyncio.gather(notification_task, return_exceptions=True)

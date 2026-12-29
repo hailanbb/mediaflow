@@ -21,6 +21,8 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 
 SUITES = [
+    {"name": "v2.6.47 整剧异常工单、cd2spect 兼容只读模式、逐文件 NFO、受控复验与重启恢复", "cmd": [sys.executable, "tests/test_v2647_show_tree_issues.py"], "type": "python"},
+    {"name": "v2.6.47 整剧工单工作台、只读重查与开放 Key 工单策略前端验收", "cmd": ["node", "tests/test_v2647_show_tree_ui.js"], "type": "node"},
     {"name": "v2.6.46 网关契约、工单并发幂等、批次原子性与回调恢复", "cmd": [sys.executable, "tests/test_v2646_open_gateway.py"], "type": "python"},
     {"name": "v2.6.46 只读查询、增量与审计分页", "cmd": [sys.executable, "tests/test_v2646_open_reads.py"], "type": "python"},
     {"name": "v2.6.46 目录工单体检、内部核处与精准联动", "cmd": [sys.executable, "tests/test_v2646_open_issues.py"], "type": "python"},

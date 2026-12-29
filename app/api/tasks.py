@@ -197,15 +197,48 @@ async def get_orphan_directory_groups_audit(
 async def pending_external_issues(
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
+    scope: str | None = Query(default=None),
+    storage_zone: str | None = Query(default=None),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     from app.services.open_issue_service import internal_pending_issues
-    return await internal_pending_issues(db, page, page_size)
+    return await internal_pending_issues(db, page, page_size, scope=scope, storage_zone=storage_zone)
+
+
+@router.get("/external-issues/{issue_id}")
+async def get_external_issue_detail_internal(
+    issue_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """内部工作台查看单张外部工单的分季明细、覆盖度与动作回执（支持已结案历史，绝不透出密钥）。"""
+    from app.services.open_issue_service import internal_get_issue_detail
+
+    detail = await internal_get_issue_detail(db, issue_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="外部工单不存在")
+    return detail
+
+
+@router.post("/external-issues/{issue_id}/recheck")
+async def recheck_external_issue_internal(
+    issue_id: str,
+) -> dict[str, Any]:
+    """内部工作台触发只读「重新核查」：重读整剧目录并复算结案，不新建外部工单、不写媒体文件。"""
+    from app.services.open_issue_service import internal_recheck_issue
+
+    try:
+        detail = await internal_recheck_issue(issue_id)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"ok": True, "issue": detail}
 
 
 class CloseExternalIssueRequest(BaseModel):
     decision: Literal["resolved", "rejected"]
     summary: str = Field(min_length=1, max_length=500)
+    expected_version: int | None = Field(default=None, ge=1)
 
 
 @router.post("/external-issues/{issue_id}/close", response_model=StatusResponse)
@@ -219,11 +252,18 @@ async def close_external_issue(
 
     if not body.summary.strip():
         raise HTTPException(status_code=400, detail="请填写给提单方的核处说明")
-    changed = await resolve_linked_external_issues(
-        db, issue_id=issue_id, rejected=body.decision == "rejected", summary_note=body.summary.strip(),
-    )
+    try:
+        changed = await resolve_linked_external_issues(
+            db,
+            issue_id=issue_id,
+            rejected=body.decision == "rejected",
+            summary_note=body.summary.strip(),
+            expected_version=body.expected_version,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not changed:
-        raise HTTPException(status_code=409, detail="工单已结案或不在内部待办中，请刷新列表")
+        raise HTTPException(status_code=409, detail="工单已结案、版本已变化或不在内部待办中，请先刷新列表")
     return StatusResponse(ok=True, message="已登记工单处理结论，未操作媒体文件")
 
 

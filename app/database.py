@@ -66,7 +66,19 @@ def _migrate_legacy_columns(sync_conn) -> None:
     migrations: dict[str, list[tuple[str, str]]] = {
         "gap_fill_episodes": [("submitted_at", "DATETIME")],
         "gap_fill_site_rules": [("mp_origin", "VARCHAR(256) DEFAULT ''")],
-        "external_directory_issues": [("webhook_target_url", "TEXT DEFAULT ''")],
+        "external_directory_issues": [
+            ("webhook_target_url", "TEXT DEFAULT ''"),
+            ("requested_scope", "VARCHAR(32) DEFAULT 'legacy'"),
+            ("requested_show_path", "TEXT DEFAULT ''"),
+            ("expected_directory_id", "VARCHAR(256)"),
+            ("observed_directory_id", "VARCHAR(256)"),
+            ("policy_snapshot_json", "TEXT DEFAULT '{}'"),
+            ("inspection_summary_json", "TEXT DEFAULT '{}'"),
+            ("worker_lease_owner", "VARCHAR(128)"),
+            ("worker_lease_until", "DATETIME"),
+            ("worker_generation", "INTEGER DEFAULT 0"),
+            ("state_version", "INTEGER DEFAULT 1"),
+        ],
         "open_pt_search_jobs": [("webhook_target_url", "TEXT DEFAULT ''")],
         "season_records": [
             ("evidence_json", "TEXT"),
@@ -109,6 +121,19 @@ def _migrate_legacy_columns(sync_conn) -> None:
                 sync_conn.exec_driver_sql(
                     f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}"
                 )
+
+    # 整剧活动单部分唯一索引（仅约束 requested_scope='show_tree'，不触碰历史 legacy 存量重复记录）
+    sync_conn.exec_driver_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_active_show_tree_issue "
+        "ON external_directory_issues (api_key_id, storage_zone, requested_show_path, requested_scope) "
+        "WHERE requested_scope = 'show_tree' AND status IN ('queued', 'processing', 'pending_internal')"
+    )
+    # 统一历史秒级文本时间戳精度（补齐 .000000），修复 SQLite updated_after 同秒边界漏单
+    for ts_col in ("created_at", "updated_at", "finished_at"):
+        sync_conn.exec_driver_sql(
+            f"UPDATE external_directory_issues SET {ts_col} = {ts_col} || '.000000' "
+            f"WHERE {ts_col} IS NOT NULL AND length({ts_col}) = 19 AND instr({ts_col}, '.') = 0"
+        )
 
 
 async def init_db() -> None:

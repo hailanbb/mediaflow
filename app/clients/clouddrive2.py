@@ -335,6 +335,7 @@ class CloudDrive2Client:
         id_buf = (f.get(1) or [b""])[0]
         name_buf = (f.get(2) or [b""])[0]
         path_buf = (f.get(3) or [b""])[0]
+        size_present = 4 in f
         size_val = (f.get(4) or [0])[0]
         is_dir_val = (f.get(30) or [0])[0]
 
@@ -360,6 +361,7 @@ class CloudDrive2Client:
             "path": full_path,
             "isDirectory": is_dir,
             "size": int(size_val) if size_val else 0,
+            "size_known": bool(size_present or is_dir),
             "modified": modified,
         }
 

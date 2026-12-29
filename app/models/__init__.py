@@ -2,7 +2,15 @@
 
 from app.models.directory_audit import DirectoryCleanupAudit, SourceDirectoryLedger
 from app.models.directory_group import DirectoryGroup
-from app.models.external_issue import ExternalDirectoryIssue, IssueSubmission, OpenPtSearchJob
+from app.models.external_issue import (
+    ExternalDirectoryIssue,
+    ExternalIssueAction,
+    ExternalIssueAlias,
+    ExternalIssueFinding,
+    ExternalIssueJob,
+    IssueSubmission,
+    OpenPtSearchJob,
+)
 from app.models.gap_fill import GapFillEpisode, GapFillSeasonRun
 from app.models.gap_fill_site_rule import GapFillSiteRule, GapFillWorkPreference
 from app.models.manual_confirmation import ManualSeasonConfirmation
@@ -35,6 +43,10 @@ __all__ = [
     "TransferRepairItem",
     "TransferRepairRule",
     "ExternalDirectoryIssue",
+    "ExternalIssueAlias",
+    "ExternalIssueFinding",
+    "ExternalIssueJob",
+    "ExternalIssueAction",
     "IssueSubmission",
     "OpenPtSearchJob",
 ]

@@ -99,7 +99,7 @@ class OpenServiceHealthOut(_StrictWhiteListModel):
 
 class SystemOverviewOut(_StrictWhiteListModel):
     app_name: str = "MediaFlow"
-    version: str = Field(examples=["2.6.46"])
+    version: str = Field(examples=["2.6.47"])
     runtime_status: str = "running"
     services_configured: dict[str, bool] = Field(default_factory=dict)
     service_health: dict[str, OpenServiceHealthOut] = Field(
@@ -390,10 +390,19 @@ class _OpenRequest(BaseModel):
 
 
 class IssueTargetInput(_OpenRequest):
+    scope: Literal["show_tree"] | None = Field(
+        default=None,
+        description="显式核查范围；传入 show_tree 表示按整剧目录树逐季核查（须与 show_path 配合，禁止混传 season_path/season_number）",
+    )
     season_path: str | None = Field(default=None, max_length=1024)
     show_path: str | None = Field(default=None, max_length=1024)
     tmdb_id: int | None = Field(default=None, ge=1, le=9223372036854775807)
     season_number: int | None = Field(default=None, ge=0, le=999)
+    expected_directory_id: str | None = Field(
+        default=None,
+        max_length=256,
+        description="可选同 CD2 实例剧根目录稳定对象 ID 断言（仅在双端确认稳定互认时传入）",
+    )
 
 
 class IssueSymptomInput(_OpenRequest):

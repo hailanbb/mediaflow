@@ -2274,12 +2274,22 @@
               <div id="sysCfgApiStatusEndpoints" class="space-y-2"></div>
               <div id="sysCfgApiStatusSnapshots" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
               <section aria-labelledby="pendingIssueTitle" class="space-y-2">
-                <div class="flex items-center flex-wrap gap-3">
+                <div class="flex items-center flex-wrap gap-2">
                   <h3 id="pendingIssueTitle" class="font-bold">待核处的外部工单</h3>
+                  <select id="pendingIssueScopeFilter" aria-label="按工单粒度筛选" onchange="loadPendingIssues(1)" class="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs">
+                    <option value="">全部粒度</option>
+                    <option value="show_tree">整剧核查</option>
+                    <option value="legacy">传统单季</option>
+                  </select>
+                  <select id="pendingIssueZoneFilter" aria-label="按存储域筛选" onchange="loadPendingIssues(1)" class="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs">
+                    <option value="">全部存储域</option>
+                    <option value="source_root">源端</option>
+                    <option value="archive_root">归档库</option>
+                  </select>
                   <button type="button" onclick="loadPendingIssues(1)" class="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold cursor-pointer">查看或刷新工单</button>
                   <span id="pendingIssueStatus" role="status"></span>
                 </div>
-                <p>先到对应工作台处理。若已在其他系统核实，或需要驳回，可在此填写结论。</p>
+                <p>先到对应工作台处理或点击「重新核查」重读实盘。若已在其他系统核实或需要驳回，可点击「填写结论」登记最终结果。</p>
                 <div id="pendingIssueList" class="space-y-2"></div>
               </section>
             </div>
@@ -22152,6 +22162,15 @@
           ? '<span class="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[10px] font-semibold">环境变量只读</span>'
           : '<span class="px-2 py-0.5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[10px] font-semibold">本地文件</span>';
         const scopesHtml = (k.scopes || []).map(sc => `<code class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px]">${escapeHtml(sc)}</code>`).join(' ');
+        const pol = k.issue_policy || {};
+        const hasIssueScope = Array.isArray(k.scopes) && k.scopes.includes('issue:submit');
+        const policyBadge = !hasIssueScope ? '' : (
+          pol.mode === 'show_tree_compat'
+            ? `<div class="mt-1"><span class="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300 text-[10px] font-semibold">整剧兼容·${pol.read_only !== false ? '只读' : '受控动作'}</span></div>`
+            : pol.mode === 'show_tree_strict'
+              ? `<div class="mt-1"><span class="px-1.5 py-0.5 rounded bg-indigo-100 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[10px] font-semibold">整剧正式·${pol.read_only !== false ? '只读' : '受控动作'}</span></div>`
+              : `<div class="mt-1"><span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-[10px]">传统单季</span></div>`
+        );
         const cidrText = (k.allowed_cidrs || []).length ? k.allowed_cidrs.join(', ') : '任意来源';
         const rl = k.rate_limit || {};
         const hookText = k.webhook_configured
@@ -22162,6 +22181,7 @@
           ? `<span class="text-[11px] text-slate-400">${k.source === 'env' ? '环境变量只读' : '被遮蔽只读'}</span>`
           : `<div class="flex items-center gap-1.5 justify-end flex-wrap">
               <button type="button" onclick="toggleSystemOpenKeyState('${escapeJsAttr(k.key_id)}', ${k.enabled ? 'false' : 'true'})" class="px-2 py-1 rounded-lg border ${k.enabled ? 'border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300' : 'border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'} bg-white dark:bg-slate-800 text-[11px] font-semibold cursor-pointer">${k.enabled ? '停用' : '启用'}</button>
+              ${hasIssueScope ? `<button type="button" onclick="openEditOpenKeyIssuePolicyDialog('${escapeJsAttr(k.key_id)}')" class="px-2 py-1 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-[11px] font-semibold cursor-pointer">工单策略</button>` : ''}
               <button type="button" onclick="openEditOpenKeyWebhookDialog('${escapeJsAttr(k.key_id)}')" class="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11px] cursor-pointer">回调</button>
               <button type="button" onclick="openDeleteOpenKeyDialog('${escapeJsAttr(k.key_id)}')" class="px-2 py-1 rounded-lg border border-rose-300 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px] font-semibold cursor-pointer">删除</button>
             </div>`;
@@ -22175,7 +22195,7 @@
             <div>${stBadge(k)}</div>
             <div class="text-[10px] text-slate-500 mt-0.5">到期：${escapeHtml(expText)}</div>
           </td>
-          <td data-label="权限域" class="px-3 py-2.5"><div class="flex flex-wrap gap-1">${scopesHtml}</div></td>
+          <td data-label="权限域" class="px-3 py-2.5"><div class="flex flex-wrap gap-1">${scopesHtml}</div>${policyBadge}</td>
           <td data-label="限流与来源" class="px-3 py-2.5 text-[11px] text-slate-600 dark:text-slate-300">
             <div>一般 ${rl.read_qps || 20}/s · PT ${rl.pt_live_per_minute || 10}/m</div>
             <div class="font-mono text-[10px] text-slate-500 break-all">${escapeHtml(cidrText)}</div>
@@ -22439,6 +22459,109 @@
       }
     }
 
+    function openEditOpenKeyIssuePolicyDialog(keyId) {
+      const keys = _sysCfgState.openKeysData?.keys || [];
+      const target = keys.find(k => k.key_id === keyId);
+      if (!target) return;
+      _sysCfgState.editingPolicyKeyId = keyId;
+      const pol = target.issue_policy || {};
+      const meta = document.getElementById('openKeyIssuePolicyMeta');
+      const errBox = document.getElementById('openKeyIssuePolicyError');
+      if (meta) meta.textContent = `Key：${target.name || keyId} (${keyId}) · 规则版本：${pol.rules_version || 'emby-v1.2'}`;
+      if (errBox) { errBox.classList.add('hidden'); errBox.textContent = ''; }
+      const modeSel = document.getElementById('openKeyPolicyMode');
+      if (modeSel) modeSel.value = pol.mode || 'legacy';
+      const prefInp = document.getElementById('openKeyPolicyPrefixes');
+      if (prefInp) prefInp.value = Array.isArray(pol.allowed_prefixes) ? pol.allowed_prefixes.join('\n') : '';
+      const zones = Array.isArray(pol.allowed_zones) ? pol.allowed_zones : ['source_root', 'archive_root'];
+      const zSrc = document.getElementById('openKeyPolicyZoneSource');
+      const zArc = document.getElementById('openKeyPolicyZoneArchive');
+      if (zSrc) zSrc.checked = zones.includes('source_root');
+      if (zArc) zArc.checked = zones.includes('archive_root');
+      const flags = [
+        ['openKeyPolicyAllowSourceRefresh', pol.allow_source_refresh],
+        ['openKeyPolicyAllowSourceScrape', pol.allow_source_scrape],
+        ['openKeyPolicyAllowArchiveScrape', pol.allow_archive_scrape],
+        ['openKeyPolicyAllowRootNfo', pol.allow_root_nfo_scrape],
+        ['openKeyPolicyAllowRootPoster', pol.allow_root_poster_scrape],
+        ['openKeyPolicyAllowEpisodeNfo', pol.allow_episode_nfo_scrape],
+        ['openKeyPolicyMpMappingVerified', pol.mp_path_mapping_verified],
+        ['openKeyPolicyMpNonOverwriteVerified', pol.mp_non_overwrite_verified],
+      ];
+      for (const [elId, val] of flags) {
+        const chk = document.getElementById(elId);
+        if (chk) chk.checked = Boolean(val);
+      }
+      onOpenKeyPolicyModeChange();
+      const dlg = document.getElementById('openKeyIssuePolicyDialog');
+      if (dlg) {
+        if (typeof dlg.showModal === 'function') dlg.showModal();
+        else dlg.setAttribute('open', '');
+      }
+    }
+
+    function onOpenKeyPolicyModeChange() {
+      const mode = document.getElementById('openKeyPolicyMode')?.value || 'legacy';
+      const box = document.getElementById('openKeyPolicyScopeFields');
+      if (box) box.classList.toggle('hidden', mode === 'legacy');
+    }
+
+    async function submitOpenKeyIssuePolicyForm(ev) {
+      if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      const keyId = _sysCfgState.editingPolicyKeyId;
+      if (!keyId) return;
+      const errBox = document.getElementById('openKeyIssuePolicyError');
+      if (errBox) { errBox.classList.add('hidden'); errBox.textContent = ''; }
+      const mode = document.getElementById('openKeyPolicyMode')?.value || 'legacy';
+      const prefixesRaw = String(document.getElementById('openKeyPolicyPrefixes')?.value || '');
+      const allowed_prefixes = prefixesRaw.split(/[\r\n,]+/).map(s => s.trim()).filter(Boolean);
+      const allowed_zones = [];
+      if (document.getElementById('openKeyPolicyZoneSource')?.checked) allowed_zones.push('source_root');
+      if (document.getElementById('openKeyPolicyZoneArchive')?.checked) allowed_zones.push('archive_root');
+      if (mode !== 'legacy' && !allowed_prefixes.length) {
+        if (errBox) { errBox.classList.remove('hidden'); errBox.textContent = '启用整剧模式前请至少填写一条受管 TV 路径前缀。'; }
+        return;
+      }
+      if (mode !== 'legacy' && !allowed_zones.length) {
+        if (errBox) { errBox.classList.remove('hidden'); errBox.textContent = '请至少勾选一个允许核查的存储域。'; }
+        return;
+      }
+      const btn = document.getElementById('openKeyIssuePolicySaveBtn');
+      if (btn) btn.disabled = true;
+      try {
+        await api(`/api/system/settings/open-keys/${encodeURIComponent(keyId)}/issue-policy`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            issue_policy: {
+              mode,
+              allowed_prefixes,
+              allowed_zones,
+              allow_source_refresh: Boolean(document.getElementById('openKeyPolicyAllowSourceRefresh')?.checked),
+              allow_source_scrape: Boolean(document.getElementById('openKeyPolicyAllowSourceScrape')?.checked),
+              allow_archive_scrape: Boolean(document.getElementById('openKeyPolicyAllowArchiveScrape')?.checked),
+              allow_root_nfo_scrape: Boolean(document.getElementById('openKeyPolicyAllowRootNfo')?.checked),
+              allow_root_poster_scrape: Boolean(document.getElementById('openKeyPolicyAllowRootPoster')?.checked),
+              allow_episode_nfo_scrape: Boolean(document.getElementById('openKeyPolicyAllowEpisodeNfo')?.checked),
+              mp_path_mapping_verified: Boolean(document.getElementById('openKeyPolicyMpMappingVerified')?.checked),
+              mp_non_overwrite_verified: Boolean(document.getElementById('openKeyPolicyMpNonOverwriteVerified')?.checked),
+            },
+            expected_version: _sysCfgState.openKeysData?.version || '',
+          }),
+        });
+        const dlg = document.getElementById('openKeyIssuePolicyDialog');
+        if (dlg) {
+          if (typeof dlg.close === 'function') dlg.close();
+          else dlg.removeAttribute('open');
+        }
+        setSysCfgGlobalStatus(`Key (${keyId}) 异常工单整剧策略已保存并立即生效。`, 'success');
+        await loadSystemOpenKeys(true);
+      } catch (err) {
+        if (errBox) { errBox.classList.remove('hidden'); errBox.textContent = err.message || String(err); }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    }
+
     function openDeleteOpenKeyDialog(keyId) {
       const keys = _sysCfgState.openKeysData?.keys || [];
       const target = keys.find(k => k.key_id === keyId);
@@ -22683,16 +22806,116 @@
     }
 
     // 外部异常工单单独分页，接口状态的定时刷新不覆盖当前列表或结案草稿。
-    const issueDesk = { serial: 0, items: [], page: 1, current: null, saving: false };
+    const issueDesk = { serial: 0, items: [], page: 1, current: null, saving: false, recheckingId: null };
+
+    function _renderShowTreeCard(it, idx, buttonStyle) {
+      const st = it.show_tree_summary || {};
+      const zone = it.storage_zone === 'archive_root' ? '归档库' : '源端';
+      const showPath = it.show_path || '';
+      const modeTag = st.mode === 'show_tree_strict' ? '整剧正式' : '整剧兼容';
+      const roTag = st.read_only !== false ? '只读核查' : '受控动作';
+      const note = it.symptom?.summary || '未附说明';
+      const groups = Array.isArray(st.season_groups) ? st.season_groups : [];
+      const uncovered = Array.isArray(st.coverage?.uncovered_branches) ? st.coverage.uncovered_branches : [];
+      const actions = Array.isArray(st.action_receipts) ? st.action_receipts : [];
+      const nextAct = st.recommended_next_action || 'inspect_files';
+      const recheckStyle = nextAct === 'recheck'
+        ? 'px-3 py-1.5 rounded-lg bg-indigo-600 text-white font-semibold cursor-pointer'
+        : buttonStyle;
+      const busy = issueDesk.recheckingId === it.issue_id;
+
+      const groupsHtml = groups.length
+        ? groups.map(g => {
+            const fnds = Array.isArray(g.findings) ? g.findings : [];
+            const statusText = g.status === 'healthy' ? '正常' : (g.status === 'read_failed' ? '读取失败' : `发现 ${fnds.length} 项`);
+            const fList = fnds.map(f => {
+              const code = f.rule_code ? `[${escapeHtml(f.rule_code)}] ` : '';
+              const detail = f.detail || f.label || f.problem_code || '';
+              return `<li class="text-[11px]">${code}${escapeHtml(detail)}${f.object_key && f.object_key !== '.' ? ` <code class="font-mono text-[10px]">${escapeHtml(f.object_key)}</code>` : ''}</li>`;
+            }).join('');
+            const missText = (g.missing_episodes || []).length ? ` · 缺集：${escapeHtml(g.missing_episodes.join('、'))}` : '';
+            const dupText = (g.duplicate_episodes || []).length ? ` · 重复集：${escapeHtml(g.duplicate_episodes.join('、'))}` : '';
+            const nfoText = (g.missing_nfos || []).length ? ` · 缺 NFO：${escapeHtml(g.missing_nfos.slice(0, 4).join('、'))}${g.missing_nfos.length > 4 ? ` 等 ${g.missing_nfos.length} 个` : ''}` : '';
+            return `<div class="p-2 rounded-lg bg-slate-50 dark:bg-slate-950/60 border border-slate-200/80 dark:border-slate-800 space-y-1">
+              <div class="flex flex-wrap items-center justify-between gap-1">
+                <span class="font-semibold">${escapeHtml(g.season_label || g.relative_path || '.')} · ${escapeHtml(statusText)}${missText}${dupText}${nfoText}</span>
+                ${g.target_path ? `<span>${renderCd2DirJumpBtn(g.target_path, '查看目录')}</span>` : ''}
+              </div>
+              ${fList ? `<ul class="list-disc pl-4 space-y-0.5 text-slate-600 dark:text-slate-300">${fList}</ul>` : ''}
+            </div>`;
+          }).join('')
+        : '<div class="text-slate-500">暂无分季核查记录。</div>';
+
+      const srcLinkHtml = st.linked_source_path
+        ? `<span>源端：${renderCd2DirJumpBtn(st.linked_source_path, '源端')} <button type="button" class="underline text-[11px] cursor-pointer" onclick="copyIssuePath(${idx}, 'source')">复制路径</button></span>`
+        : '<span class="text-slate-400">源端：未关联</span>';
+      const arcLinkHtml = st.linked_archive_path
+        ? `<span>归档目标：${renderCd2DirJumpBtn(st.linked_archive_path, '归档目标')} <button type="button" class="underline text-[11px] cursor-pointer" onclick="copyIssuePath(${idx}, 'archive')">复制路径</button></span>`
+        : '<span class="text-slate-400">归档目标：未关联</span>';
+
+      const detailLines = [];
+      if (uncovered.length) {
+        detailLines.push(`<div>未覆盖分支（${uncovered.length}）：${escapeHtml(uncovered.map(u => `${u.relative_path}(${u.reason})`).join('、'))}</div>`);
+      }
+      if (actions.length) {
+        detailLines.push(`<div>自动动作回执（${actions.length}）：${escapeHtml(actions.map(a => `${a.action_type}:${a.status}`).join('、'))}</div>`);
+      }
+      if (st.has_unverified_write) {
+        detailLines.push('<div class="text-amber-700 dark:text-amber-300 font-semibold">存在尚未确认实盘状态的自动写动作，请先「重新核查」再结案。</div>');
+      }
+      if (st.last_inspected_at) {
+        detailLines.push(`<div class="text-slate-500">最近整剧强读：${escapeHtml(st.last_inspected_at)} · 规则 ${escapeHtml(st.rules_version || 'emby-v1.2')}</div>`);
+      }
+
+      return `<article class="p-3.5 space-y-2.5 rounded-xl border border-slate-200 dark:border-slate-700 break-all">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <strong>${zone} · ${escapeHtml(modeTag)}（${escapeHtml(roTag)}）· 待处理</strong>
+            <span class="text-slate-500 dark:text-slate-400">${escapeHtml(showPath)}</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" class="${recheckStyle}" ${busy ? 'disabled' : ''} onclick="recheckPendingIssue(${idx})">${busy ? '核查中…' : '重新核查'}</button>
+            <button type="button" class="${buttonStyle}" onclick="openIssueDecision(${idx})">填写结论</button>
+          </div>
+        </div>
+        <div class="font-medium text-slate-800 dark:text-slate-100">${escapeHtml(st.remaining_text || (it.diagnosis || []).join('、') || '待人工核实')}</div>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-2">
+          <div class="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 space-y-1">
+            <div class="text-[11px] font-semibold text-slate-500 dark:text-slate-400">外部上报（纯文本线索）</div>
+            <div class="whitespace-pre-wrap text-xs">${escapeHtml(note)}</div>
+          </div>
+          <div class="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 space-y-1.5">
+            <div class="text-[11px] font-semibold text-slate-500 dark:text-slate-400">MediaFlow 已核实（按剧根与分季）</div>
+            <div class="space-y-1.5">${groupsHtml}</div>
+          </div>
+        </div>
+        <details class="text-[11px] text-slate-600 dark:text-slate-300">
+          <summary class="cursor-pointer font-semibold select-none">查看核查明细与覆盖证据</summary>
+          <div class="mt-1.5 space-y-1 pl-2 border-l-2 border-slate-200 dark:border-slate-700">
+            <div>已核查季数：${escapeHtml(String(st.coverage?.seasons_checked ?? 0))} / ${escapeHtml(String(st.coverage?.seasons_discovered ?? 0))} · 辅助目录 ${escapeHtml(String(st.coverage?.aux_dirs_checked ?? 0))} · 非法子目录 ${escapeHtml(String(st.coverage?.illegal_dirs_checked ?? 0))}</div>
+            ${detailLines.join('')}
+          </div>
+        </details>
+        <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] pt-1 border-t border-slate-100 dark:border-slate-800">
+          <div class="flex flex-wrap items-center gap-3">${arcLinkHtml} ${srcLinkHtml}</div>
+          <div class="text-slate-500 dark:text-slate-400">工单 ${escapeHtml(it.issue_id)}${it.external_issue_id ? ' · 外部单号 ' + escapeHtml(it.external_issue_id) : ''} · ${escapeHtml(it.updated_at || '')}</div>
+        </div>
+      </article>`;
+    }
 
     async function loadPendingIssues(page = 1) {
       const serial = ++issueDesk.serial;
       const host = document.getElementById('pendingIssueList');
       const message = document.getElementById('pendingIssueStatus');
+      const scopeFilter = document.getElementById('pendingIssueScopeFilter')?.value || '';
+      const zoneFilter = document.getElementById('pendingIssueZoneFilter')?.value || '';
       message.textContent = '正在读取待核处工单…';
       host.setAttribute('aria-busy', 'true');
       try {
-        const res = await api(`/api/tasks/external-issues/pending?page=${page}&page_size=10`);
+        let url = `/api/tasks/external-issues/pending?page=${page}&page_size=10`;
+        if (scopeFilter) url += `&scope=${encodeURIComponent(scopeFilter)}`;
+        if (zoneFilter) url += `&storage_zone=${encodeURIComponent(zoneFilter)}`;
+        const res = await api(url);
         if (serial !== issueDesk.serial) return;
         const pages = Math.max(1, Math.ceil(res.total / 10));
         if (page > pages) return loadPendingIssues(pages);
@@ -22701,6 +22924,9 @@
         message.textContent = res.total ? `共 ${res.total} 条 · 第 ${page} / ${pages} 页` : '暂无待核处工单。';
         const buttonStyle = 'px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 font-semibold cursor-pointer';
         const cards = res.items.map((it, i) => {
+          if (it.requested_scope === 'show_tree' && it.show_tree_summary) {
+            return _renderShowTreeCard(it, i, buttonStyle);
+          }
           const path = it.season_path || it.show_path;
           const zone = it.storage_zone === 'archive_root' ? '归档库' : '源端';
           const season = it.season_number == null ? '整剧' : 'S' + String(it.season_number).padStart(2, '0');
@@ -22731,11 +22957,60 @@
       }
     }
 
+    async function copyIssuePath(index, side) {
+      const it = issueDesk.items[index];
+      if (!it || !it.show_tree_summary) return;
+      const p = side === 'source' ? it.show_tree_summary.linked_source_path : it.show_tree_summary.linked_archive_path;
+      if (!p) return;
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(p);
+          setSysCfgGlobalStatus(`已复制路径：${p}`, 'success');
+        }
+      } catch (_) {
+        setSysCfgGlobalStatus(`复制受限，路径为：${p}`, 'warn');
+      }
+    }
+
+    async function recheckPendingIssue(index) {
+      const item = issueDesk.items[index];
+      if (!item || issueDesk.saving || issueDesk.recheckingId) return;
+      const id = item.issue_id;
+      issueDesk.recheckingId = id;
+      const message = document.getElementById('pendingIssueStatus');
+      if (message) message.textContent = `正在只读重查整剧工单 ${id}…`;
+      try {
+        const res = await api(`/api/tasks/external-issues/${encodeURIComponent(id)}/recheck`, { method: 'POST' });
+        const st = res?.issue?.status || '';
+        const notice = st === 'resolved'
+          ? `工单 ${id} 实盘复验全部通过，已自动结案（未修改媒体文件）。`
+          : `工单 ${id} 重新核查完成，仍有未处理项保留在待办中。`;
+        setSysCfgGlobalStatus(notice, st === 'resolved' ? 'success' : 'info');
+        await loadPendingIssues(issueDesk.page);
+        loadSystemApiStatus(true);
+      } catch (err) {
+        if (message) message.textContent = `重新核查失败：${err.message || '请稍后重试'}`;
+      } finally {
+        issueDesk.recheckingId = null;
+      }
+    }
+
     function openIssueDecision(index) {
       const item = issueDesk.items[index];
       if (!item || issueDesk.saving) return;
       issueDesk.current = item;
       document.getElementById('issueDecisionPath').textContent = item.issue_id + ' · ' + (item.season_path || item.show_path);
+      const remEl = document.getElementById('issueDecisionRemaining');
+      if (remEl) {
+        if (item.requested_scope === 'show_tree' && item.show_tree_summary) {
+          const openCnt = Number(item.show_tree_summary.finding_counts?.open ?? 0);
+          remEl.textContent = openCnt > 0
+            ? `当前整剧尚有 ${openCnt} 项未在实盘自动消项的核查发现；选择「已处理并核实」将按人工核实确认结案并向提单方回传下方说明。`
+            : '当前整剧已无剩余开放核查项，可确认登记结论。';
+        } else {
+          remEl.textContent = '';
+        }
+      }
       document.getElementById('issueDecisionChoice').value = '';
       document.getElementById('issueDecisionSummary').value = '';
       document.getElementById('issueDecisionError').textContent = '';
@@ -22761,13 +23036,16 @@
       }
       const button = document.getElementById('issueDecisionSubmit');
       const dialog = document.getElementById('issueDecisionDialog');
-      const id = issueDesk.current.issue_id;
+      const cur = issueDesk.current;
+      const id = cur.issue_id;
+      const payload = { decision, summary };
+      if (cur.state_version != null) payload.expected_version = cur.state_version;
       issueDesk.saving = true;
       button.disabled = true;
       error.textContent = '正在保存…';
       try {
         await api(`/api/tasks/external-issues/${encodeURIComponent(id)}/close`, {
-          method: 'POST', body: JSON.stringify({ decision, summary }),
+          method: 'POST', body: JSON.stringify(payload),
         });
         issueDesk.current = null;
         dialog.close();
@@ -23294,8 +23572,9 @@
 
   <dialog id="issueDecisionDialog" aria-labelledby="issueDecisionTitle" oncancel="if (issueDesk.saving) event.preventDefault()" class="m-auto rounded-2xl max-w-lg w-[94vw] bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800">
     <form onsubmit="submitIssueDecision(event)" class="p-5 space-y-3 text-sm">
-      <h3 id="issueDecisionTitle" class="font-bold text-base">填写工单结论</h3>
+      <h1 id="issueDecisionTitle" class="font-bold text-base">填写工单结论</h1>
       <div id="issueDecisionPath" class="break-all text-xs"></div>
+      <div id="issueDecisionRemaining" class="text-xs text-amber-700 dark:text-amber-300"></div>
       <p>请先核实目录或完成内部处理。结案只更新工单，不移动或删除文件。提单方可看到结论和说明，请勿填写密钥或私人信息。</p>
       <label for="issueDecisionChoice" class="block font-semibold">核处结论</label>
       <select id="issueDecisionChoice" required class="w-full p-2 rounded-lg border dark:bg-slate-950 dark:border-slate-700">
@@ -23309,6 +23588,60 @@
       <div class="flex justify-end gap-2">
         <button type="button" onclick="cancelIssueDecision()" class="px-3 py-2 rounded-lg border">取消</button>
         <button type="submit" id="issueDecisionSubmit" class="px-3 py-2 rounded-lg bg-indigo-600 text-white font-bold">确认结案</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 编辑开放 API Key 整剧异常工单策略弹窗 -->
+  <dialog id="openKeyIssuePolicyDialog" closedby="closerequest" aria-labelledby="openKeyIssuePolicyTitle" class="m-auto rounded-2xl max-w-xl w-[94vw] max-h-[88vh] p-0 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+    <div class="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
+      <h1 id="openKeyIssuePolicyTitle" class="text-sm font-bold">异常工单整剧对接策略</h1>
+      <form method="dialog" class="inline"><button type="submit" aria-label="关闭工单策略弹窗" class="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs cursor-pointer">关闭</button></form>
+    </div>
+    <form id="openKeyIssuePolicyForm" onsubmit="submitOpenKeyIssuePolicyForm(event)" class="p-5 overflow-y-auto space-y-3 text-xs">
+      <div id="openKeyIssuePolicyMeta" class="text-[11px] text-slate-500 dark:text-slate-400"></div>
+      <div id="openKeyIssuePolicyError" role="alert" class="hidden p-2.5 rounded-lg bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300"></div>
+      <div>
+        <label for="openKeyPolicyMode" class="block font-semibold mb-1">工单核查模式</label>
+        <select id="openKeyPolicyMode" autofocus onchange="onOpenKeyPolicyModeChange()" class="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs">
+          <option value="legacy">传统单季模式（v2.6.46 默认契约）</option>
+          <option value="show_tree_compat">整剧核查 · 兼容现版 cd2spect（不改 cd2spect，自动整剧逐季核查）</option>
+          <option value="show_tree_strict">整剧核查 · 仅正式 show_tree 协议（拒绝无范围旧请求）</option>
+        </select>
+      </div>
+      <div id="openKeyPolicyScopeFields" class="space-y-3">
+        <div>
+          <label for="openKeyPolicyPrefixes" class="block font-semibold mb-1">允许核查的 TV 目录前缀（必填，每行一条 CD2 绝对路径）</label>
+          <textarea id="openKeyPolicyPrefixes" rows="3" spellcheck="false" placeholder="/115/Library_incs/nas/电视剧&#10;/115/Library_incs/nas.finish/电视剧" class="w-full px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono"></textarea>
+        </div>
+        <fieldset class="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 space-y-1.5">
+          <legend class="px-1 font-semibold">允许的存储域</legend>
+          <div class="flex flex-wrap gap-4">
+            <label class="inline-flex items-center gap-1.5 cursor-pointer"><input id="openKeyPolicyZoneSource" type="checkbox" class="accent-indigo-600"><span>源端 (source_root)</span></label>
+            <label class="inline-flex items-center gap-1.5 cursor-pointer"><input id="openKeyPolicyZoneArchive" type="checkbox" class="accent-indigo-600"><span>归档库 (archive_root)</span></label>
+          </div>
+        </fieldset>
+        <details class="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 space-y-2">
+          <summary class="cursor-pointer font-semibold select-none">受控自动动作（默认全部关闭 = 纯只读核查）</summary>
+          <div class="pt-2 space-y-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+            <label class="flex items-center gap-2 cursor-pointer"><input id="openKeyPolicyAllowSourceRefresh" type="checkbox" class="accent-indigo-600"><span>允许刷新源端健康季记录（不新建任务，不覆盖人工处理）</span></label>
+            <label class="flex items-center gap-2 cursor-pointer"><input id="openKeyPolicyAllowSourceScrape" type="checkbox" class="accent-indigo-600"><span>允许源端缺失配套安全补齐（须同时验证 MP 路径映射与不覆盖）</span></label>
+            <label class="flex items-center gap-2 cursor-pointer"><input id="openKeyPolicyAllowArchiveScrape" type="checkbox" class="accent-indigo-600"><span>允许归档库缺失配套安全补齐（独立授权，默认关闭）</span></label>
+            <div class="pl-5 flex flex-wrap gap-3">
+              <label class="inline-flex items-center gap-1 cursor-pointer"><input id="openKeyPolicyAllowRootNfo" type="checkbox" class="accent-indigo-600"><span>剧根 tvshow.nfo</span></label>
+              <label class="inline-flex items-center gap-1 cursor-pointer"><input id="openKeyPolicyAllowRootPoster" type="checkbox" class="accent-indigo-600"><span>剧根海报</span></label>
+              <label class="inline-flex items-center gap-1 cursor-pointer"><input id="openKeyPolicyAllowEpisodeNfo" type="checkbox" class="accent-indigo-600"><span>单集同名 NFO</span></label>
+            </div>
+            <div class="pt-1 border-t border-slate-100 dark:border-slate-800 space-y-1">
+              <label class="flex items-center gap-2 cursor-pointer"><input id="openKeyPolicyMpMappingVerified" type="checkbox" class="accent-indigo-600"><span>已实测验证 CD2 与 MoviePilot 路径映射一致</span></label>
+              <label class="flex items-center gap-2 cursor-pointer"><input id="openKeyPolicyMpNonOverwriteVerified" type="checkbox" class="accent-indigo-600"><span>已隔离验证 MoviePilot 仅补缺失、不覆盖既有资产</span></label>
+            </div>
+          </div>
+        </details>
+      </div>
+      <div class="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+        <button type="button" onclick="document.getElementById('openKeyIssuePolicyDialog')?.close()" class="px-3.5 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-xs cursor-pointer">取消</button>
+        <button type="submit" id="openKeyIssuePolicySaveBtn" class="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer">保存策略</button>
       </div>
     </form>
   </dialog>
